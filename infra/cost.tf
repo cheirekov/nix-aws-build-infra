@@ -58,9 +58,12 @@ resource "aws_budgets_budget" "project" {
   limit_unit   = "USD"
   time_unit    = "MONTHLY"
 
+  # A tag filter reports zero spend while the Project cost-allocation tag is
+  # not activated in the organization's management account. Region keeps the
+  # budget observing real spend in the deployment region until then.
   cost_filter {
-    name   = "TagKeyValue"
-    values = [format("user:Project$%s", var.project_name)]
+    name   = "Region"
+    values = [var.aws_region]
   }
 
   dynamic "notification" {
