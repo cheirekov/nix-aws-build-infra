@@ -1,0 +1,7 @@
+{
+  "auth_mode": "vault",
+  "vault_environment": "YOUR_VAULT_ENVIRONMENT",
+  "aws_profile": "YOUR_VAULT_PROFILE",
+  "operator_role_pattern": ":assumed-role/YOUR_OPERATOR_ROLE/",
+  "aws_region": "eu-central-1"
+}

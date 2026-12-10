@@ -1,5 +1,36 @@
 # Integration: local builds, cache reuse, and CI
 
+## Authentication modes
+
+The public template defaults to the scoped `nix-aws-build` Identity Center (SSO)
+profile and the `NixAwsBuildOperator` role gate. A private single-operator
+deployment can instead take credentials from the unlocked Codex Vault Desktop
+broker without changing that default.
+
+Set the mode in the ignored `.deployment/auth.json` (shape in
+`deployment.auth.example.json`):
+
+```json
+{
+  "auth_mode": "vault",
+  "vault_environment": "YOUR_VAULT_ENVIRONMENT",
+  "aws_profile": "YOUR_VAULT_PROFILE",
+  "operator_role_pattern": ":assumed-role/YOUR_OPERATOR_ROLE/",
+  "aws_region": "eu-central-1"
+}
+```
+
+`scripts/run-with-auth.sh <args>` reads the hint. With `auth_mode` absent or
+`sso` it execs `nix-aws` directly. With `vault` it wraps the CLI in
+`codex-vault aws exec --environment <env>` and sets `NIX_AWS_PROFILE` and
+`NIX_AWS_OPERATOR_ROLE_PATTERN`, so the existing CLI role gate accepts the
+Vault role. The caller must unlock the Vault window first; the
+`nix-build-router` skill relays the approval link when it is locked.
+
+This is an explicit opt-in that broadens privilege to the Vault role for a
+private deployment. The public SSO default and the GitHub OIDC CI path stay
+unchanged. The hint holds no secrets and stays out of version control.
+
 ## Auto-publishing locally built outputs
 
 The goal is that everything built locally which no public upstream cache already
