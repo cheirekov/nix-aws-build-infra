@@ -21,6 +21,8 @@ to any reference deployment.
 - native x86_64 and ARM64 Packer images;
 - local `nix-aws build`, reusable sessions, cache publishing, logs and cost
   estimates;
+- `nix-aws cache push-local` reconciliation of locally built outputs and
+  `nix-aws plan` dry-run estimation with a threshold-gated remote decision;
 - DynamoDB concurrency lease, unconditional cleanup and a 12-hour watchdog;
 - OpenTofu budget alarms, cache-size alarm and AMI/snapshot retention.
 
@@ -92,6 +94,8 @@ nix profile install github:OWNER/nix-aws-build-infra/FULL_COMMIT_SHA
 nix-aws build .#package
 nix-aws build --push .#package
 nix-aws cache push ./result
+nix-aws cache push-local
+nix-aws plan .#package
 nix-aws build --remote --system aarch64-linux --profile standard .#package
 ```
 

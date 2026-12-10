@@ -37,6 +37,30 @@ alone use the separate CI signing identity. Their post-build hooks start from
 locally built outputs, include missing required references, and retry those
 outputs at the end of a successful job.
 
+## Publish everything built locally
+
+```console
+nix-aws cache push-local
+nix-aws cache push-local --since-days 7
+```
+
+This reconciles locally built outputs into the shared cache, skipping paths a
+public upstream substituter already serves and paths already in our cache. Set
+`NIX_AWS_PUBLIC_SUBSTITUTERS` to the upstream public caches for the project. The
+daemon post-build-hook (`scripts/install-local-hook.sh`) records plain
+`nix build` outputs as well. See [Integration](integration.md) for the
+self-containment constraint and cache layering.
+
+## Estimate before building
+
+```console
+nix-aws plan --system x86_64-linux --profile standard .#package
+```
+
+The plan reports cache coverage, an estimated build time from the telemetry
+ledger, remote Spot cost and a recommendation. The `nix-build-router` skill uses
+it to build locally under a threshold and ask the operator above it.
+
 ## One-shot remote build
 
 ```console

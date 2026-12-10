@@ -1,0 +1,90 @@
+# Integration: local builds, cache reuse, and CI
+
+## Auto-publishing locally built outputs
+
+The goal is that everything built locally which no public upstream cache already
+serves ends up in our signed cache, so every project and CI job can substitute it
+later.
+
+Capture happens in two places. The daemon post-build-hook records every locally
+built output (`OUT_PATHS`) to `/var/lib/nix-aws/local-builds.jsonl`. Install it
+with `scripts/install-local-hook.sh` (sudo, idempotent, restarts `nix-daemon`).
+`nix-aws build` also writes a `.built-paths` manifest next to its raw log, so
+reconciliation works even before the hook is installed.
+
+Installing the hook needs root for `/etc/nix/nix.conf` and the daemon restart.
+The Codex sandbox sets no-new-privileges, so run `scripts/install-local-hook.sh`
+in a normal terminal with sudo. `cache push-local` works without the hook for the
+manifests that `nix-aws build` writes.
+
+Reconcile with:
+
+```console
+nix-aws cache push-local
+nix-aws cache push-local --since-days 7
+nix-aws cache push-local ./result
+```
+
+`push-local` gathers recorded outputs, skips paths already reconciled, drops
+paths a public substituter serves (`NIX_AWS_PUBLIC_SUBSTITUTERS`, default
+`https://cache.nixos.org`), drops paths already in our cache, and publishes the
+rest with the same semantics as `cache push`.
+
+### Self-containment constraint
+
+A Nix binary cache must be self-contained: every reference of a published path
+has to be valid in that same cache. This was verified locally —
+`nix copy --no-recursive` to a binary cache fails with
+`cannot add ... because the reference ... is not valid`. We therefore cannot
+exclude public-cache references at upload time. The public filter applies to the
+output paths (is this output already available upstream?), and the required
+closure is copied recursively, skipping paths already present in our cache. The
+common base closure is uploaded once and reused; later pushes are small deltas.
+
+Local publishing uses the isolated `nix-aws-local-1` signing key from Secrets
+Manager in a mode-0600 runtime file that is removed after use.
+
+## Cache layering
+
+Order substituters so the cheapest source wins: upstream public base
+(`https://cache.nixos.org`, and for nix2office also
+`https://cache.cyberus-linux.com`) followed by our CloudFront cache, then build
+only the misses. `scripts/render-client-config.sh` emits the client fragment;
+keep `cache.nixos.org` as a fallback. Aligning nixpkgs pins across projects and
+warming a shared base closure amortizes a one-time mass rebuild over every
+project that shares the pin.
+
+## Estimation and approval
+
+`nix-aws plan --system <system> --profile standard <installable>` runs
+`nix build --dry-run`, parses derivations to build versus paths to fetch,
+estimates build time from the per-derivation `build-telemetry.jsonl` ledger, and
+reports remote Spot cost. The `nix-build-router` skill uses the recommendation
+(`substitute`, `local`, `ask-remote`) to build locally under a threshold and ask
+the operator above it. Thresholds default to 5 minutes and USD 0.50
+(`NIX_AWS_LOCAL_THRESHOLD_MIN`, `NIX_AWS_LOCAL_THRESHOLD_USD`). A cold cache
+reports low confidence.
+
+## CI decision gate
+
+The reusable `nix-build.yml` already provisions an ephemeral runner for trusted
+repositories. Apply the same judgment in CI: substitute from the cache first,
+use path filters to skip irrelevant builds, treat the budget preflight as a cost
+ceiling, and push to the cache only on trusted/main branches. Never invoke the
+privileged workflow for untrusted pull-request code. GitHub arm64 hosted runners
+are free for public repositories and can carry ARM CI without AWS.
+
+## Cache warming on a base pin change
+
+When a project moves its nixpkgs/base pin (for example nix2office onto
+Cyberus/CTRL-OS), build the common base closure once per architecture on a cheap
+Spot builder and push it. Later tasks then substitute the base instead of
+rebuilding it, turning a mass rebuild into a one-time amortized cost.
+
+## Deferred decisions
+
+The multi-cloud builder comparison and cache storage migration are deferred until
+more intensive usage. AWS EC2 Spot and S3+CloudFront remain primary. A cache
+GC/lifecycle policy and egress/pull metrics are the next proposed steps to inform
+the storage decision; they are not applied yet, and the bucket currently has no
+object expiration.

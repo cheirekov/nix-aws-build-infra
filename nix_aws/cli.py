@@ -29,6 +29,10 @@ DEFAULT_PROFILE = "nix-aws-build"
 DEFAULT_BUDGET = 25.0
 ROLE_RE = re.compile(r":assumed-role/AWSReservedSSO_NixAwsBuildOperator_[^/]+/")
 BUILD_ACTIVITY_TYPE = 105
+DEFAULT_PUBLIC_SUBSTITUTERS = ("https://cache.nixos.org",)
+DEFAULT_LOCAL_LEDGER = pathlib.Path("/var/lib/nix-aws/local-builds.jsonl")
+DEFAULT_LOCAL_THRESHOLD_MIN = 5.0
+DEFAULT_LOCAL_THRESHOLD_USD = 0.50
 
 
 @dataclass(frozen=True)
@@ -285,10 +289,41 @@ class App:
         nom_process = subprocess.Popen(["nom", "--json"], stdin=subprocess.PIPE, env=env)
         assert nix_process.stdout is not None
         assert nom_process.stdin is not None
+        build_starts: dict[int, tuple[float, str]] = {}
+        build_durations: dict[str, float] = {}
+        line_buffer = ""
+
+        def observe(chunk_text: str) -> None:
+            nonlocal line_buffer
+            line_buffer += chunk_text
+            while "\n" in line_buffer:
+                line, line_buffer = line_buffer.split("\n", 1)
+                if not line.startswith("@nix "):
+                    continue
+                try:
+                    event = json.loads(line.removeprefix("@nix "))
+                except json.JSONDecodeError:
+                    continue
+                if event.get("type") != BUILD_ACTIVITY_TYPE:
+                    continue
+                event_id = event.get("id")
+                if event.get("action") == "start":
+                    fields = event.get("fields", [])
+                    drv = fields[0] if fields and isinstance(fields[0], str) else ""
+                    if event_id is not None:
+                        build_starts[event_id] = (time.monotonic(), drv)
+                elif event.get("action") == "stop" and event_id in build_starts:
+                    started, drv = build_starts.pop(event_id)
+                    if drv:
+                        build_durations[drv] = build_durations.get(drv, 0.0) + (
+                            time.monotonic() - started
+                        )
+
         with raw_path.open("wb") as raw:
             while chunk := nix_process.stdout.read(65536):
                 raw.write(chunk)
                 raw.flush()
+                observe(chunk.decode("utf-8", errors="replace"))
                 try:
                     nom_process.stdin.write(chunk)
                     nom_process.stdin.flush()
@@ -298,6 +333,7 @@ class App:
             nom_process.stdin.close()
         nix_status = nix_process.wait()
         nom_status = nom_process.wait()
+        self.record_build_telemetry(installable, build_durations)
         return nix_status if nix_status != 0 else nom_status
 
     @staticmethod
@@ -430,6 +466,237 @@ class App:
         finally:
             with contextlib.suppress(FileNotFoundError):
                 key_path.unlink()
+
+    def public_substituters(self) -> list[str]:
+        raw = os.environ.get("NIX_AWS_PUBLIC_SUBSTITUTERS", "").strip()
+        if raw:
+            return [url for url in re.split(r"[,s]+", raw) if url]
+        return list(DEFAULT_PUBLIC_SUBSTITUTERS)
+
+    def local_ledger_path(self) -> pathlib.Path:
+        override = os.environ.get("NIX_AWS_LOCAL_LEDGER")
+        return pathlib.Path(override) if override else DEFAULT_LOCAL_LEDGER
+
+    @staticmethod
+    def path_in_store(store_url: str, path: str) -> bool:
+        result = subprocess.run(
+            ["nix", "path-info", "--store", store_url, path],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return result.returncode == 0
+
+    def filter_public_paths(self, paths: Iterable[str]) -> list[str]:
+        """Drop output paths an upstream public substituter already serves."""
+        substituters = self.public_substituters()
+        kept: list[str] = []
+        for path in sorted(set(paths)):
+            if not path.startswith("/nix/store/"):
+                continue
+            if any(App.path_in_store(url, path) for url in substituters):
+                continue
+            kept.append(path)
+        return kept
+
+    def reconciled_paths(self) -> set[str]:
+        marker = self.state_dir / "reconciled-paths"
+        if marker.exists():
+            return set(marker.read_text(encoding="utf-8").splitlines())
+        return set()
+
+    def mark_reconciled(self, paths: Iterable[str]) -> None:
+        marker = self.state_dir / "reconciled-paths"
+        with marker.open("a", encoding="utf-8") as handle:
+            for path in paths:
+                handle.write(f"{path}\n")
+
+    def local_build_candidates(self, since_days: int) -> list[str]:
+        """Locally built outputs from build manifests and the daemon hook ledger."""
+        cutoff = time.time() - since_days * 86400
+        paths: set[str] = set()
+        for manifest in self.logs_dir.glob("*.built-paths"):
+            if manifest.stat().st_mtime < cutoff:
+                continue
+            for line in manifest.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("/nix/store/"):
+                    paths.add(line)
+        ledger = self.local_ledger_path()
+        if ledger.exists():
+            for line in ledger.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if float(record.get("ts", 0)) < cutoff:
+                    continue
+                for output in record.get("outputs", []):
+                    if isinstance(output, str) and output.startswith("/nix/store/"):
+                        paths.add(output)
+        return sorted(paths)
+
+    def cache_push_local(self, since_days: int, targets: Sequence[str]) -> None:
+        """Publish locally built outputs that no public upstream cache serves.
+
+        Nix binary caches must stay self-contained, so each published output
+        still carries the closure its references require. The public filter
+        only decides which locally built outputs are worth publishing at all.
+        """
+        config = self.provisioner_config()
+        cache_url = str(config["cache_url"])
+        recorded = (
+            self.resolve_store_paths(targets)
+            if targets
+            else self.local_build_candidates(since_days)
+        )
+        already = self.reconciled_paths()
+        candidates = [path for path in recorded if path not in already]
+        if not candidates:
+            print("[nix-aws] no new locally built paths to reconcile")
+            return
+        unique = self.filter_public_paths(candidates)
+        fresh = [path for path in unique if not self.path_in_store(cache_url, path)]
+        print(
+            f"[nix-aws] local reconciliation: {len(candidates)} new, "
+            f"{len(candidates) - len(unique)} already public, "
+            f"{len(unique) - len(fresh)} already in our cache, "
+            f"{len(fresh)} to publish"
+        )
+        if fresh:
+            self.cache_push(fresh)
+        self.mark_reconciled(candidates)
+
+    def record_build_telemetry(self, installable: str, durations: dict[str, float]) -> None:
+        if not durations:
+            return
+        record = {
+            "ts": int(time.time()),
+            "installable": installable,
+            "system": getattr(self.args, "system", "x86_64-linux"),
+            "mode": "remote" if getattr(self.args, "remote", False) else "local",
+            "derivations": {drv: round(seconds, 3) for drv, seconds in durations.items()},
+        }
+        telemetry = self.state_dir / "build-telemetry.jsonl"
+        with telemetry.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+
+    def load_telemetry(self) -> dict[str, float]:
+        telemetry = self.state_dir / "build-telemetry.jsonl"
+        by_drv: dict[str, float] = {}
+        if not telemetry.exists():
+            return by_drv
+        for line in telemetry.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            for drv, seconds in record.get("derivations", {}).items():
+                by_drv[drv] = max(by_drv.get(drv, 0.0), float(seconds))
+        return by_drv
+
+    @staticmethod
+    def derivation_name(drv: str) -> str:
+        base = drv.removeprefix("/nix/store/")
+        return base.split("-", 1)[1].removesuffix(".drv") if "-" in base else base
+
+    @staticmethod
+    def parse_dry_run(text: str) -> tuple[list[str], list[str]]:
+        to_build: list[str] = []
+        to_fetch: list[str] = []
+        mode: str | None = None
+        for line in text.splitlines():
+            if "will be built" in line:
+                mode = "build"
+                continue
+            if "will be fetched" in line:
+                mode = "fetch"
+                continue
+            if line[:1] in (" ", "\t"):
+                path = line.strip()
+                if not path.startswith("/nix/store/"):
+                    continue
+                if mode == "build" and path.endswith(".drv"):
+                    to_build.append(path)
+                elif mode == "fetch":
+                    to_fetch.append(path)
+            elif line.strip():
+                mode = None
+        return to_build, to_fetch
+
+    def plan(
+        self,
+        installable: str,
+        system: str,
+        profile_name: str,
+        nix_args: Sequence[str],
+    ) -> dict[str, Any]:
+        dry = subprocess.run(
+            ["nix", "build", "--dry-run", installable, *nix_args],
+            check=False,
+            text=True,
+            capture_output=True,
+        )
+        to_build, to_fetch = self.parse_dry_run(dry.stdout + dry.stderr)
+        history = self.load_telemetry()
+        by_name: dict[str, float] = {}
+        for drv, seconds in history.items():
+            name = self.derivation_name(drv)
+            by_name[name] = max(by_name.get(name, 0.0), seconds)
+        estimated = 0.0
+        matched = 0
+        for drv in to_build:
+            seconds = history.get(drv)
+            if seconds is None:
+                seconds = by_name.get(self.derivation_name(drv))
+            if seconds is not None:
+                estimated += seconds
+                matched += 1
+        total = len(to_build) + len(to_fetch)
+        coverage = round(100.0 * len(to_fetch) / total, 1) if total else 100.0
+        if to_build and matched == len(to_build):
+            confidence = "high"
+        elif matched:
+            confidence = "medium"
+        else:
+            confidence = "low"
+        threshold_min = float(
+            os.environ.get("NIX_AWS_LOCAL_THRESHOLD_MIN", DEFAULT_LOCAL_THRESHOLD_MIN)
+        )
+        threshold_usd = float(
+            os.environ.get("NIX_AWS_LOCAL_THRESHOLD_USD", DEFAULT_LOCAL_THRESHOLD_USD)
+        )
+        profile = PROFILES[(system, profile_name)]
+        cost: dict[str, Any] | None = None
+        try:
+            low, high = self.estimate(system, profile_name)
+            cost = {
+                "hourly_usd": {"low": round(low, 4), "high": round(high, 4)},
+                "ttl_upper_usd": round(high * profile.ttl_hours, 2),
+            }
+        except NixAwsError:
+            cost = None
+        if not to_build:
+            recommendation = "substitute"
+        elif estimated <= threshold_min * 60:
+            recommendation = "local"
+        else:
+            recommendation = "ask-remote"
+        return {
+            "installable": installable,
+            "system": system,
+            "profile": profile_name,
+            "derivations_to_build": len(to_build),
+            "paths_to_fetch": len(to_fetch),
+            "cache_coverage_pct": coverage,
+            "estimated_build_seconds": round(estimated, 1),
+            "estimated_build_minutes": round(estimated / 60, 1),
+            "history_matched": matched,
+            "confidence": confidence,
+            "remote_cost": cost,
+            "threshold": {"minutes": threshold_min, "usd": threshold_usd},
+            "recommendation": recommendation,
+            "dry_run_status": dry.returncode,
+        }
 
     def state_save(self, state: SessionState) -> None:
         temporary = self.state_file.with_suffix(".tmp")
@@ -1167,6 +1434,23 @@ def parser() -> argparse.ArgumentParser:
     )
     push.add_argument("targets", nargs="+")
 
+    push_local = cache_commands.add_parser(
+        "push-local",
+        help="publish locally built outputs that public upstream caches do not serve",
+    )
+    push_local.add_argument("--since-days", type=int, default=30)
+    push_local.add_argument("targets", nargs="*")
+
+    plan_cmd = commands.add_parser(
+        "plan", help="estimate cache coverage, build time and remote cost before building"
+    )
+    plan_cmd.add_argument("installable")
+    plan_cmd.add_argument("nix_args", nargs=argparse.REMAINDER)
+    plan_cmd.add_argument(
+        "--system", choices=("x86_64-linux", "aarch64-linux"), default="x86_64-linux"
+    )
+    plan_cmd.add_argument("--profile", choices=("standard", "large"), default="standard")
+
     logs = commands.add_parser("logs")
     log_commands = logs.add_subparsers(dest="logs_command", required=True)
     log_commands.add_parser("list")
@@ -1249,7 +1533,14 @@ def run(args: argparse.Namespace) -> int:
             raise NixAwsError("session exec requires a command after --")
         return app.session_exec(command)
     if args.command == "cache":
-        app.cache_push(args.targets)
+        if args.cache_command == "push-local":
+            app.cache_push_local(args.since_days, args.targets)
+        else:
+            app.cache_push(args.targets)
+        return 0
+    if args.command == "plan":
+        result = app.plan(args.installable, args.system, args.profile, args.nix_args)
+        print(json.dumps(result, indent=2))
         return 0
     if args.command == "logs":
         if args.logs_command == "list":

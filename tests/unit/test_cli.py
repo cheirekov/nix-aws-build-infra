@@ -443,3 +443,130 @@ def test_session_start_cleans_provisional_state_on_signal(
     assert cleaned[0].lease_id == "lease-new"
     assert cleaned[0].instance_id == ""
     assert app.state_file.exists()
+
+
+def test_parse_dry_run_sections() -> None:
+    text = (
+        "these 2 derivations will be built:\n"
+        "  /nix/store/aaa-foo.drv\n"
+        "  /nix/store/bbb-bar.drv\n"
+        "these 1 paths will be fetched (1 MiB download):\n"
+        "  /nix/store/ccc-baz\n"
+    )
+    to_build, to_fetch = App.parse_dry_run(text)
+    assert to_build == ["/nix/store/aaa-foo.drv", "/nix/store/bbb-bar.drv"]
+    assert to_fetch == ["/nix/store/ccc-baz"]
+
+
+def test_derivation_name_strips_hash_and_suffix() -> None:
+    assert App.derivation_name("/nix/store/abc123-nix-aws-build-fixture-1.drv") == "nix-aws-build-fixture-1"
+
+
+def test_filter_public_paths_drops_upstream_available(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("NIX_AWS_PUBLIC_SUBSTITUTERS", "https://cache.nixos.org https://cache.cyberus-linux.com")
+    app = App(argparse.Namespace())
+    public = {"/nix/store/pub-hello"}
+    monkeypatch.setattr(App, "path_in_store", staticmethod(lambda url, path: path in public))
+    kept = app.filter_public_paths(["/nix/store/pub-hello", "/nix/store/own-foo", "/nix/store/own-foo"])
+    assert kept == ["/nix/store/own-foo"]
+
+
+def test_local_build_candidates_reads_manifests_and_ledger(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    ledger = tmp_path / "ledger.jsonl"
+    monkeypatch.setenv("NIX_AWS_LOCAL_LEDGER", str(ledger))
+    app = App(argparse.Namespace())
+    (app.logs_dir / "x.built-paths").write_text("/nix/store/aaa-output\n")
+    ledger.write_text(json.dumps({"ts": 9999999999, "drv": "/nix/store/d.drv", "outputs": ["/nix/store/bbb-output"]}) + "\n")
+    assert app.local_build_candidates(30) == ["/nix/store/aaa-output", "/nix/store/bbb-output"]
+
+
+def test_cache_push_local_publishes_only_fresh_unique(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    app = App(argparse.Namespace())
+    monkeypatch.setattr(app, "provisioner_config", lambda: {"cache_url": "https://cache.example.test"})
+    monkeypatch.setattr(app, "local_build_candidates", lambda _days: ["/nix/store/pub", "/nix/store/ours", "/nix/store/new"])
+    monkeypatch.setattr(app, "filter_public_paths", lambda paths: [p for p in paths if p != "/nix/store/pub"])
+    monkeypatch.setattr(App, "path_in_store", staticmethod(lambda url, path: path == "/nix/store/ours"))
+    pushed: list[list[str]] = []
+    monkeypatch.setattr(app, "cache_push", lambda targets: pushed.append(list(targets)))
+    app.cache_push_local(30, [])
+    assert pushed == [["/nix/store/new"]]
+    assert "/nix/store/new" in app.reconciled_paths()
+
+
+def test_cache_push_local_skips_already_reconciled(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    app = App(argparse.Namespace())
+    monkeypatch.setattr(app, "provisioner_config", lambda: {"cache_url": "https://cache.example.test"})
+    app.mark_reconciled(["/nix/store/old"])
+    monkeypatch.setattr(app, "local_build_candidates", lambda _days: ["/nix/store/old"])
+    monkeypatch.setattr(app, "cache_push", lambda *_a: pytest.fail("must not push reconciled paths"))
+    app.cache_push_local(30, [])
+    assert "no new locally built paths" in capsys.readouterr().out
+
+
+def test_plan_recommendation_and_coverage(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    app = App(argparse.Namespace())
+    dry = "these 1 derivations will be built:\n  /nix/store/aaa-foo.drv\nthese 3 paths will be fetched (1 MiB download):\n  /nix/store/x\n  /nix/store/y\n  /nix/store/z\n"
+    monkeypatch.setattr("nix_aws.cli.subprocess.run", lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=dry, stderr=""))
+    monkeypatch.setattr(app, "load_telemetry", lambda: {"/nix/store/aaa-foo.drv": 600.0})
+    monkeypatch.setattr(app, "estimate", lambda system, profile: (0.2, 0.4))
+    result = app.plan(".#foo", "x86_64-linux", "standard", [])
+    assert result["derivations_to_build"] == 1
+    assert result["paths_to_fetch"] == 3
+    assert result["cache_coverage_pct"] == 75.0
+    assert result["estimated_build_seconds"] == 600.0
+    assert result["confidence"] == "high"
+    assert result["recommendation"] == "ask-remote"
+    assert result["remote_cost"]["ttl_upper_usd"] == 1.6
+
+
+def test_plan_cold_cache_low_confidence(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    app = App(argparse.Namespace())
+    dry = "these 1 derivations will be built:\n  /nix/store/aaa-foo.drv\n"
+    monkeypatch.setattr("nix_aws.cli.subprocess.run", lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=dry, stderr=""))
+    monkeypatch.setattr(app, "load_telemetry", dict)
+    monkeypatch.setattr(app, "estimate", lambda *a: (_ for _ in ()).throw(NixAwsError("no aws")))
+    result = app.plan(".#foo", "x86_64-linux", "standard", [])
+    assert result["confidence"] == "low"
+    assert result["remote_cost"] is None
+
+
+def test_push_local_and_plan_parser_defaults() -> None:
+    args = parser().parse_args(["cache", "push-local"])
+    assert args.cache_command == "push-local"
+    assert args.since_days == 30
+    assert args.targets == []
+    plan_args = parser().parse_args(["plan", "--system", "aarch64-linux", ".#x"])
+    assert plan_args.command == "plan"
+    assert plan_args.system == "aarch64-linux"
+
+
+def test_telemetry_round_trip(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    app = App(argparse.Namespace())
+    app.record_build_telemetry(".#foo", {"/nix/store/aaa-foo.drv": 12.5})
+    assert app.load_telemetry()["/nix/store/aaa-foo.drv"] == 12.5
