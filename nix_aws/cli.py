@@ -1487,29 +1487,25 @@ class App:
         inputs always produce the same job id. Re-submitting a target is
         idempotent and deduplicates against an in-flight or cached job.
         """
-        result = subprocess.run(
-            ["nix", "derivation", "show", installable],
+        drv = subprocess.run(
+            ["nix", "eval", "--raw", f"{installable}.drvPath"],
             check=False,
             text=True,
             capture_output=True,
         )
-        if result.returncode != 0:
-            tail = result.stderr.strip()[-500:]
+        out = subprocess.run(
+            ["nix", "eval", "--raw", f"{installable}.outPath"],
+            check=False,
+            text=True,
+            capture_output=True,
+        )
+        if drv.returncode != 0 or out.returncode != 0:
+            tail = (drv.stderr.strip() or out.stderr.strip())[-500:]
             raise NixAwsError(f"cannot evaluate {installable!r} to a derivation: {tail}")
-        try:
-            shown = json.loads(result.stdout)
-        except json.JSONDecodeError as exc:
-            raise NixAwsError(
-                f"nix derivation show returned invalid JSON for {installable!r}"
-            ) from exc
-        if not shown:
+        drv_path = drv.stdout.strip()
+        out_path = out.stdout.strip()
+        if not drv_path.startswith("/nix/store/") or not out_path.startswith("/nix/store/"):
             raise NixAwsError(f"{installable!r} did not resolve to a derivation")
-        drv_path = next(iter(shown))
-        outputs = shown[drv_path].get("outputs", {})
-        if not outputs:
-            raise NixAwsError(f"{installable!r} has no derivation outputs")
-        out = outputs.get("out") or next(iter(outputs.values()))
-        out_path = str(out["path"])
         job_id = drv_path.removeprefix("/nix/store/").split("-", 1)[0]
         return job_id, drv_path, out_path
 

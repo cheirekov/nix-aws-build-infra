@@ -840,11 +840,11 @@ def test_resolve_target_content_addressed(
     app = _job_app(tmp_path, monkeypatch)
     drv = "/nix/store/y6028bz1g05lmsrk1rzg82xqkfrrciqg-probe.drv"
     out = "/nix/store/vi10gy22xjzl44lgww5gvvsmcz9v4xvk-probe"
-    payload = json.dumps({drv: {"outputs": {"out": {"path": out}}}})
-    monkeypatch.setattr(
-        "nix_aws.cli.subprocess.run",
-        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=payload, stderr=""),
-    )
+    def fake_run(cmd: list[str], *a: object, **k: object) -> subprocess.CompletedProcess:
+        value = drv if cmd[-1].endswith(".drvPath") else out
+        return subprocess.CompletedProcess(cmd, 0, stdout=value, stderr="")
+
+    monkeypatch.setattr("nix_aws.cli.subprocess.run", fake_run)
     job_id, drv_path, out_path = app.resolve_target(".#probe")
     assert job_id == "y6028bz1g05lmsrk1rzg82xqkfrrciqg"
     assert drv_path == drv
