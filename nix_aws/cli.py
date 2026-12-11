@@ -1465,6 +1465,91 @@ class App:
     def job_state_file(self, job_id: str) -> pathlib.Path:
         return self.runtime_dir / f"job-{job_id}.json"
 
+    def resolve_target(self, installable: str) -> tuple[str, str, str]:
+        """Return (job_id, drv_path, out_path) content-addressed by the derivation.
+
+        Nix derives the derivation path from every build input, so identical
+        inputs always produce the same job id. Re-submitting a target is
+        idempotent and deduplicates against an in-flight or cached job.
+        """
+        result = subprocess.run(
+            ["nix", "derivation", "show", installable],
+            check=False,
+            text=True,
+            capture_output=True,
+        )
+        if result.returncode != 0:
+            tail = result.stderr.strip()[-500:]
+            raise NixAwsError(f"cannot evaluate {installable!r} to a derivation: {tail}")
+        try:
+            shown = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise NixAwsError(
+                f"nix derivation show returned invalid JSON for {installable!r}"
+            ) from exc
+        if not shown:
+            raise NixAwsError(f"{installable!r} did not resolve to a derivation")
+        drv_path = next(iter(shown))
+        outputs = shown[drv_path].get("outputs", {})
+        if not outputs:
+            raise NixAwsError(f"{installable!r} has no derivation outputs")
+        out = outputs.get("out") or next(iter(outputs.values()))
+        out_path = str(out["path"])
+        job_id = drv_path.removeprefix("/nix/store/").split("-", 1)[0]
+        return job_id, drv_path, out_path
+
+    def job_marker(self, state: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return json.loads(self.ssm_value(state["status_parameter"]))
+        except (NixAwsError, subprocess.CalledProcessError, json.JSONDecodeError, KeyError):
+            return {"state": "running"}
+
+    def job_existing(self, job_id: str) -> dict[str, Any] | None:
+        """Return an in-flight or completed job for this content-addressed id.
+
+        A local cached record needs no SSM marker. The shared SSM status gives
+        cross-machine deduplication while a builder is running or has finished.
+        """
+        state_file = self.job_state_file(job_id)
+        if state_file.exists():
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            if state.get("cached") and state.get("result_path"):
+                return {
+                    "job_id": job_id, "state": "completed", "cached": True,
+                    "result_path": state["result_path"], "deduplicated": True,
+                }
+        try:
+            marker = json.loads(self.ssm_value(f"/{self.project}/jobs/{job_id}/status"))
+        except (NixAwsError, subprocess.CalledProcessError, json.JSONDecodeError):
+            return None
+        marker_state = marker.get("state")
+        if marker_state == "completed" and marker.get("result_path"):
+            return {
+                "job_id": job_id, "state": "completed", "cached": True,
+                "result_path": marker["result_path"], "deduplicated": True,
+            }
+        if marker_state in ("running", "building", "provisioning"):
+            return {"job_id": job_id, "state": marker_state, "deduplicated": True}
+        return None
+
+    def job_record_cached(
+        self, job_id: str, system: str, profile_name: str, installable: str, out_path: str
+    ) -> str:
+        state = {
+            "job_id": job_id, "system": system, "profile": profile_name,
+            "installable": installable, "result_path": out_path,
+            "state": "completed", "cached": True,
+            "status_parameter": f"/{self.project}/jobs/{job_id}/status",
+        }
+        state_file = self.job_state_file(job_id)
+        state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        state_file.chmod(0o600)
+        print(json.dumps({
+            "job_id": job_id, "state": "completed", "cached": True,
+            "result_path": out_path, "deduplicated": True,
+        }, indent=2))
+        return job_id
+
     def stage_job_source(
         self, installable: str, config: dict[str, Any], job_id: str
     ) -> tuple[str, str, str]:
@@ -1497,12 +1582,19 @@ class App:
     def job_submit(
         self, installable: str, system: str, profile_name: str, allow_budget_override: bool
     ) -> str:
+        job_id, _drv_path, out_path = self.resolve_target(installable)
         self.require_operator_identity()
         config = self.provisioner_config()
+        cache_url = str(config["cache_url"])
+        if self.path_in_store(cache_url, out_path):
+            return self.job_record_cached(job_id, system, profile_name, installable, out_path)
+        existing = self.job_existing(job_id)
+        if existing is not None:
+            print(json.dumps(existing, indent=2))
+            return job_id
         lock_table = str(config["build_lock_table"])
         profile = PROFILES[(system, profile_name)]
         self.budget_preflight(lock_table, system, profile_name, allow_budget_override)
-        job_id = uuid.uuid4().hex
         expires_at = int(time.time()) + profile.ttl_hours * 3600
         lease_id = self.lock_acquire(lock_table, job_id, expires_at + 900)
         source_kind, source_ref, job_installable = self.stage_job_source(installable, config, job_id)
@@ -1575,6 +1667,13 @@ class App:
             before_attempt=lambda: self.lease_manager().touch(lock_table, job_id, lease_id, "launching"),
         )
         self.lease_manager().touch(lock_table, job_id, lease_id, "active", instance_id=instance_id, fleet_id=fleet_id)
+        self.aws(
+            "ssm", "put-parameter", "--name", status_parameter, "--type", "String",
+            "--overwrite", "--value", json.dumps({
+                "state": "building", "job_id": job_id,
+                "instance_id": instance_id, "started_at": int(time.time()),
+            }, separators=(",", ":")),
+        )
         job_state = {
             "job_id": job_id, "system": system, "profile": profile_name,
             "instance_id": instance_id, "fleet_id": fleet_id,
@@ -1590,11 +1689,12 @@ class App:
 
     def job_status(self, job_id: str) -> dict[str, Any]:
         state = json.loads(self.job_state_file(job_id).read_text(encoding="utf-8"))
-        try:
-            marker = json.loads(self.ssm_value(state["status_parameter"]))
-        except (NixAwsError, subprocess.CalledProcessError, json.JSONDecodeError):
-            marker = {"state": "running"}
-        return {"job_id": job_id, **marker}
+        if state.get("cached") and state.get("result_path"):
+            return {
+                "job_id": job_id, "state": "completed", "cached": True,
+                "result_path": state["result_path"],
+            }
+        return {"job_id": job_id, **self.job_marker(state)}
 
     def job_fetch(self, job_id: str) -> int:
         marker = self.job_status(job_id)
@@ -1680,6 +1780,10 @@ def parser() -> argparse.ArgumentParser:
     job_status.add_argument("job_id")
     job_fetch = job_commands.add_parser("fetch")
     job_fetch.add_argument("job_id")
+    job_consume = job_commands.add_parser(
+        "consume", help="substitute a completed job result into the local store"
+    )
+    job_consume.add_argument("job_id")
 
     logs = commands.add_parser("logs")
     log_commands = logs.add_subparsers(dest="logs_command", required=True)

@@ -823,3 +823,156 @@ def test_job_submit_parser() -> None:
     assert args.job_command == "submit"
     assert args.system == "aarch64-linux"
     assert parser().parse_args(["job", "status", "j1"]).job_command == "status"
+
+
+def _job_app(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> App:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    return App(argparse.Namespace())
+
+
+def test_resolve_target_content_addressed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _job_app(tmp_path, monkeypatch)
+    drv = "/nix/store/y6028bz1g05lmsrk1rzg82xqkfrrciqg-probe.drv"
+    out = "/nix/store/vi10gy22xjzl44lgww5gvvsmcz9v4xvk-probe"
+    payload = json.dumps({drv: {"outputs": {"out": {"path": out}}}})
+    monkeypatch.setattr(
+        "nix_aws.cli.subprocess.run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=payload, stderr=""),
+    )
+    job_id, drv_path, out_path = app.resolve_target(".#probe")
+    assert job_id == "y6028bz1g05lmsrk1rzg82xqkfrrciqg"
+    assert drv_path == drv
+    assert out_path == out
+
+
+def test_resolve_target_eval_failure(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _job_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "nix_aws.cli.subprocess.run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 1, stdout="", stderr="error: boom"),
+    )
+    with pytest.raises(NixAwsError):
+        app.resolve_target(".#bad")
+
+
+def test_job_submit_cache_hit_skips_builder(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _job_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        app, "resolve_target", lambda _i: ("jhash", "/nix/store/jhash-x.drv", "/nix/store/out-x")
+    )
+    monkeypatch.setattr(app, "require_operator_identity", dict)
+    monkeypatch.setattr(
+        app, "provisioner_config",
+        lambda: {"cache_url": "https://cache.example.test", "build_lock_table": "t"},
+    )
+    monkeypatch.setattr(app, "path_in_store", lambda _u, _p: True)
+    provisioned: list[int] = []
+    monkeypatch.setattr(
+        app, "create_spot_fleet", lambda *a, **k: provisioned.append(1) or ("f", "i")
+    )
+    assert app.job_submit(".#x", "x86_64-linux", "standard", False) == "jhash"
+    assert not provisioned
+    state = json.loads(app.job_state_file("jhash").read_text())
+    assert state["cached"] is True
+    assert state["result_path"] == "/nix/store/out-x"
+
+
+def test_job_submit_dedup_inflight(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _job_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        app, "resolve_target", lambda _i: ("jhash", "/nix/store/jhash-x.drv", "/nix/store/out-x")
+    )
+    monkeypatch.setattr(app, "require_operator_identity", dict)
+    monkeypatch.setattr(
+        app, "provisioner_config",
+        lambda: {"cache_url": "https://cache.example.test", "build_lock_table": "t"},
+    )
+    monkeypatch.setattr(app, "path_in_store", lambda _u, _p: False)
+    monkeypatch.setattr(
+        app, "job_existing",
+        lambda _j: {"job_id": "jhash", "state": "building", "deduplicated": True},
+    )
+    provisioned: list[int] = []
+    monkeypatch.setattr(
+        app, "create_spot_fleet", lambda *a, **k: provisioned.append(1) or ("f", "i")
+    )
+    assert app.job_submit(".#x", "x86_64-linux", "standard", False) == "jhash"
+    assert not provisioned
+
+
+def test_job_existing_local_cached(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _job_app(tmp_path, monkeypatch)
+    app.job_state_file("j1").write_text(json.dumps({"cached": True, "result_path": "/nix/store/x"}))
+    existing = app.job_existing("j1")
+    assert existing is not None
+    assert existing["state"] == "completed"
+    assert existing["cached"] is True
+    assert existing["deduplicated"] is True
+
+
+def test_job_existing_ssm_building(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _job_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(app, "ssm_value", lambda _n: json.dumps({"state": "building"}))
+    existing = app.job_existing("j1")
+    assert existing is not None
+    assert existing["state"] == "building"
+
+
+def test_job_existing_ssm_completed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _job_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        app, "ssm_value",
+        lambda _n: json.dumps({"state": "completed", "result_path": "/nix/store/x"}),
+    )
+    existing = app.job_existing("j1")
+    assert existing is not None
+    assert existing["state"] == "completed"
+    assert existing["result_path"] == "/nix/store/x"
+
+
+def test_job_existing_failed_returns_none(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _job_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(app, "ssm_value", lambda _n: json.dumps({"state": "failed"}))
+    assert app.job_existing("j1") is None
+
+
+def test_job_existing_absent_returns_none(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _job_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        app, "ssm_value", lambda *_a: (_ for _ in ()).throw(NixAwsError("missing"))
+    )
+    assert app.job_existing("j1") is None
+
+
+def test_job_status_local_cached(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _job_app(tmp_path, monkeypatch)
+    app.job_state_file("j1").write_text(json.dumps({"cached": True, "result_path": "/nix/store/x"}))
+    status = app.job_status("j1")
+    assert status["state"] == "completed"
+    assert status["cached"] is True
+    assert status["result_path"] == "/nix/store/x"
+
+
+def test_job_consume_parser() -> None:
+    assert parser().parse_args(["job", "consume", "j1"]).job_command == "consume"

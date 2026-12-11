@@ -173,25 +173,30 @@ if [[ "${run_mode}" == "build-job" ]]; then
     src="${source_ref}"
   fi
   log "job ${job_id} building ${installable} (source ${source_kind})"
+  build_log="${job_dir}/build.log"
   set +e
   if [[ -d "${src}" ]]; then
-    (cd "${src}" && PATH="${runner_path}" nix build "${installable}" --out-link "${job_dir}/result")
+    (cd "${src}" && PATH="${runner_path}" nix build "${installable}" --out-link "${job_dir}/result") 2>&1 | tee "${build_log}"
   else
-    PATH="${runner_path}" nix build "${installable}" --out-link "${job_dir}/result"
+    PATH="${runner_path}" nix build "${installable}" --out-link "${job_dir}/result" 2>&1 | tee "${build_log}"
   fi
-  build_status=$?
+  build_status=${PIPESTATUS[0]}
   set -e
   result_path=""
   if [[ -e "${job_dir}/result" ]]; then
     result_path="$(readlink -f "${job_dir}/result")"
   fi
-  job_state="completed"
-  if ((build_status != 0)); then
-    job_state="failed"
+  if ((build_status == 0)); then
+    marker="$(jq -cn --arg state completed --arg result "${result_path}" --argjson code 0 '{state:$state,result_path:$result,exit_code:$code}')"
+  else
+    excerpt="$(tail -n 40 "${build_log}" 2>/dev/null || true)"
+    message="$(tail -n 1 "${build_log}" 2>/dev/null || true)"
+    marker="$(jq -cn --arg state failed --arg result "${result_path}" --argjson code "${build_status}" \
+      --arg message "${message}" --arg excerpt "${excerpt}" \
+      '{state:$state,result_path:$result,exit_code:$code,error:{kind:"build",message:$message,log_excerpt:$excerpt}}')"
   fi
-  marker="$(jq -cn --arg state "${job_state}" --arg result "${result_path}" --argjson code "${build_status}" '{state:$state,result_path:$result,exit_code:$code}')"
   aws_retry aws ssm put-parameter --region "${aws_region}" --name "${status_parameter}" --type String --value "${marker}" --overwrite >/dev/null
-  log "job ${job_id} ${job_state} (exit ${build_status}); shutting down"
+  log "job ${job_id} finished (exit ${build_status}); shutting down"
   shutdown -h now
   exit "${build_status}"
 fi
