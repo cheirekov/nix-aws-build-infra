@@ -232,6 +232,7 @@ resource "aws_sfn_state_machine" "build" {
         Parameters = { action = "check_cache", "job.$" = "$" }
         ResultPath = "$"
         Retry      = local.job_task_retry
+        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "Finalize" }]
         Next       = "CacheChoice"
       }
       CacheChoice = {
@@ -245,6 +246,7 @@ resource "aws_sfn_state_machine" "build" {
         Parameters = { action = "reserve", "job.$" = "$" }
         ResultPath = "$"
         Retry      = local.job_task_retry
+        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "Finalize" }]
         Next       = "ReserveChoice"
       }
       ReserveChoice = {
@@ -276,6 +278,7 @@ resource "aws_sfn_state_machine" "build" {
         Parameters = { action = "check_status", "job.$" = "$" }
         ResultPath = "$"
         Retry      = local.job_task_retry
+        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "Finalize" }]
         Next       = "StatusChoice"
       }
       StatusChoice = {

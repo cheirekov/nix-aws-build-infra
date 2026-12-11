@@ -257,3 +257,12 @@ def test_check_status_transient_describe_waits(orch):
     result = mod.check_status(_job(instance_id="i-1", expires_at=9999999999))
     assert result["build_state"] == "building"
     assert result["instance_state"] == "unknown"
+
+
+def test_finalize_writes_status_marker(orch, monkeypatch):
+    mod, clients, ddb, _table = orch
+    monkeypatch.setattr(mod, "NOTIFY_TOPIC_ARN", "")
+    result = mod.finalize(_job(build_state="failed", started_at=1, error={"kind": "infra", "message": "interrupted"}))
+    assert result["state"] == "failed"
+    clients["ssm"].put_parameter.assert_called()
+    ddb.update_item.assert_called_once()

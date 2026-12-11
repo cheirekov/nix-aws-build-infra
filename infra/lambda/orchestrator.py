@@ -342,6 +342,12 @@ def finalize(job):
         job, state=job["state"], result_path=job.get("result_path", ""),
         cost_usd=cost, ended_at=_now(),
     )
+    _put_status(job["job_id"], {
+        "state": job["state"],
+        "result_path": job.get("result_path", ""),
+        "error": job.get("error"),
+        "exit_code": 0 if completed else 1,
+    })
     if NOTIFY_TOPIC_ARN:
         sns.publish(
             TopicArn=NOTIFY_TOPIC_ARN,

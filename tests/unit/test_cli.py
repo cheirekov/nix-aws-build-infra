@@ -1039,3 +1039,75 @@ def test_job_start_parser() -> None:
     args = parser().parse_args(["job", "start", ".#x", "--system", "aarch64-linux"])
     assert args.job_command == "start"
     assert args.system == "aarch64-linux"
+
+
+def test_plan_failed_dry_run_reports_error(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _job_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "nix_aws.cli.subprocess.run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 1, stdout="", stderr="error: attribute not found"),
+    )
+    monkeypatch.setattr(app, "load_telemetry", dict)
+    monkeypatch.setattr(app, "estimate", lambda *a: (_ for _ in ()).throw(NixAwsError("no aws")))
+    result = app.plan(".#bad", "x86_64-linux", "standard", [])
+    assert result["recommendation"] == "error"
+    assert result["confidence"] == "unknown"
+    assert result["dry_run_status"] == 1
+    assert "attribute not found" in result["error"]
+
+
+def test_plan_dry_run_accepts_flake_config(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _job_app(tmp_path, monkeypatch)
+    cmds: list[list[str]] = []
+    dry = """these 1 derivations will be built:
+  /nix/store/aaa-foo.drv
+"""
+
+    def fake_run(cmd: list[str], *a: object, **k: object) -> subprocess.CompletedProcess:
+        cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout=dry, stderr="")
+
+    monkeypatch.setattr("nix_aws.cli.subprocess.run", fake_run)
+    monkeypatch.setattr(app, "load_telemetry", dict)
+    monkeypatch.setattr(app, "estimate", lambda *a: (_ for _ in ()).throw(NixAwsError("no aws")))
+    app.plan(".#foo", "x86_64-linux", "standard", [])
+    assert "--accept-flake-config" in cmds[0]
+
+
+def test_plan_reports_heavy_matched(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _job_app(tmp_path, monkeypatch)
+    dry = """these 2 derivations will be built:
+  /nix/store/aaa-firefox-153.drv
+  /nix/store/bbb-llvm-19.drv
+"""
+    monkeypatch.setattr(
+        "nix_aws.cli.subprocess.run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=dry, stderr=""),
+    )
+    monkeypatch.setattr(app, "load_telemetry", dict)
+    monkeypatch.setattr(app, "estimate", lambda *a: (_ for _ in ()).throw(NixAwsError("no aws")))
+    result = app.plan(".#x", "x86_64-linux", "standard", [])
+    assert result["heavy_matched"] == 2
+    assert result["estimated_build_seconds"] == 6000.0
+
+
+def test_job_status_orchestrated_execution_failed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _job_app(tmp_path, monkeypatch)
+    app.job_state_file("j1").write_text(json.dumps({
+        "status_parameter": "/p/jobs/j1/status",
+        "orchestrated": True,
+        "execution_arn": "arn:aws:states:eu-central-1:123:execution:sm:j1",
+    }))
+    monkeypatch.setattr(app, "ssm_value", lambda *_a: (_ for _ in ()).throw(NixAwsError("missing")))
+    monkeypatch.setattr(app, "execution_status", lambda _arn: "FAILED")
+    result = app.job_status("j1")
+    assert result["state"] == "failed"
+    assert result["error"]["kind"] == "infra"

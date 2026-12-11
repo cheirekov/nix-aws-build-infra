@@ -650,7 +650,7 @@ class App:
         nix_args: Sequence[str],
     ) -> dict[str, Any]:
         dry = subprocess.run(
-            ["nix", "build", "--dry-run", installable, *nix_args],
+            ["nix", "build", "--dry-run", "--accept-flake-config", installable, *nix_args],
             check=False,
             text=True,
             capture_output=True,
@@ -663,6 +663,7 @@ class App:
             by_name[name] = max(by_name.get(name, 0.0), seconds)
         estimated = 0.0
         matched = 0
+        heavy_matched = 0
         for drv in to_build:
             seconds = history.get(drv)
             if seconds is None:
@@ -674,6 +675,7 @@ class App:
                 heavy = self.heavy_derivation_seconds(self.derivation_name(drv))
                 if heavy is not None:
                     estimated += heavy
+                    heavy_matched += 1
         total = len(to_build) + len(to_fetch)
         coverage = round(100.0 * len(to_fetch) / total, 1) if total else 100.0
         if to_build and matched == len(to_build):
@@ -698,13 +700,16 @@ class App:
             }
         except NixAwsError:
             cost = None
-        if not to_build:
+        if dry.returncode != 0:
+            recommendation = "error"
+            confidence = "unknown"
+        elif not to_build:
             recommendation = "substitute"
         elif estimated <= threshold_min * 60:
             recommendation = "local"
         else:
             recommendation = "ask-remote"
-        return {
+        result = {
             "installable": installable,
             "system": system,
             "profile": profile_name,
@@ -719,7 +724,17 @@ class App:
             "threshold": {"minutes": threshold_min, "usd": threshold_usd},
             "recommendation": recommendation,
             "dry_run_status": dry.returncode,
+            "heavy_matched": heavy_matched,
         }
+        if dry.returncode != 0:
+            result["error"] = (dry.stderr.strip() or dry.stdout.strip())[-600:]
+            result["coverage_note"] = "dry-run failed; coverage and estimate are unknown"
+        else:
+            result["coverage_note"] = (
+                "coverage reflects the substituters trusted for this dry-run; the remote "
+                "builder also substitutes from the project cache through its instance role"
+            )
+        return result
 
     def state_save(self, state: SessionState) -> None:
         temporary = self.state_file.with_suffix(".tmp")
@@ -1757,6 +1772,15 @@ class App:
         print(json.dumps({"job_id": job_id, "instance_id": instance_id, "status_parameter": status_parameter, "source_kind": source_kind}, indent=2))
         return job_id
 
+    def execution_status(self, execution_arn: str) -> str:
+        try:
+            data = self.aws_json(
+                "stepfunctions", "describe-execution", "--execution-arn", execution_arn
+            )
+        except (NixAwsError, subprocess.CalledProcessError):
+            return ""
+        return str(data.get("status", ""))
+
     def job_status(self, job_id: str) -> dict[str, Any]:
         state = json.loads(self.job_state_file(job_id).read_text(encoding="utf-8"))
         if state.get("cached") and state.get("result_path"):
@@ -1764,7 +1788,21 @@ class App:
                 "job_id": job_id, "state": "completed", "cached": True,
                 "result_path": state["result_path"],
             }
-        return {"job_id": job_id, **self.job_marker(state)}
+        marker = self.job_marker(state)
+        result = {"job_id": job_id, **marker}
+        if (
+            state.get("orchestrated")
+            and state.get("execution_arn")
+            and marker.get("state") not in ("completed", "failed")
+        ):
+            status = self.execution_status(state["execution_arn"])
+            if status in ("FAILED", "TIMED_OUT", "ABORTED"):
+                result["state"] = "failed"
+                result["error"] = {
+                    "kind": "infra",
+                    "message": f"orchestrator execution {status}",
+                }
+        return result
 
     def job_fetch(self, job_id: str) -> int:
         marker = self.job_status(job_id)
