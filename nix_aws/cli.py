@@ -1629,7 +1629,8 @@ class App:
             subprocess.run(
                 [
                     "tar", "--zstd", "-cf", str(archive), "-C", str(root),
-                    "--exclude=.git", "--exclude=*.key", "--exclude=.secrets",
+                    "--exclude=.git", "--exclude=*.key", "--exclude=*.age",
+                    "--exclude=keys", "--exclude=.secrets", "--exclude=credentials.json",
                     "--exclude=result", "--exclude=.deployment", "."
                 ],
                 check=True,

@@ -767,6 +767,9 @@ def test_stage_job_source_local_path_excludes_secrets(
     assert ref == "staging/j1/src.tar.zst"
     assert inst == ".#nixosConfigurations.x"
     assert "--exclude=*.key" in cmds[0]
+    assert "--exclude=*.age" in cmds[0]
+    assert "--exclude=keys" in cmds[0]
+    assert "--exclude=credentials.json" in cmds[0]
     assert s3[0][:2] == ("s3", "cp")
 
 
