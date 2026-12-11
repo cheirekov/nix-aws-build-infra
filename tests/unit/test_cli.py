@@ -976,3 +976,66 @@ def test_job_status_local_cached(
 
 def test_job_consume_parser() -> None:
     assert parser().parse_args(["job", "consume", "j1"]).job_command == "consume"
+
+
+def test_job_start_starts_execution(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _job_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        app, "resolve_target", lambda _i: ("jhash", "/nix/store/jhash-x.drv", "/nix/store/out-x")
+    )
+    monkeypatch.setattr(app, "require_operator_identity", dict)
+    monkeypatch.setattr(
+        app, "provisioner_config",
+        lambda: {
+            "cache_url": "https://cache.example.test",
+            "build_lock_table": "t",
+            "cache_bucket": "b",
+            "build_state_machine_arn": "arn:aws:states:eu-central-1:123:stateMachine:proj-build",
+        },
+    )
+    monkeypatch.setattr(app, "path_in_store", lambda _u, _p: False)
+    monkeypatch.setattr(app, "job_existing", lambda _j: None)
+    monkeypatch.setattr(app, "stage_job_source", lambda _i, _c, _j: ("flake", ".#x", ".#x"))
+    calls: list[tuple] = []
+
+    def fake_aws_json(*args: object) -> dict:
+        calls.append(args)
+        return {"executionArn": "arn:aws:states:eu-central-1:123:execution:proj-build:jhash-1"}
+
+    monkeypatch.setattr(app, "aws_json", fake_aws_json)
+    provisioned: list[int] = []
+    monkeypatch.setattr(
+        app, "create_spot_fleet", lambda *a, **k: provisioned.append(1) or ("f", "i")
+    )
+    assert app.job_start(".#x", "x86_64-linux", "standard", False) == "jhash"
+    assert not provisioned
+    assert calls[0][:2] == ("stepfunctions", "start-execution")
+    state = json.loads(app.job_state_file("jhash").read_text())
+    assert state["orchestrated"] is True
+    assert state["execution_arn"].startswith("arn:aws:states")
+
+
+def test_job_start_requires_deployed_orchestrator(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _job_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        app, "resolve_target", lambda _i: ("jhash", "/nix/store/jhash-x.drv", "/nix/store/out-x")
+    )
+    monkeypatch.setattr(app, "require_operator_identity", dict)
+    monkeypatch.setattr(
+        app, "provisioner_config",
+        lambda: {"cache_url": "https://cache.example.test", "build_lock_table": "t"},
+    )
+    monkeypatch.setattr(app, "path_in_store", lambda _u, _p: False)
+    monkeypatch.setattr(app, "job_existing", lambda _j: None)
+    with pytest.raises(NixAwsError):
+        app.job_start(".#x", "x86_64-linux", "standard", False)
+
+
+def test_job_start_parser() -> None:
+    args = parser().parse_args(["job", "start", ".#x", "--system", "aarch64-linux"])
+    assert args.job_command == "start"
+    assert args.system == "aarch64-linux"

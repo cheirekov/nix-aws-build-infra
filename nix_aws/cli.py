@@ -1550,6 +1550,51 @@ class App:
         }, indent=2))
         return job_id
 
+    def job_start_orchestrated(
+        self,
+        job_id: str,
+        installable: str,
+        system: str,
+        profile_name: str,
+        config: dict[str, Any],
+        out_path: str,
+        drv_path: str,
+    ) -> str:
+        state_machine_arn = config.get("build_state_machine_arn")
+        if not state_machine_arn:
+            raise NixAwsError(
+                "the build orchestrator is not deployed yet; use nix-aws job submit "
+                "or apply infra/jobs.tf first"
+            )
+        source_kind, source_ref, job_installable = self.stage_job_source(
+            installable, config, job_id
+        )
+        job_input = {
+            "job_id": job_id, "installable": job_installable, "system": system,
+            "profile": profile_name, "out_path": out_path, "drv_path": drv_path,
+            "source_kind": source_kind, "source_ref": source_ref, "attempts": 0,
+        }
+        execution = self.aws_json(
+            "stepfunctions", "start-execution",
+            "--state-machine-arn", str(state_machine_arn),
+            "--name", f"{job_id}-{uuid.uuid4().hex[:8]}",
+            "--input", json.dumps(job_input, separators=(",", ":")),
+        )
+        execution_arn = str(execution["executionArn"])
+        state = {
+            "job_id": job_id, "system": system, "profile": profile_name,
+            "installable": job_installable, "out_path": out_path,
+            "status_parameter": f"/{self.project}/jobs/{job_id}/status",
+            "execution_arn": execution_arn, "orchestrated": True,
+        }
+        state_file = self.job_state_file(job_id)
+        state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        state_file.chmod(0o600)
+        print(json.dumps({
+            "job_id": job_id, "execution_arn": execution_arn, "orchestrated": True,
+        }, indent=2))
+        return job_id
+
     def stage_job_source(
         self, installable: str, config: dict[str, Any], job_id: str
     ) -> tuple[str, str, str]:
@@ -1582,6 +1627,27 @@ class App:
     def job_submit(
         self, installable: str, system: str, profile_name: str, allow_budget_override: bool
     ) -> str:
+        return self._job_submit(
+            installable, system, profile_name, allow_budget_override, orchestrated=False
+        )
+
+    def job_start(
+        self, installable: str, system: str, profile_name: str, allow_budget_override: bool
+    ) -> str:
+        """Submit to the cloud orchestrator and disconnect (agent-oriented path)."""
+        return self._job_submit(
+            installable, system, profile_name, allow_budget_override, orchestrated=True
+        )
+
+    def _job_submit(
+        self,
+        installable: str,
+        system: str,
+        profile_name: str,
+        allow_budget_override: bool,
+        *,
+        orchestrated: bool,
+    ) -> str:
         job_id, _drv_path, out_path = self.resolve_target(installable)
         self.require_operator_identity()
         config = self.provisioner_config()
@@ -1592,6 +1658,10 @@ class App:
         if existing is not None:
             print(json.dumps(existing, indent=2))
             return job_id
+        if orchestrated:
+            return self.job_start_orchestrated(
+                job_id, installable, system, profile_name, config, out_path, _drv_path
+            )
         lock_table = str(config["build_lock_table"])
         profile = PROFILES[(system, profile_name)]
         self.budget_preflight(lock_table, system, profile_name, allow_budget_override)
@@ -1776,6 +1846,15 @@ def parser() -> argparse.ArgumentParser:
     job_submit.add_argument("--system", choices=("x86_64-linux", "aarch64-linux"), default="x86_64-linux")
     job_submit.add_argument("--profile", choices=("standard", "large"), default="standard")
     job_submit.add_argument("--allow-budget-override", action="store_true")
+    job_start = job_commands.add_parser(
+        "start", help="submit to the cloud orchestrator and disconnect"
+    )
+    job_start.add_argument("installable")
+    job_start.add_argument(
+        "--system", choices=("x86_64-linux", "aarch64-linux"), default="x86_64-linux"
+    )
+    job_start.add_argument("--profile", choices=("standard", "large"), default="standard")
+    job_start.add_argument("--allow-budget-override", action="store_true")
     job_status = job_commands.add_parser("status")
     job_status.add_argument("job_id")
     job_fetch = job_commands.add_parser("fetch")
@@ -1882,6 +1961,9 @@ def run(args: argparse.Namespace) -> int:
     if args.command == "job":
         if args.job_command == "submit":
             app.job_submit(args.installable, args.system, args.profile, args.allow_budget_override)
+            return 0
+        if args.job_command == "start":
+            app.job_start(args.installable, args.system, args.profile, args.allow_budget_override)
             return 0
         if args.job_command == "status":
             print(json.dumps(app.job_status(args.job_id), indent=2))

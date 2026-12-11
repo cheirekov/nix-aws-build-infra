@@ -188,6 +188,8 @@ resource "aws_ssm_parameter" "provisioner_config" {
     local_cache_signing_secret_arn = aws_secretsmanager_secret.cache_local_signing_key.arn
     cache_url                      = "https://${aws_cloudfront_distribution.cache.domain_name}"
     build_lock_table               = aws_dynamodb_table.build_lock.name
+    jobs_table                     = aws_dynamodb_table.jobs.name
+    build_state_machine_arn        = aws_sfn_state_machine.build.arn
     instance_profile_name          = aws_iam_instance_profile.runner.name
     local_instance_profile_name    = aws_iam_instance_profile.local_runner.name
     kms_key_id                     = aws_kms_key.runner_config.arn
