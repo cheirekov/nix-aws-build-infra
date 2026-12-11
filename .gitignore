@@ -13,6 +13,7 @@ result-*
 infra/.terraform/
 infra/backend.hcl
 infra/.watchdog.zip
+infra/.orchestrator.zip
 infra/*.tfplan
 infra/terraform.tfstate*
 infra/crash.log
