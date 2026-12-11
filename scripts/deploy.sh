@@ -145,8 +145,8 @@ packer build \
 popd >/dev/null
 
 for nix_system in x86_64-linux aarch64-linux; do
-  artifact_id="$(jq -er --arg system "${nix_system}" \
-    '.builds[] | select(.name | startswith($system + ".")) | .artifact_id' \
+  artifact_id="$(jq -er --arg arch "${nix_system%%-*}" \
+    '.builds[] | select(.name | contains($arch)) | .artifact_id' \
     "${repo_root}/packer/manifest.json")"
   ami_id="${artifact_id##*:}"
   if [[ ! "${ami_id}" =~ ^ami-[[:xdigit:]]+$ ]]; then
