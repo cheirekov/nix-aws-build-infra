@@ -92,6 +92,7 @@ data "aws_iam_policy_document" "orchestrator" {
       "ec2:CreateFleet",
       "ec2:CreateLaunchTemplate",
       "ec2:DescribeInstances",
+      "ec2:RunInstances",
     ]
     resources = ["*"]
   }
