@@ -138,10 +138,25 @@ is the completion signal). Notification is optional, not required for correctnes
 
 ## GitHub CI/CD integration
 
-A reusable GitHub workflow (workflow_dispatch or push/PR) calls the Job API with
-OIDC auth, then reports the job as a GitHub check run. The same orchestrator
-serves agent and CI builds. GitHub provides the CI trigger and check UI; the
-service provides the build lifecycle.
+GitHub is a trigger, not the build runtime. A push/PR or workflow_dispatch fires
+a webhook to the Job API (API Gateway), which starts the orchestrator. The build
+runs on an ephemeral AWS spot worker registered as a self-hosted runner, and the
+result is reported back as a GitHub check run.
+
+### GitHub Free Tier cost (verified against official billing docs)
+
+Self-hosted runners are free and do not consume included compute or incur a
+platform charge. GitHub Free includes $12/month of compute for GitHub-hosted
+runners in private repos (about 2000 Linux minutes); public repos are free on
+standard GitHub-hosted runners. A proposed $0.002/min self-hosted charge for
+private repos (announced Dec 2025) is not reflected in the current docs; the
+design is robust either way because orchestration runs in AWS.
+
+With Step Functions orchestration in AWS plus ephemeral self-hosted AWS workers
+and a webhook trigger, GitHub consumption is ~0 minutes / $0 of the $12. The
+dynamic runner is the ephemeral spot instance: spun up per job, terminated after,
+paid only for build duration. Using GitHub-hosted runners for heavy builds would
+instead burn 60-120 minutes per firefox-esr build and exhaust the allowance.
 
 ## Skill integration
 
@@ -149,6 +164,26 @@ Evolve `nix-build-router` into the service client: estimate (plan) -> decide
 local vs service -> submit (idempotent) -> return control -> status/consume by
 substitution. The skill handles vault auth transparently and surfaces only
 genuine build errors. The agent invokes the skill, not raw AWS commands.
+
+### Skill synchronization (gears, not fights)
+
+The service uses its own IAM role (instance role for workers, OIDC for GitHub).
+The agent vault is needed only for the brief submit call, never for the build.
+A vault window expiring mid-build therefore no longer matters, removing the
+worst friction: waiting for an unlock while the agent improvises workarounds.
+
+Clear contracts, each skill hands off cleanly to the next:
+
+- `vault-access` owns auth and exposes an "ensure unlocked" primitive: relay the
+  approval link once, wait cleanly, no improvisation.
+- `nix-build-router` conducts: reads project state via `project-evidence-context`,
+  estimates, decides, calls `vault-access` for auth once, submits, disconnects,
+  later consumes from the cache. It never bypasses `vault-access`.
+- The service builds autonomously under its own role.
+- The cache is the consumption interface.
+
+The credential-caching workaround becomes unnecessary because the build does not
+depend on the agent vault.
 
 ## Provider portability
 
@@ -168,10 +203,15 @@ genuine build errors. The agent invokes the skill, not raw AWS commands.
 
 ## Open decisions
 
-- Primary orchestrator: Step Functions (serverless) vs GitHub Actions. Proposed:
-  Step Functions as the single orchestrator, GitHub triggers it.
-- Job identity: target derivation hash (proposed) vs input hash.
-- Notification: webhook vs poll-only (proposed: both, cache is the source of truth).
+Resolved:
+
+- Primary orchestrator: Step Functions as the single orchestrator; GitHub is a
+  webhook trigger. Chosen for Free Tier cost (self-hosted workers, ~0 GitHub minutes).
+- Job identity: target derivation hash (content-addressed, re-submit = cache hit).
+- Notification: webhook plus poll, with the cache as the source of truth.
+
+Still open:
+
 - Local private source staging security: dedicated staging bucket (hardened).
 
 ## Not a rewrite
