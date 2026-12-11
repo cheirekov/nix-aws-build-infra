@@ -1462,6 +1462,154 @@ class App:
         if not quiet:
             print("[nix-aws] session saved: outputs cached, builder terminated, lease released")
 
+    def job_state_file(self, job_id: str) -> pathlib.Path:
+        return self.runtime_dir / f"job-{job_id}.json"
+
+    def stage_job_source(
+        self, installable: str, config: dict[str, Any], job_id: str
+    ) -> tuple[str, str, str]:
+        """Return (source_kind, source_ref, job_installable) for the remote build.
+
+        A local flake path is tarred (excluding secrets and VCS metadata) and
+        staged to the cache bucket staging prefix; a flake reference is fetched
+        by the remote directly. Decoupling the build from the SSH tunnel means
+        the remote evaluates and builds autonomously and publishes to the cache.
+        """
+        path_part, _, attr = installable.partition("#")
+        candidate = pathlib.Path(path_part) if path_part else pathlib.Path(".")
+        if path_part and candidate.exists():
+            root = candidate.resolve()
+            staging_key = f"staging/{job_id}/src.tar.zst"
+            archive = self.runtime_dir / f"job-src-{job_id}.tar.zst"
+            subprocess.run(
+                [
+                    "tar", "--zstd", "-cf", str(archive), "-C", str(root),
+                    "--exclude=.git", "--exclude=*.key", "--exclude=.secrets",
+                    "--exclude=result", "--exclude=.deployment", "."
+                ],
+                check=True,
+            )
+            self.aws("s3", "cp", str(archive), f"s3://{config['cache_bucket']}/{staging_key}")
+            archive.unlink()
+            return "s3", staging_key, (f".#{attr}" if attr else ".#")
+        return "flake", installable, installable
+
+    def job_submit(
+        self, installable: str, system: str, profile_name: str, allow_budget_override: bool
+    ) -> str:
+        self.require_operator_identity()
+        config = self.provisioner_config()
+        lock_table = str(config["build_lock_table"])
+        profile = PROFILES[(system, profile_name)]
+        self.budget_preflight(lock_table, system, profile_name, allow_budget_override)
+        job_id = uuid.uuid4().hex
+        expires_at = int(time.time()) + profile.ttl_hours * 3600
+        lease_id = self.lock_acquire(lock_table, job_id, expires_at + 900)
+        source_kind, source_ref, job_installable = self.stage_job_source(installable, config, job_id)
+        parameter_name = f"/{self.project}/jobs/{job_id}/config"
+        status_parameter = f"/{self.project}/jobs/{job_id}/status"
+        run_config = {
+            "mode": "build-job", "job_id": job_id, "installable": job_installable,
+            "source_kind": source_kind, "source_ref": source_ref, "system": system,
+            "expires_at": expires_at,
+        }
+        self.aws(
+            "ssm", "put-parameter", "--name", parameter_name, "--type", "SecureString",
+            "--key-id", str(config["kms_key_id"]),
+            "--value", json.dumps(run_config, separators=(",", ":")),
+        )
+        ami_id = self.ssm_value(f"/{self.project}/ami/{system}")
+        if not re.fullmatch(r"ami-[0-9a-f]+", ami_id):
+            raise NixAwsError(f"AMI for {system} is not ready: {ami_id!r}")
+        user_data = "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                f"printf '%s\\n' {shlex.quote(self.region)} > /etc/nix-aws-runner/aws-region",
+                f"printf '%s\\n' {shlex.quote(parameter_name)} > /etc/nix-aws-runner/run-parameter",
+                "systemctl enable --now nix-aws-runner.service",
+            ]
+        )
+        launch_data = {
+            "ImageId": ami_id,
+            "IamInstanceProfile": {"Name": config["local_instance_profile_name"]},
+            "SecurityGroupIds": [config["runner_security_group_id"]],
+            "UserData": base64.b64encode(user_data.encode()).decode(),
+            "MetadataOptions": {"HttpTokens": "required", "HttpEndpoint": "enabled", "HttpPutResponseHopLimit": 1},
+            "InstanceInitiatedShutdownBehavior": "terminate",
+            "BlockDeviceMappings": [
+                {"DeviceName": "/dev/sda1", "Ebs": {"DeleteOnTermination": True, "Encrypted": True, "VolumeType": "gp3", "VolumeSize": profile.volume_gb, "Iops": profile.iops, "Throughput": profile.throughput}}
+            ],
+            "TagSpecifications": [
+                {"ResourceType": rt, "Tags": [
+                    {"Key": "Name", "Value": f"nix-aws-job-{job_id[:12]}"},
+                    {"Key": "ManagedBy", "Value": self.project},
+                    {"Key": "Project", "Value": self.project},
+                    {"Key": "SessionId", "Value": job_id},
+                    {"Key": "ExpiresAt", "Value": str(expires_at)},
+                ]}
+                for rt in ("instance", "volume")
+            ],
+        }
+        template = self.aws_json(
+            "ec2", "create-launch-template",
+            "--launch-template-name", f"{self.project}-job-{job_id}",
+            "--launch-template-data", json.dumps(launch_data, separators=(",", ":")),
+        )
+        launch_template_id = template["LaunchTemplate"]["LaunchTemplateId"]
+        overrides = [
+            {"SubnetId": subnet, "InstanceType": instance_type}
+            for subnet in config["runner_subnet_ids"]
+            for instance_type in profile.instance_types
+        ]
+        fleet_config = {
+            "Type": "instant",
+            "SpotOptions": {"AllocationStrategy": "price-capacity-optimized", "InstanceInterruptionBehavior": "terminate"},
+            "TargetCapacitySpecification": {"TotalTargetCapacity": 1, "DefaultTargetCapacityType": "spot"},
+            "LaunchTemplateConfigs": [
+                {"LaunchTemplateSpecification": {"LaunchTemplateId": launch_template_id, "Version": "$Latest"}, "Overrides": overrides}
+            ],
+        }
+        fleet_id, instance_id = self.create_spot_fleet(
+            fleet_config,
+            before_attempt=lambda: self.lease_manager().touch(lock_table, job_id, lease_id, "launching"),
+        )
+        self.lease_manager().touch(lock_table, job_id, lease_id, "active", instance_id=instance_id, fleet_id=fleet_id)
+        job_state = {
+            "job_id": job_id, "system": system, "profile": profile_name,
+            "instance_id": instance_id, "fleet_id": fleet_id,
+            "launch_template_id": launch_template_id, "parameter_name": parameter_name,
+            "status_parameter": status_parameter, "lock_table": lock_table,
+            "lease_id": lease_id, "expires_at": expires_at, "installable": job_installable,
+        }
+        state_file = self.job_state_file(job_id)
+        state_file.write_text(json.dumps(job_state, indent=2), encoding="utf-8")
+        state_file.chmod(0o600)
+        print(json.dumps({"job_id": job_id, "instance_id": instance_id, "status_parameter": status_parameter, "source_kind": source_kind}, indent=2))
+        return job_id
+
+    def job_status(self, job_id: str) -> dict[str, Any]:
+        state = json.loads(self.job_state_file(job_id).read_text(encoding="utf-8"))
+        try:
+            marker = json.loads(self.ssm_value(state["status_parameter"]))
+        except (NixAwsError, subprocess.CalledProcessError, json.JSONDecodeError):
+            marker = {"state": "running"}
+        return {"job_id": job_id, **marker}
+
+    def job_fetch(self, job_id: str) -> int:
+        marker = self.job_status(job_id)
+        if marker.get("state") != "completed" or not marker.get("result_path"):
+            raise NixAwsError(f"job {job_id} is not completed yet: {marker.get('state')}")
+        result_path = str(marker["result_path"])
+        cache_url = str(self.provisioner_config()["cache_url"])
+        status = self.run_logged(["nix", "copy", "--from", cache_url, result_path], f"job-fetch-{job_id[:8]}")
+        if status == 0:
+            link = pathlib.Path("result")
+            with contextlib.suppress(FileNotFoundError):
+                link.unlink()
+            link.symlink_to(result_path)
+        return status
+
 
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(prog="nix-aws")
@@ -1520,6 +1668,18 @@ def parser() -> argparse.ArgumentParser:
         "--system", choices=("x86_64-linux", "aarch64-linux"), default="x86_64-linux"
     )
     plan_cmd.add_argument("--profile", choices=("standard", "large"), default="standard")
+
+    job = commands.add_parser("job", help="autonomous remote build job decoupled from the SSH tunnel")
+    job_commands = job.add_subparsers(dest="job_command", required=True)
+    job_submit = job_commands.add_parser("submit")
+    job_submit.add_argument("installable")
+    job_submit.add_argument("--system", choices=("x86_64-linux", "aarch64-linux"), default="x86_64-linux")
+    job_submit.add_argument("--profile", choices=("standard", "large"), default="standard")
+    job_submit.add_argument("--allow-budget-override", action="store_true")
+    job_status = job_commands.add_parser("status")
+    job_status.add_argument("job_id")
+    job_fetch = job_commands.add_parser("fetch")
+    job_fetch.add_argument("job_id")
 
     logs = commands.add_parser("logs")
     log_commands = logs.add_subparsers(dest="logs_command", required=True)
@@ -1615,6 +1775,14 @@ def run(args: argparse.Namespace) -> int:
         result = app.plan(args.installable, args.system, args.profile, args.nix_args)
         print(json.dumps(result, indent=2))
         return 0
+    if args.command == "job":
+        if args.job_command == "submit":
+            app.job_submit(args.installable, args.system, args.profile, args.allow_budget_override)
+            return 0
+        if args.job_command == "status":
+            print(json.dumps(app.job_status(args.job_id), indent=2))
+            return 0
+        return app.job_fetch(args.job_id)
     if args.command == "logs":
         if args.logs_command == "list":
             for path in sorted(app.logs_dir.iterdir()):

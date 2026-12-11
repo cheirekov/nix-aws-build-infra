@@ -124,6 +124,34 @@ Concurrency. The DynamoDB lease is global; one remote builder runs at a time
 across projects. Check `nix-aws lease status` before starting a second remote
 build.
 
+## Decoupled build jobs
+
+For long builds, `nix-aws job` decouples build execution from the SSH tunnel
+lifetime. The remote builder runs `nix build` autonomously, publishes each
+completed derivation to the cache through its instance role, writes a completion
+marker, and shuts down. The local side only submits, polls and fetches, so a
+tunnel drop or local disconnect cannot kill the build.
+
+```console
+nix-aws job submit <installable> --system x86_64-linux --profile standard
+nix-aws job status <job-id>
+nix-aws job fetch <job-id>
+```
+
+`submit` provisions a Spot builder with no tunnel, staging a local flake path to
+the cache bucket `staging/` prefix (excluding `.git`, `*.key`, `.secrets`,
+`.deployment`) or passing a flake reference for the remote to fetch. `status`
+reads the SSM completion marker. `fetch` copies the result closure from the cache
+once the job completes. A Spot reclamation is tolerable: completed derivations
+are cached, so re-submitting resumes from the cache instead of rebuilding.
+
+The remote `build-job` mode lives in `packer/runtime/start-runner.sh`; deploying
+it requires a runner AMI rebuild (`scripts/deploy.sh build-amis`). Source staging
+is transient (1-day expiration). Staging a private deployment still places its
+source in the encrypted cache bucket briefly; a dedicated staging bucket is the
+hardened follow-up. The build itself does not need decrypted secrets, since
+sops-nix decrypts at activation.
+
 ## CI decision gate
 
 The reusable `nix-build.yml` already provisions an ephemeral runner for trusted

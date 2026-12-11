@@ -62,7 +62,7 @@ cache_local_public_key="$(aws_retry aws ssm get-parameter \
 
 cache_bucket="$(jq -er .cache_bucket <<<"${provisioner_config}")"
 cache_url="$(jq -er .cache_url <<<"${provisioner_config}")"
-if [[ "${run_mode}" == "remote-builder" ]]; then
+if [[ "${run_mode}" == "remote-builder" || "${run_mode}" == "build-job" ]]; then
   signing_secret="$(jq -er .local_cache_signing_secret_arn <<<"${provisioner_config}")"
 else
   signing_secret="$(jq -er .cache_signing_secret_arn <<<"${provisioner_config}")"
@@ -152,6 +152,48 @@ EOF
   log "remote builder ${session_id} reached its TTL; shutting down"
   shutdown -h now
   exit 0
+fi
+
+if [[ "${run_mode}" == "build-job" ]]; then
+  job_id="$(jq -er .job_id <<<"${run_config}")"
+  installable="$(jq -er .installable <<<"${run_config}")"
+  source_kind="$(jq -er .source_kind <<<"${run_config}")"
+  source_ref="$(jq -er .source_ref <<<"${run_config}")"
+  status_parameter="/${project_name}/jobs/${job_id}/status"
+  job_dir=/run/nix-aws-job
+  install -d -m 0755 "${job_dir}"
+  src="${job_dir}/src"
+  if [[ "${source_kind}" == "s3" ]]; then
+    aws_retry aws s3 cp "s3://${cache_bucket}/${source_ref}" "${job_dir}/src.tar.zst" --region "${aws_region}"
+    install -d -m 0755 "${src}"
+    tar --zstd -xf "${job_dir}/src.tar.zst" -C "${src}"
+  elif [[ "${source_kind}" == "git" ]]; then
+    git clone "${source_ref}" "${src}"
+  else
+    src="${source_ref}"
+  fi
+  log "job ${job_id} building ${installable} (source ${source_kind})"
+  set +e
+  if [[ -d "${src}" ]]; then
+    (cd "${src}" && PATH="${runner_path}" nix build "${installable}" --out-link "${job_dir}/result")
+  else
+    PATH="${runner_path}" nix build "${installable}" --out-link "${job_dir}/result"
+  fi
+  build_status=$?
+  set -e
+  result_path=""
+  if [[ -e "${job_dir}/result" ]]; then
+    result_path="$(readlink -f "${job_dir}/result")"
+  fi
+  job_state="completed"
+  if ((build_status != 0)); then
+    job_state="failed"
+  fi
+  marker="$(jq -cn --arg state "${job_state}" --arg result "${result_path}" --argjson code "${build_status}" '{state:$state,result_path:$result,exit_code:$code}')"
+  aws_retry aws ssm put-parameter --region "${aws_region}" --name "${status_parameter}" --type String --value "${marker}" --overwrite >/dev/null
+  log "job ${job_id} ${job_state} (exit ${build_status}); shutting down"
+  shutdown -h now
+  exit "${build_status}"
 fi
 
 if [[ "${run_mode}" != "github-runner" ]]; then

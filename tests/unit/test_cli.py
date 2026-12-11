@@ -735,3 +735,91 @@ def test_session_exec_sets_ssh_keepalive(
     monkeypatch.setattr(App, "run_logged", fake_run)
     app.session_exec(["nix", "build", ".#x"])
     assert "ServerAliveInterval=15" in captured["env"]["NIX_SSHOPTS"]
+
+
+def test_stage_job_source_flake_ref(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    app = App(argparse.Namespace())
+    ref = "github:example-owner/example-flake#nixosConfigurations.x.config.system.build.toplevel"
+    assert app.stage_job_source(ref, {"cache_bucket": "b"}, "j1") == ("flake", ref, ref)
+
+
+def test_stage_job_source_local_path_excludes_secrets(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    app = App(argparse.Namespace())
+    src = tmp_path / "flake"
+    src.mkdir()
+    (src / "flake.nix").write_text("{}")
+    cmds: list[list[str]] = []
+    def fake_run(cmd: list[str], **_k: object) -> subprocess.CompletedProcess:
+        cmds.append(cmd)
+        pathlib.Path(cmd[cmd.index("-cf") + 1]).touch()
+        return subprocess.CompletedProcess(cmd, 0)
+    monkeypatch.setattr("nix_aws.cli.subprocess.run", fake_run)
+    s3: list[tuple] = []
+    monkeypatch.setattr(app, "aws", lambda *a, **_k: s3.append(a))
+    kind, ref, inst = app.stage_job_source(f"{src}#nixosConfigurations.x", {"cache_bucket": "b"}, "j1")
+    assert kind == "s3"
+    assert ref == "staging/j1/src.tar.zst"
+    assert inst == ".#nixosConfigurations.x"
+    assert "--exclude=*.key" in cmds[0]
+    assert s3[0][:2] == ("s3", "cp")
+
+
+def _write_job_state(app: App, job_id: str = "j1") -> None:
+    app.job_state_file(job_id).write_text(json.dumps({"status_parameter": "/p/jobs/j1/status"}))
+
+
+def test_job_status_running_without_marker(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    app = App(argparse.Namespace())
+    _write_job_state(app)
+    monkeypatch.setattr(app, "ssm_value", lambda *_a: (_ for _ in ()).throw(NixAwsError("missing")))
+    assert app.job_status("j1") == {"job_id": "j1", "state": "running"}
+
+
+def test_job_status_completed_marker(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    app = App(argparse.Namespace())
+    _write_job_state(app)
+    monkeypatch.setattr(app, "ssm_value", lambda *_a: json.dumps({"state": "completed", "result_path": "/nix/store/xxx", "exit_code": 0}))
+    assert app.job_status("j1")["state"] == "completed"
+
+
+def test_job_fetch_rejects_incomplete(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    app = App(argparse.Namespace())
+    _write_job_state(app)
+    monkeypatch.setattr(app, "job_status", lambda _j: {"state": "running"})
+    with pytest.raises(NixAwsError):
+        app.job_fetch("j1")
+
+
+def test_job_fetch_copies_from_cache(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.chdir(tmp_path)
+    app = App(argparse.Namespace())
+    _write_job_state(app)
+    monkeypatch.setattr(app, "job_status", lambda _j: {"state": "completed", "result_path": "/nix/store/xxx"})
+    monkeypatch.setattr(app, "provisioner_config", lambda: {"cache_url": "https://cache.example.test"})
+    cmds: list[list[str]] = []
+    monkeypatch.setattr(app, "run_logged", lambda command, _label: cmds.append(list(command)) or 0)
+    assert app.job_fetch("j1") == 0
+    assert cmds[0][:3] == ["nix", "copy", "--from"]
+    assert cmds[0][-1] == "/nix/store/xxx"
+    assert pathlib.Path("result").is_symlink()
+
+
+def test_job_submit_parser() -> None:
+    args = parser().parse_args(["job", "submit", ".#x", "--system", "aarch64-linux"])
+    assert args.job_command == "submit"
+    assert args.system == "aarch64-linux"
+    assert parser().parse_args(["job", "status", "j1"]).job_command == "status"

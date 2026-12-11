@@ -54,6 +54,23 @@ resource "aws_s3_bucket_lifecycle_configuration" "cache" {
       storage_class = "INTELLIGENT_TIERING"
     }
   }
+
+  rule {
+    id     = "expire-transient-job-staging"
+    status = "Enabled"
+
+    filter {
+      prefix = "staging/"
+    }
+
+    expiration {
+      days = 1
+    }
+
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 1
+    }
+  }
 }
 
 resource "aws_cloudfront_origin_access_control" "cache" {
