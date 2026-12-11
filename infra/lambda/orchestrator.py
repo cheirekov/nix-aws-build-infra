@@ -204,7 +204,7 @@ def _launch_data(job, profile, ami_id, parameter_name, expires_at):
     }
 
 
-def _create_fleet(launch_template_id, overrides):
+def _create_fleet(launch_template_id, overrides, job_id):
     """One instant spot fleet, excluding capacity-starved pools between tries."""
     remaining = list(overrides)
     while remaining:
@@ -220,6 +220,14 @@ def _create_fleet(launch_template_id, overrides):
                     "LaunchTemplateId": launch_template_id, "Version": "$Latest",
                 },
                 "Overrides": remaining,
+            }],
+            TagSpecifications=[{
+                "ResourceType": "fleet",
+                "Tags": [
+                    {"Key": "ManagedBy", "Value": PROJECT},
+                    {"Key": "Project", "Value": PROJECT},
+                    {"Key": "SessionId", "Value": job_id},
+                ],
             }],
         )
         instances = [i for g in fleet.get("Instances", []) for i in g.get("InstanceIds", [])]
@@ -286,7 +294,7 @@ def provision(job):
     launch_template_id = template["LaunchTemplate"]["LaunchTemplateId"]
     job["launch_template_id"] = launch_template_id
     overrides = [{"SubnetId": s, "InstanceType": t} for s in SUBNET_IDS for t in profile["types"]]
-    fleet_id, instance_id = _create_fleet(launch_template_id, overrides)
+    fleet_id, instance_id = _create_fleet(launch_template_id, overrides, job_id)
     job["instance_id"] = instance_id
     job["fleet_id"] = fleet_id
     job["parameter_name"] = parameter_name
