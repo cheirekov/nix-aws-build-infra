@@ -13,6 +13,7 @@ import os
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 import boto3
 from botocore.exceptions import ClientError
@@ -288,7 +289,7 @@ def provision(job):
     )
     launch_data = _launch_data(job, profile, ami_id, parameter_name, expires_at)
     template = ec2.create_launch_template(
-        LaunchTemplateName=f"{PROJECT}-job-{job_id[:12]}-{attempts}",
+        LaunchTemplateName=f"{PROJECT}-job-{job_id[:12]}-{attempts}-{uuid.uuid4().hex[:6]}",
         LaunchTemplateData=launch_data,
     )
     launch_template_id = template["LaunchTemplate"]["LaunchTemplateId"]
