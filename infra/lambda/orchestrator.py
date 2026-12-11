@@ -200,7 +200,7 @@ def _launch_data(job, profile, ami_id, parameter_name, expires_at):
         }],
         "TagSpecifications": [
             {"ResourceType": rt, "Tags": tags}
-            for rt in ("instance", "volume", "launch-template")
+            for rt in ("instance", "volume")
         ],
     }
 
@@ -208,6 +208,7 @@ def _launch_data(job, profile, ami_id, parameter_name, expires_at):
 def _create_fleet(launch_template_id, overrides, job_id):
     """One instant spot fleet, excluding capacity-starved pools between tries."""
     remaining = list(overrides)
+    last_errors = []
     while remaining:
         fleet = ec2.create_fleet(
             Type="instant",
@@ -236,6 +237,8 @@ def _create_fleet(launch_template_id, overrides, job_id):
         if instances:
             return fleet_id, instances[0]
         errors = fleet.get("Errors", [])
+        last_errors = errors
+        print(f"[orchestrator] create-fleet fleet_id={fleet_id} instances=0 errors={json.dumps(errors)[:1200]}", flush=True)
         rejected = {
             e.get("LaunchTemplateAndOverrides", {}).get("Overrides", {}).get("InstanceType")
             for e in errors
@@ -245,7 +248,7 @@ def _create_fleet(launch_template_id, overrides, job_id):
         remaining = [o for o in remaining if o["InstanceType"] not in rejected]
         if not remaining or not errors:
             break
-    raise RuntimeError("no spot capacity available for the requested profile")
+    raise RuntimeError(f"no spot capacity for profile; last fleet errors: {json.dumps(last_errors)[:800]}")
 
 
 def _put_status(job_id, marker):
@@ -291,6 +294,10 @@ def provision(job):
     template = ec2.create_launch_template(
         LaunchTemplateName=f"{PROJECT}-job-{job_id[:12]}-{attempts}-{uuid.uuid4().hex[:6]}",
         LaunchTemplateData=launch_data,
+        TagSpecifications=[{
+            "ResourceType": "launch-template",
+            "Tags": launch_data["TagSpecifications"][0]["Tags"],
+        }],
     )
     launch_template_id = template["LaunchTemplate"]["LaunchTemplateId"]
     job["launch_template_id"] = launch_template_id
