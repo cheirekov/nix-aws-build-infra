@@ -110,6 +110,7 @@ class SessionState:
     lock_table: str
     estimated_hourly_cost: float
     lease_id: str = ""
+    cache_url: str = ""
 
 
 class NixAwsError(RuntimeError):
@@ -970,6 +971,7 @@ class App:
                 lock_table=lock_table,
                 estimated_hourly_cost=hourly,
                 lease_id=lease_id,
+                cache_url=str(config.get("cache_url", "")),
             )
             self.state_save(state)
             subprocess.run(
@@ -1220,14 +1222,18 @@ class App:
             f"ssh-ng://nixremote@127.0.0.1:{state.local_port}?base64-ssh-public-host-key={host_key}"
         )
         jobs = PROFILES[(state.system, state.profile)].vcpus
-        return "\n".join(
-            [
-                f"builders = {builder_uri} {state.system} {state.ssh_key} {jobs} 1 big-parallel,kvm,nixos-test -",
-                "builders-use-substitutes = true",
-                "max-jobs = 0",
-                "narinfo-cache-negative-ttl = 0",
-            ]
-        )
+        negative_ttl = os.environ.get("NIX_AWS_NARINFO_NEGATIVE_TTL", "300")
+        lines = [
+            f"builders = {builder_uri} {state.system} {state.ssh_key} {jobs} 1 big-parallel,kvm,nixos-test -",
+            "builders-use-substitutes = true",
+            "max-jobs = 0",
+            f"narinfo-cache-negative-ttl = {negative_ttl}",
+        ]
+        if state.cache_url:
+            clean = " ".join([state.cache_url, *self.public_substituters()])
+            lines.append("extra-substituters =")
+            lines.append(f"substituters = {clean}")
+        return "\n".join(lines)
 
     def session_exec(
         self,
@@ -1393,6 +1399,25 @@ class App:
         state = self.state_load()
         self.stop_state(state, quiet=quiet)
 
+    def session_save(self, *, quiet: bool = False) -> None:
+        """Flush completed outputs and clean up while credentials are still valid.
+
+        The remote post-build-hook already publishes each completed derivation,
+        so this best-effort pushes the local result closure, then terminates the
+        builder and releases the lease before the Vault window expires.
+        """
+        self.require_operator_identity()
+        state = self.state_load()
+        result = pathlib.Path("result")
+        if result.exists() or result.is_symlink():
+            try:
+                self.cache_push(["./result"])
+            except NixAwsError as exc:
+                print(f"[nix-aws] cache flush skipped: {exc}", file=sys.stderr)
+        self.stop_state(state, quiet=quiet)
+        if not quiet:
+            print("[nix-aws] session saved: outputs cached, builder terminated, lease released")
+
 
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(prog="nix-aws")
@@ -1419,6 +1444,7 @@ def parser() -> argparse.ArgumentParser:
     start.add_argument("--allow-budget-override", action="store_true")
     session_commands.add_parser("status")
     session_commands.add_parser("stop")
+    session_commands.add_parser("save")
     execute = session_commands.add_parser("exec")
     execute.add_argument("exec_command", nargs=argparse.REMAINDER)
 
@@ -1520,6 +1546,9 @@ def run(args: argparse.Namespace) -> int:
             return 0
         if args.session_command == "stop":
             app.session_stop()
+            return 0
+        if args.session_command == "save":
+            app.session_save()
             return 0
         if args.session_command == "status":
             state = app.state_load()

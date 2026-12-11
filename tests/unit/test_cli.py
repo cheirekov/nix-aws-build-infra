@@ -570,3 +570,98 @@ def test_telemetry_round_trip(tmp_path: pathlib.Path, monkeypatch: pytest.Monkey
     app = App(argparse.Namespace())
     app.record_build_telemetry(".#foo", {"/nix/store/aaa-foo.drv": 12.5})
     assert app.load_telemetry()["/nix/store/aaa-foo.drv"] == 12.5
+
+
+def _session_state(cache_url: str = "https://cache.example.test") -> SessionState:
+    return SessionState(
+        session_id="s", system="x86_64-linux", profile="standard", started_at="t",
+        expires_at=9999999999, instance_id="", fleet_id="", launch_template_id="",
+        parameter_name="p", ready_parameter_name="r", tunnel_pid=0, local_port=50000,
+        ssh_key="/tmp/key", host_key="hostkey", lock_table="locks",
+        estimated_hourly_cost=0.5, lease_id="l", cache_url=cache_url,
+    )
+
+
+def test_builder_nix_config_sane_ttl_and_clean_substituters(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.delenv("NIX_AWS_NARINFO_NEGATIVE_TTL", raising=False)
+    app = App(argparse.Namespace())
+    monkeypatch.setattr(app, "public_substituters", lambda: ["https://cache.nixos.org"])
+    cfg = app.builder_nix_config(_session_state())
+    assert "narinfo-cache-negative-ttl = 300" in cfg
+    assert "substituters = https://cache.example.test https://cache.nixos.org" in cfg
+    assert "extra-substituters =" in cfg
+    assert "max-jobs = 0" in cfg
+
+
+def test_builder_nix_config_ttl_env_override(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("NIX_AWS_NARINFO_NEGATIVE_TTL", "600")
+    app = App(argparse.Namespace())
+    assert "narinfo-cache-negative-ttl = 600" in app.builder_nix_config(_session_state())
+
+
+def test_builder_nix_config_without_cache_url_keeps_daemon_substituters(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    app = App(argparse.Namespace())
+    cfg = app.builder_nix_config(_session_state(cache_url=""))
+    assert "narinfo-cache-negative-ttl = 300" in cfg
+    assert "substituters =" not in cfg
+
+
+def test_session_state_cache_url_round_trip(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    app = App(argparse.Namespace())
+    app.state_save(_session_state())
+    assert app.state_load().cache_url == "https://cache.example.test"
+
+
+def test_session_save_flushes_and_stops(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "result").symlink_to("/nix/store/xxx-result")
+    app = App(argparse.Namespace())
+    monkeypatch.setattr(app, "require_operator_identity", dict)
+    monkeypatch.setattr(app, "state_load", lambda: _session_state())
+    pushed: list[list[str]] = []
+    monkeypatch.setattr(app, "cache_push", lambda targets: pushed.append(list(targets)))
+    stopped: list[str] = []
+    monkeypatch.setattr(app, "stop_state", lambda state, *, quiet=False: stopped.append(state.session_id))
+    app.session_save()
+    assert pushed == [["./result"]]
+    assert stopped == ["s"]
+
+
+def test_session_save_without_result_skips_flush(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.chdir(tmp_path)
+    app = App(argparse.Namespace())
+    monkeypatch.setattr(app, "require_operator_identity", dict)
+    monkeypatch.setattr(app, "state_load", lambda: _session_state())
+    monkeypatch.setattr(app, "cache_push", lambda *_a: pytest.fail("must not flush without a result"))
+    stopped: list[str] = []
+    monkeypatch.setattr(app, "stop_state", lambda state, *, quiet=False: stopped.append(state.session_id))
+    app.session_save()
+    assert stopped == ["s"]
+
+
+def test_session_save_parser() -> None:
+    assert parser().parse_args(["session", "save"]).session_command == "save"

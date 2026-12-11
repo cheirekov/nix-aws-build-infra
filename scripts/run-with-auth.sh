@@ -28,6 +28,15 @@ if [[ "${auth[0]}" != "vault" ]]; then
   exec nix-aws "$@"
 fi
 
+# Commands that need no AWS credentials run directly even in vault mode, so a
+# long build does not hold a run-scoped Vault ticket for its whole duration.
+case "${1:-} ${2:-}" in
+  "session exec" | "session status") exec nix-aws "$@" ;;
+esac
+if [[ "${1:-}" == "logs" ]]; then
+  exec nix-aws "$@"
+fi
+
 launcher="${CODEX_VAULT_LAUNCHER:-$HOME/.local/share/codex-vault/profile/bin/codex-vault}"
 if [[ ! -x "$launcher" ]]; then
   launcher="/usr/local/bin/codex-vault-system"

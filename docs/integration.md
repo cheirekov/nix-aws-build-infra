@@ -96,6 +96,34 @@ the operator above it. Thresholds default to 5 minutes and USD 0.50
 (`NIX_AWS_LOCAL_THRESHOLD_MIN`, `NIX_AWS_LOCAL_THRESHOLD_USD`). A cold cache
 reports low confidence.
 
+## Remote build robustness
+
+Three fixes keep long remote builds reliable.
+
+Substituters and negative TTL. `builder_nix_config` sets a sane
+`narinfo-cache-negative-ttl` (default 300s, `NIX_AWS_NARINFO_NEGATIVE_TTL`) and a
+clean substituter list (project cache plus `NIX_AWS_PUBLIC_SUBSTITUTERS`),
+clearing inherited `extra-substituters`. This stops an irrelevant upstream cache
+from stalling the build with endless uncached miss queries. The remote builder
+(`packer/runtime/start-runner.sh`) uses the same sane TTL and clean substituters.
+
+Credential structure. The build itself needs no local AWS credentials; the
+remote builder publishes through its instance role. Only provision and cleanup
+touch AWS. `scripts/run-with-auth.sh` passes `session exec`, `session status` and
+`logs` through without a Vault ticket, so a long build holds no run-scoped
+credential. Use `session start` (Vault) then `session exec` (plain) then
+`session stop` (Vault).
+
+Graceful save. `nix-aws session save` flushes the local result closure,
+terminates the builder and releases the lease while credentials are valid. The
+remote post-build-hook already publishes each completed derivation continuously,
+so an interruption repeats only the in-progress derivation. The builder
+self-terminates at its TTL.
+
+Concurrency. The DynamoDB lease is global; one remote builder runs at a time
+across projects. Check `nix-aws lease status` before starting a second remote
+build.
+
 ## CI decision gate
 
 The reusable `nix-build.yml` already provisions an ephemeral runner for trusted

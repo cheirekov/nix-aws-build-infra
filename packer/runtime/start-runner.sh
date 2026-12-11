@@ -100,7 +100,7 @@ cat >>/etc/nix/nix.conf <<EOF
 substituters = ${cache_url} https://cache.nixos.org
 trusted-public-keys = ${trusted_cache_keys} cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
 post-build-hook = /opt/nix-aws-build-infra/bin/post-build-hook.sh
-narinfo-cache-negative-ttl = 0
+narinfo-cache-negative-ttl = 300
 EOF
 systemctl restart nix-daemon.service
 
