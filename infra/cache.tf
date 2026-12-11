@@ -42,6 +42,18 @@ resource "aws_s3_bucket_lifecycle_configuration" "cache" {
       days_after_initiation = 7
     }
   }
+
+  rule {
+    id     = "intelligent-tiering-cold-objects"
+    status = "Enabled"
+
+    filter {}
+
+    transition {
+      days          = 30
+      storage_class = "INTELLIGENT_TIERING"
+    }
+  }
 }
 
 resource "aws_cloudfront_origin_access_control" "cache" {

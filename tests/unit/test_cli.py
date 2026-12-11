@@ -665,3 +665,73 @@ def test_session_save_without_result_skips_flush(
 
 def test_session_save_parser() -> None:
     assert parser().parse_args(["session", "save"]).session_command == "save"
+
+
+def test_public_substituters_splits_space_and_comma(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv(
+        "NIX_AWS_PUBLIC_SUBSTITUTERS",
+        "https://cache.nixos.org, https://cache.cyberus-linux.com",
+    )
+    app = App(argparse.Namespace())
+    assert app.public_substituters() == [
+        "https://cache.nixos.org",
+        "https://cache.cyberus-linux.com",
+    ]
+
+
+def test_heavy_derivation_seconds() -> None:
+    assert App.heavy_derivation_seconds("firefox-153.8.0esr") == 3600.0
+    assert App.heavy_derivation_seconds("llvm-19.1.0") == 2400.0
+    assert App.heavy_derivation_seconds("hello-2.12") is None
+
+
+def test_plan_uses_heavy_fallback_without_history(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    app = App(argparse.Namespace())
+    dry = "these 1 derivations will be built:\n  /nix/store/aaa-firefox-153.8.0esr.drv\n"
+    monkeypatch.setattr("nix_aws.cli.subprocess.run", lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=dry, stderr=""))
+    monkeypatch.setattr(app, "load_telemetry", dict)
+    monkeypatch.setattr(app, "estimate", lambda *a: (_ for _ in ()).throw(NixAwsError("no aws")))
+    result = app.plan(".#x", "x86_64-linux", "standard", [])
+    assert result["estimated_build_seconds"] == 3600.0
+    assert result["recommendation"] == "ask-remote"
+    assert result["confidence"] == "low"
+
+
+def test_instance_already_gone(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    app = App(argparse.Namespace())
+    monkeypatch.setattr(app, "aws_json", lambda *a: ["terminated"])
+    assert app.instance_already_gone("i-x") is True
+    monkeypatch.setattr(app, "aws_json", lambda *a: ["running"])
+    assert app.instance_already_gone("i-x") is False
+    def boom(*_a: object) -> None:
+        raise subprocess.CalledProcessError(1, "aws")
+    monkeypatch.setattr(app, "aws_json", boom)
+    assert app.instance_already_gone("i-x") is True
+
+
+def test_session_exec_sets_ssh_keepalive(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    app = App(argparse.Namespace())
+    monkeypatch.setattr(app, "state_load", lambda: _session_state())
+    monkeypatch.setattr(app, "session_alive", lambda _s: True)
+    monkeypatch.setattr(app, "builder_nix_config", lambda _s: "max-jobs = 0")
+    captured: dict[str, object] = {}
+    def fake_run(_self: object, _command: object, _label: str, env: dict | None = None) -> int:
+        captured["env"] = env
+        return 0
+    monkeypatch.setattr(App, "run_logged", fake_run)
+    app.session_exec(["nix", "build", ".#x"])
+    assert "ServerAliveInterval=15" in captured["env"]["NIX_SSHOPTS"]

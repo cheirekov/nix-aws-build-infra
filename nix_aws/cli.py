@@ -34,6 +34,17 @@ DEFAULT_LOCAL_LEDGER = pathlib.Path("/var/lib/nix-aws/local-builds.jsonl")
 DEFAULT_LOCAL_THRESHOLD_MIN = 5.0
 DEFAULT_LOCAL_THRESHOLD_USD = 0.50
 
+HEAVY_DERIVATIONS: tuple[tuple[str, float], ...] = (
+    ("firefox", 3600.0),
+    ("chromium", 5400.0),
+    ("llvm", 2400.0),
+    ("webkitgtk", 3000.0),
+    ("rustc", 1800.0),
+    ("gcc", 1800.0),
+    ("linux", 1200.0),
+    ("systemd", 900.0),
+)
+
 
 @dataclass(frozen=True)
 class BuildProfile:
@@ -471,7 +482,7 @@ class App:
     def public_substituters(self) -> list[str]:
         raw = os.environ.get("NIX_AWS_PUBLIC_SUBSTITUTERS", "").strip()
         if raw:
-            return [url for url in re.split(r"[,s]+", raw) if url]
+            return [url for url in re.split(r"[\s,]+", raw) if url]
         return list(DEFAULT_PUBLIC_SUBSTITUTERS)
 
     def local_ledger_path(self) -> pathlib.Path:
@@ -601,6 +612,13 @@ class App:
         return base.split("-", 1)[1].removesuffix(".drv") if "-" in base else base
 
     @staticmethod
+    def heavy_derivation_seconds(name: str) -> float | None:
+        for prefix, seconds in HEAVY_DERIVATIONS:
+            if name.startswith(prefix):
+                return seconds
+        return None
+
+    @staticmethod
     def parse_dry_run(text: str) -> tuple[list[str], list[str]]:
         to_build: list[str] = []
         to_fetch: list[str] = []
@@ -652,6 +670,10 @@ class App:
             if seconds is not None:
                 estimated += seconds
                 matched += 1
+            else:
+                heavy = self.heavy_derivation_seconds(self.derivation_name(drv))
+                if heavy is not None:
+                    estimated += heavy
         total = len(to_build) + len(to_fetch)
         coverage = round(100.0 * len(to_fetch) / total, 1) if total else 100.0
         if to_build and matched == len(to_build):
@@ -1248,6 +1270,11 @@ class App:
         env = os.environ.copy()
         existing = env.get("NIX_CONFIG", "").strip()
         env["NIX_CONFIG"] = "\n".join(filter(None, (existing, self.builder_nix_config(state))))
+        keepalive = os.environ.get(
+            "NIX_AWS_SSH_OPTS",
+            "-o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o TCPKeepAlive=yes",
+        )
+        env["NIX_SSHOPTS"] = " ".join(filter(None, (env.get("NIX_SSHOPTS", ""), keepalive)))
         if monitored_build is not None:
             return self.run_monitored_build(monitored_build, extra_args, env)
         return self.run_logged(command, f"session-{state.session_id[:8]}", env)
@@ -1289,7 +1316,7 @@ class App:
         *,
         timeout_seconds: int = 300,
     ) -> None:
-        if state.instance_id:
+        if state.instance_id and not self.instance_already_gone(state.instance_id):
             self.aws(
                 "ec2",
                 "wait",
@@ -1327,6 +1354,23 @@ class App:
                     "the global lease was retained"
                 )
             time.sleep(5)
+
+    def instance_already_gone(self, instance_id: str) -> bool:
+        """True when the instance is terminated or absent, so cleanup skips the wait."""
+        try:
+            states = self.aws_json(
+                "ec2",
+                "describe-instances",
+                "--instance-ids",
+                instance_id,
+                "--query",
+                "Reservations[].Instances[].State.Name",
+            )
+        except (NixAwsError, subprocess.CalledProcessError):
+            return True
+        if not isinstance(states, list) or not states:
+            return True
+        return all(state in ("terminated", "shutting-down") for state in states)
 
     def terminate_owner_tagged_resources(self, state: SessionState) -> None:
         try:
