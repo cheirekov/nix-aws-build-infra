@@ -267,3 +267,70 @@ Still open:
 
 The worker + cache + job mode are the portable, working core. This adds the
 orchestration layer incrementally. No discard of the existing foundation.
+
+## Implementation status (2026-12-11)
+
+Built and unit-tested on `codex/local-cache-integration` (local commits, not pushed):
+
+- Content-addressed jobs: `job_id` is the target derivation hash. A cached result
+  short-circuits `job submit` with no builder. Re-submit deduplicates against an
+  in-flight or completed job (local record plus shared SSM status).
+- Step Functions orchestrator (`infra/jobs.tf`, `infra/lambda/orchestrator.py`): a
+  durable DynamoDB jobs table, a state machine that owns the lifecycle, and one
+  orchestrator Lambda invoked per step. Auto-retry on spot interruption and TTL
+  timeout (max 3 attempts, resume from cache); permanent build errors surface. The
+  watchdog also reclaims job SSM parameters.
+- Client orchestration path: `nix-aws job start` stages the source and starts a
+  Step Functions execution, then disconnects. `job submit` keeps the direct path
+  until the orchestrator is deployed and verified.
+
+Verified locally: 86 unit tests, ruff, shellcheck/shfmt, security and portability
+assertions, and `tofu validate`. Not yet deployed or live-tested.
+
+Pending, gated on deployment approval:
+
+- Apply `infra/jobs.tf` (jobs table, Lambda, state machine, SNS notification).
+- Rebuild AMIs so the worker emits the structured build error (the CLI already
+  handles markers with or without it).
+- Live test: `nix-aws job start` for a real target, verify retry on interruption
+  and cache consumption.
+- P2: GitHub webhook trigger plus check-run reporting, concurrency/budget enforcement.
+- P3: skill integration (nix-build-router service client), CloudWatch dashboard,
+  portability abstraction.
+
+## Concrete orchestration spec
+
+Job input (client to StartExecution):
+
+```json
+{
+  "job_id": "<drv hash>",
+  "installable": ".#nixosConfigurations.hybrid2gb.config.system.build.toplevel",
+  "system": "x86_64-linux",
+  "profile": "standard",
+  "out_path": "/nix/store/...-toplevel",
+  "drv_path": "/nix/store/...-toplevel.drv",
+  "source_kind": "s3|flake|git",
+  "source_ref": "staging/<job_id>/src.tar.zst or a flake reference",
+  "attempts": 0
+}
+```
+
+DynamoDB jobs table (`<project>-jobs`, pay-per-request, PITR, TTL on expires_at):
+job_id (hash), state, installable, system, profile, out_path, result_path, attempts,
+cost_usd, instance_id, fleet_id, launch_template_id, created_at, ended_at, expires_at
+(history garbage collection at 93 days).
+
+State machine: CheckCache -> Reserve -> Provision -> WaitBuild(30s) -> CheckStatus
+-> {completed or failed -> Finalize; interrupted or timeout -> RetryChoice;
+building -> WaitBuild}. RetryChoice: attempts < 3 -> Provision, else Finalize.
+Finalize -> Cleanup -> Done. Provision Catch -> Finalize -> Cleanup. A cache hit or
+dedup goes straight to Done. Lambda tasks retry transient service errors (3x, backoff 2).
+
+Failure kinds: `build` (nix build or eval error, permanent, surfaces to the agent),
+`infra` (spot interruption, TTL timeout, capacity, budget; transient retries or a
+clean failure). The worker writes error.kind=build with a log excerpt; the
+orchestrator sets error.kind=infra for interruption and timeout.
+
+TTL per profile: standard 4h, large 10h. Cost is an estimate (duration times an
+hourly approximation); the monthly budget ceiling is checked before provisioning.
