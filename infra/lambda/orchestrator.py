@@ -113,7 +113,11 @@ def _monthly_cost():
 
 
 def reserve(job):
-    """Idempotent reservation. An active job deduplicates; a terminal one resumes."""
+    """Idempotent reservation. An active job deduplicates; a terminal one resumes.
+
+    A provisioning record with no instance is an orphan from an execution that
+    died before provisioning, so it is recovered rather than deduplicated.
+    """
     profile = PROFILES[(job["system"], job["profile"])]
     projected = profile["ttl_hours"] * 0.35
     if _monthly_cost() + projected > MONTHLY_BUDGET_USD:
@@ -136,10 +140,14 @@ def reserve(job):
         ddb.put_item(
             TableName=JOBS_TABLE,
             Item=item,
-            ConditionExpression="attribute_not_exists(job_id) OR #s IN (:completed, :failed)",
+            ConditionExpression=(
+                "attribute_not_exists(job_id) OR #s IN (:completed, :failed) "
+                "OR (#s = :provisioning AND attribute_not_exists(instance_id))"
+            ),
             ExpressionAttributeNames={"#s": "state"},
             ExpressionAttributeValues={
                 ":completed": {"S": "completed"}, ":failed": {"S": "failed"},
+                ":provisioning": {"S": "provisioning"},
             },
         )
         job["reserved"] = True
