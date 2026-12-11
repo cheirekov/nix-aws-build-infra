@@ -18,6 +18,10 @@ output "runner_root_volume_throughput" { value = var.runner_root_volume_throughp
 output "builder_ami_parameter" { value = aws_ssm_parameter.builder_ami.name }
 output "builder_ami_parameters" { value = { for system, parameter in aws_ssm_parameter.builder_amis : system => parameter.name } }
 output "build_lock_table" { value = aws_dynamodb_table.build_lock.name }
+output "jobs_table" { value = aws_dynamodb_table.jobs.name }
+output "build_state_machine_arn" { value = aws_sfn_state_machine.build.arn }
+output "orchestrator_lambda_arn" { value = aws_lambda_function.orchestrator.arn }
+output "build_notification_topic_arn" { value = aws_sns_topic.build_notifications.arn }
 output "cost_alert_topic_arn" { value = aws_sns_topic.cost_alerts.arn }
 output "monthly_budget_usd" { value = var.monthly_budget_usd }
 output "identity_center_operator_policy_json" {

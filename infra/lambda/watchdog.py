@@ -152,7 +152,7 @@ def handler(_event, _context):
                 except ClientError:
                     pass
 
-    for prefix in (f"/{PROJECT}/runs/", f"/{PROJECT}/sessions/"):
+    for prefix in (f"/{PROJECT}/runs/", f"/{PROJECT}/sessions/", f"/{PROJECT}/jobs/"):
         parameter_filter = [{"Key": "Name", "Option": "BeginsWith", "Values": [prefix]}]
         for page in ssm.get_paginator("describe_parameters").paginate(
             ParameterFilters=parameter_filter

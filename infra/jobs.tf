@@ -1,0 +1,317 @@
+# Agent-oriented build orchestration: a durable jobs table, a Step Functions
+# state machine that owns the build lifecycle, and a single orchestrator Lambda
+# invoked for each step. The worker AMI build-job mode is reused unchanged.
+
+resource "aws_dynamodb_table" "jobs" {
+  name         = "${var.project_name}-jobs"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "job_id"
+
+  attribute {
+    name = "job_id"
+    type = "S"
+  }
+
+  ttl {
+    attribute_name = "expires_at"
+    enabled        = true
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+}
+
+resource "aws_sns_topic" "build_notifications" {
+  name = "${var.project_name}-build-notifications"
+}
+
+resource "aws_sns_topic_subscription" "build_email" {
+  count     = var.budget_notification_email != "" ? 1 : 0
+  topic_arn = aws_sns_topic.build_notifications.arn
+  protocol  = "email"
+  endpoint  = var.budget_notification_email
+}
+
+data "archive_file" "orchestrator" {
+  type        = "zip"
+  source_file = "${path.module}/lambda/orchestrator.py"
+  output_path = "${path.module}/.orchestrator.zip"
+}
+
+resource "aws_iam_role" "orchestrator" {
+  name = "${var.project_name}-orchestrator"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "lambda.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+data "aws_iam_policy_document" "orchestrator" {
+  statement {
+    sid       = "PublishOrchestratorLogs"
+    actions   = ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"]
+    resources = ["arn:${data.aws_partition.current.partition}:logs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:log-group:/aws/lambda/${var.project_name}-orchestrator:*"]
+  }
+
+  statement {
+    sid       = "CoordinateJobs"
+    actions   = ["dynamodb:PutItem", "dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:Scan"]
+    resources = [aws_dynamodb_table.jobs.arn]
+  }
+
+  statement {
+    sid       = "ManageJobParameters"
+    actions   = ["ssm:PutParameter", "ssm:GetParameter", "ssm:DeleteParameter"]
+    resources = ["arn:${data.aws_partition.current.partition}:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/${var.project_name}/jobs/*"]
+  }
+
+  statement {
+    sid     = "ReadBuilderConfiguration"
+    actions = ["ssm:GetParameter", "ssm:GetParameters"]
+    resources = [
+      "arn:${data.aws_partition.current.partition}:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/${var.project_name}/ami/*",
+      "arn:${data.aws_partition.current.partition}:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/${var.project_name}/config/*",
+    ]
+  }
+
+  statement {
+    sid       = "EncryptJobConfiguration"
+    actions   = ["kms:Encrypt", "kms:GenerateDataKey", "kms:Decrypt"]
+    resources = [aws_kms_key.runner_config.arn]
+  }
+
+  statement {
+    sid = "LaunchAndInspectEphemeralBuilders"
+    actions = [
+      "ec2:CreateFleet",
+      "ec2:CreateLaunchTemplate",
+      "ec2:DescribeInstances",
+    ]
+    resources = ["*"]
+  }
+
+  statement {
+    sid       = "TagOnlyDuringBuilderCreation"
+    actions   = ["ec2:CreateTags"]
+    resources = ["arn:${data.aws_partition.current.partition}:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:*/*"]
+
+    condition {
+      test     = "ForAnyValue:StringEquals"
+      variable = "ec2:CreateAction"
+      values   = ["CreateFleet", "CreateLaunchTemplate", "RunInstances"]
+    }
+  }
+
+  statement {
+    sid = "DeleteOnlyTaggedBuilderResources"
+    actions = [
+      "ec2:DeleteFleets",
+      "ec2:DeleteLaunchTemplate",
+      "ec2:TerminateInstances",
+    ]
+    resources = [
+      "arn:${data.aws_partition.current.partition}:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:fleet/*",
+      "arn:${data.aws_partition.current.partition}:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/*",
+      "arn:${data.aws_partition.current.partition}:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:launch-template/*",
+    ]
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:ResourceTag/ManagedBy"
+      values   = [var.project_name]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:ResourceTag/Project"
+      values   = [var.project_name]
+    }
+  }
+
+  statement {
+    sid       = "PassOnlyNixBuilderRole"
+    actions   = ["iam:PassRole"]
+    resources = [aws_iam_role.local_runner.arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["ec2.amazonaws.com"]
+    }
+  }
+
+  statement {
+    sid       = "NotifyBuildOutcome"
+    actions   = ["sns:Publish"]
+    resources = [aws_sns_topic.build_notifications.arn]
+  }
+}
+
+resource "aws_iam_role_policy" "orchestrator" {
+  name   = "${var.project_name}-orchestrator"
+  role   = aws_iam_role.orchestrator.id
+  policy = data.aws_iam_policy_document.orchestrator.json
+}
+
+resource "aws_lambda_function" "orchestrator" {
+  function_name    = "${var.project_name}-orchestrator"
+  role             = aws_iam_role.orchestrator.arn
+  handler          = "orchestrator.handler"
+  runtime          = "python3.13"
+  filename         = data.archive_file.orchestrator.output_path
+  source_code_hash = data.archive_file.orchestrator.output_base64sha256
+  timeout          = 120
+
+  environment {
+    variables = {
+      PROJECT_NAME       = var.project_name
+      CACHE_URL          = "https://${aws_cloudfront_distribution.cache.domain_name}"
+      JOBS_TABLE         = aws_dynamodb_table.jobs.name
+      KMS_KEY_ID         = aws_kms_key.runner_config.key_id
+      INSTANCE_PROFILE   = aws_iam_instance_profile.local_runner.name
+      SECURITY_GROUP_ID  = aws_security_group.runner.id
+      SUBNET_IDS         = jsonencode(aws_subnet.builder[*].id)
+      NOTIFY_TOPIC_ARN   = aws_sns_topic.build_notifications.arn
+      MONTHLY_BUDGET_USD = tostring(var.monthly_budget_usd)
+    }
+  }
+}
+
+resource "aws_iam_role" "states" {
+  name = "${var.project_name}-states"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "states.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "states" {
+  name = "${var.project_name}-states"
+  role = aws_iam_role.states.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["lambda:InvokeFunction"]
+      Resource = aws_lambda_function.orchestrator.arn
+    }]
+  })
+}
+
+locals {
+  job_task_retry = [{
+    ErrorEquals     = ["Lambda.ServiceException", "Lambda.TooManyRequestsException", "States.Timeout"]
+    IntervalSeconds = 3
+    MaxAttempts     = 3
+    BackoffRate     = 2
+  }]
+}
+
+resource "aws_sfn_state_machine" "build" {
+  name     = "${var.project_name}-build"
+  role_arn = aws_iam_role.states.arn
+
+  definition = jsonencode({
+    Comment = "Agent-oriented Nix build orchestration"
+    StartAt = "CheckCache"
+    States = {
+      CheckCache = {
+        Type       = "Task"
+        Resource   = aws_lambda_function.orchestrator.arn
+        Parameters = { action = "check_cache", "job.$" = "$" }
+        ResultPath = "$"
+        Retry      = local.job_task_retry
+        Next       = "CacheChoice"
+      }
+      CacheChoice = {
+        Type    = "Choice"
+        Choices = [{ Variable = "$.cached", BooleanEquals = true, Next = "Done" }]
+        Default = "Reserve"
+      }
+      Reserve = {
+        Type       = "Task"
+        Resource   = aws_lambda_function.orchestrator.arn
+        Parameters = { action = "reserve", "job.$" = "$" }
+        ResultPath = "$"
+        Retry      = local.job_task_retry
+        Next       = "ReserveChoice"
+      }
+      ReserveChoice = {
+        Type = "Choice"
+        Choices = [
+          { Variable = "$.state", StringEquals = "completed", Next = "Done" },
+          { Variable = "$.deduplicated", BooleanEquals = true, Next = "Done" },
+          { Variable = "$.reserved", BooleanEquals = false, Next = "Cleanup" },
+        ]
+        Default = "Provision"
+      }
+      Provision = {
+        Type       = "Task"
+        Resource   = aws_lambda_function.orchestrator.arn
+        Parameters = { action = "provision", "job.$" = "$" }
+        ResultPath = "$"
+        Retry      = local.job_task_retry
+        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "Finalize" }]
+        Next       = "WaitBuild"
+      }
+      WaitBuild = {
+        Type    = "Wait"
+        Seconds = 30
+        Next    = "CheckStatus"
+      }
+      CheckStatus = {
+        Type       = "Task"
+        Resource   = aws_lambda_function.orchestrator.arn
+        Parameters = { action = "check_status", "job.$" = "$" }
+        ResultPath = "$"
+        Retry      = local.job_task_retry
+        Next       = "StatusChoice"
+      }
+      StatusChoice = {
+        Type = "Choice"
+        Choices = [
+          { Variable = "$.build_state", StringEquals = "completed", Next = "Finalize" },
+          { Variable = "$.build_state", StringEquals = "failed", Next = "Finalize" },
+          { Variable = "$.build_state", StringEquals = "interrupted", Next = "RetryChoice" },
+          { Variable = "$.build_state", StringEquals = "timeout", Next = "RetryChoice" },
+        ]
+        Default = "WaitBuild"
+      }
+      RetryChoice = {
+        Type    = "Choice"
+        Choices = [{ Variable = "$.attempts", NumericLessThan = 3, Next = "Provision" }]
+        Default = "Finalize"
+      }
+      Finalize = {
+        Type       = "Task"
+        Resource   = aws_lambda_function.orchestrator.arn
+        Parameters = { action = "finalize", "job.$" = "$" }
+        ResultPath = "$"
+        Retry      = local.job_task_retry
+        Next       = "Cleanup"
+      }
+      Cleanup = {
+        Type       = "Task"
+        Resource   = aws_lambda_function.orchestrator.arn
+        Parameters = { action = "cleanup", "job.$" = "$" }
+        ResultPath = "$"
+        Retry      = local.job_task_retry
+        Next       = "Done"
+      }
+      Done = {
+        Type = "Succeed"
+      }
+    }
+  })
+}
