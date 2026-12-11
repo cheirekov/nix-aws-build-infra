@@ -39,11 +39,14 @@ def orch(monkeypatch):
     for key, value in env.items():
         monkeypatch.setenv(key, value)
 
-    clients = {"ec2": mock.MagicMock(), "ssm": mock.MagicMock(), "sns": mock.MagicMock()}
+    clients = {
+        "ec2": mock.MagicMock(), "ssm": mock.MagicMock(),
+        "sns": mock.MagicMock(), "dynamodb": mock.MagicMock(),
+    }
     boto3_mod = types.ModuleType("boto3")
     boto3_mod.client = mock.MagicMock(side_effect=lambda service, region_name=None: clients[service])
     ddb_resource = mock.MagicMock()
-    ddb_client = mock.MagicMock()
+    ddb_client = clients["dynamodb"]
     ddb_resource.meta.client = ddb_client
     table = mock.MagicMock()
     ddb_resource.Table.return_value = table

@@ -54,7 +54,10 @@ ssm = boto3.client("ssm", region_name=REGION)
 sns = boto3.client("sns", region_name=REGION)
 dynamodb = boto3.resource("dynamodb", region_name=REGION)
 table = dynamodb.Table(JOBS_TABLE)
-ddb = dynamodb.meta.client
+# A dedicated low-level client. The resource meta.client still carries the
+# DynamoDB document-transformation handler, which would re-type the explicit
+# {"N": ...} attribute values below into maps and break the expressions.
+ddb = boto3.client("dynamodb", region_name=REGION)
 
 TERMINAL_STATES = ("completed", "failed")
 
@@ -186,7 +189,10 @@ def _launch_data(job, profile, ami_id, parameter_name, expires_at):
                 "Throughput": profile["throughput"],
             },
         }],
-        "TagSpecifications": [{"ResourceType": rt, "Tags": tags} for rt in ("instance", "volume")],
+        "TagSpecifications": [
+            {"ResourceType": rt, "Tags": tags}
+            for rt in ("instance", "volume", "launch-template")
+        ],
     }
 
 
@@ -353,10 +359,10 @@ def cleanup(job):
     fleet_id = job.get("fleet_id", "")
     launch_template_id = job.get("launch_template_id", "")
     job_id = job["job_id"]
-    if fleet_id:
-        _suppress_clienterror(lambda: ec2.delete_fleets(FleetIds=[fleet_id], TerminateInstances=True))
-    elif instance_id:
+    if instance_id:
         _suppress_clienterror(lambda: ec2.terminate_instances(InstanceIds=[instance_id]))
+    if fleet_id:
+        _suppress_clienterror(lambda: ec2.delete_fleets(FleetIds=[fleet_id], TerminateInstances=False))
     if launch_template_id:
         _suppress_clienterror(lambda: ec2.delete_launch_template(LaunchTemplateId=launch_template_id))
     _suppress_clienterror(lambda: ssm.delete_parameter(Name=f"/{PROJECT}/jobs/{job_id}/config"))
