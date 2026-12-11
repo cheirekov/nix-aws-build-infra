@@ -252,9 +252,8 @@ resource "aws_sfn_state_machine" "build" {
       ReserveChoice = {
         Type = "Choice"
         Choices = [
-          { Variable = "$.state", StringEquals = "completed", Next = "Done" },
           { Variable = "$.deduplicated", BooleanEquals = true, Next = "Done" },
-          { Variable = "$.reserved", BooleanEquals = false, Next = "Cleanup" },
+          { Variable = "$.reserved", BooleanEquals = false, Next = "Finalize" },
         ]
         Default = "Provision"
       }
