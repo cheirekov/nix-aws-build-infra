@@ -152,7 +152,11 @@ def handler(_event, _context):
                 except ClientError:
                     pass
 
-    for prefix in (f"/{PROJECT}/runs/", f"/{PROJECT}/sessions/", f"/{PROJECT}/jobs/"):
+    # Job status parameters are the durable coordination record that the CLI
+    # job status and job consume commands read. The orchestrator deletes the
+    # job config parameter in its own cleanup and the jobs-table TTL governs
+    # history, so job parameters must not be swept here.
+    for prefix in (f"/{PROJECT}/runs/", f"/{PROJECT}/sessions/"):
         parameter_filter = [{"Key": "Name", "Option": "BeginsWith", "Values": [prefix]}]
         for page in ssm.get_paginator("describe_parameters").paginate(
             ParameterFilters=parameter_filter

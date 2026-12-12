@@ -238,7 +238,7 @@ resource "aws_sfn_state_machine" "build" {
       }
       CacheChoice = {
         Type    = "Choice"
-        Choices = [{ Variable = "$.cached", BooleanEquals = true, Next = "Done" }]
+        Choices = [{ Variable = "$.cached", BooleanEquals = true, Next = "Succeeded" }]
         Default = "Reserve"
       }
       Reserve = {
@@ -253,7 +253,7 @@ resource "aws_sfn_state_machine" "build" {
       ReserveChoice = {
         Type = "Choice"
         Choices = [
-          { Variable = "$.deduplicated", BooleanEquals = true, Next = "Done" },
+          { Variable = "$.deduplicated", BooleanEquals = true, Next = "Succeeded" },
           { Variable = "$.reserved", BooleanEquals = false, Next = "Finalize" },
         ]
         Default = "Provision"
@@ -293,8 +293,16 @@ resource "aws_sfn_state_machine" "build" {
       }
       RetryChoice = {
         Type    = "Choice"
-        Choices = [{ Variable = "$.attempts", NumericLessThan = 3, Next = "Provision" }]
+        Choices = [{ Variable = "$.attempts", NumericLessThan = 3, Next = "CleanupRetry" }]
         Default = "Finalize"
+      }
+      CleanupRetry = {
+        Type       = "Task"
+        Resource   = aws_lambda_function.orchestrator.arn
+        Parameters = { action = "cleanup", "job.$" = "$" }
+        ResultPath = "$"
+        Retry      = local.job_task_retry
+        Next       = "Provision"
       }
       Finalize = {
         Type       = "Task"
@@ -310,10 +318,20 @@ resource "aws_sfn_state_machine" "build" {
         Parameters = { action = "cleanup", "job.$" = "$" }
         ResultPath = "$"
         Retry      = local.job_task_retry
-        Next       = "Done"
+        Next       = "DoneChoice"
       }
-      Done = {
+      DoneChoice = {
+        Type    = "Choice"
+        Choices = [{ Variable = "$.state", StringEquals = "completed", Next = "Succeeded" }]
+        Default = "Failed"
+      }
+      Succeeded = {
         Type = "Succeed"
+      }
+      Failed = {
+        Type  = "Fail"
+        Error = "BuildFailed"
+        Cause = "remote Nix build failed, was interrupted, or timed out (see the jobs table and SSM status parameter for the build error)"
       }
     }
   })

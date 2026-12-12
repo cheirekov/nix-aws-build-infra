@@ -236,6 +236,13 @@ data "aws_iam_policy_document" "local_runner" {
       "arn:${data.aws_partition.current.partition}:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/${var.project_name}/sessions/*",
     ]
   }
+  statement {
+    sid     = "ReadWriteJobParameters"
+    actions = ["ssm:GetParameter", "ssm:PutParameter"]
+    resources = [
+      "arn:${data.aws_partition.current.partition}:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/${var.project_name}/jobs/*",
+    ]
+  }
 
   statement {
     sid       = "ReadCacheConfiguration"
@@ -371,6 +378,27 @@ data "aws_iam_policy_document" "local_operator" {
       "ssm:PutParameter",
     ]
     resources = ["arn:${data.aws_partition.current.partition}:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/${var.project_name}/sessions/*"]
+  }
+  statement {
+    sid = "SubmitAndInspectBuildJobs"
+    actions = [
+      "states:DescribeExecution",
+      "states:GetExecutionHistory",
+      "states:StartExecution",
+    ]
+    resources = [
+      aws_sfn_state_machine.build.arn,
+      "arn:${data.aws_partition.current.partition}:states:${var.aws_region}:${data.aws_caller_identity.current.account_id}:execution:${var.project_name}-build:*",
+    ]
+  }
+  statement {
+    sid = "ManageBuildJobParameters"
+    actions = [
+      "ssm:DeleteParameter",
+      "ssm:GetParameter",
+      "ssm:PutParameter",
+    ]
+    resources = ["arn:${data.aws_partition.current.partition}:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/${var.project_name}/jobs/*"]
   }
 
   statement {

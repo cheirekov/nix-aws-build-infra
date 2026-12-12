@@ -109,7 +109,14 @@ def _monthly_cost():
         ExpressionAttributeValues={":start": {"N": str(_month_start())}},
     ):
         for item in page.get("Items", []):
-            total += float(item.get("cost_usd", {}).get("N", "0"))
+            cost_cell = item.get("cost_usd", {})
+            if "N" in cost_cell:
+                total += float(cost_cell["N"])
+            elif "S" in cost_cell:
+                try:
+                    total += float(cost_cell["S"])
+                except ValueError:
+                    pass
     return total
 
 
@@ -165,7 +172,7 @@ def reserve(job):
     return job
 
 
-def _launch_data(job, profile, ami_id, parameter_name, expires_at):
+def _launch_data(job, profile, ami_id, parameter_name, deadline):
     job_id = job["job_id"]
     user_data = "\n".join([
         "#!/usr/bin/env bash",
@@ -179,7 +186,7 @@ def _launch_data(job, profile, ami_id, parameter_name, expires_at):
         {"Key": "ManagedBy", "Value": PROJECT},
         {"Key": "Project", "Value": PROJECT},
         {"Key": "SessionId", "Value": job_id},
-        {"Key": "ExpiresAt", "Value": str(expires_at)},
+        {"Key": "ExpiresAt", "Value": str(deadline)},
     ]
     return {
         "ImageId": ami_id,
@@ -262,7 +269,9 @@ def _update_job(job, **fields):
     names, values, updates = {}, {}, []
     for key, value in fields.items():
         names[f"#{key}"] = key
-        values[f":{key}"] = {"N": str(value)} if isinstance(value, int) else {"S": str(value)}
+        values[f":{key}"] = (
+            {"N": str(value)} if isinstance(value, (int, float)) else {"S": str(value)}
+        )
         updates.append(f"#{key} = :{key}")
     ddb.update_item(
         TableName=JOBS_TABLE, Key={"job_id": {"S": job["job_id"]}},
@@ -275,22 +284,25 @@ def provision(job):
     profile = PROFILES[(job["system"], job["profile"])]
     attempts = int(job.get("attempts", 0)) + 1
     job["attempts"] = attempts
-    expires_at = _now() + profile["ttl_hours"] * 3600
-    job["expires_at"] = expires_at
+    deadline = _now() + profile["ttl_hours"] * 3600
+    job["build_deadline"] = deadline
     system = job["system"]
     job_id = job["job_id"]
     ami_id = ssm.get_parameter(Name=f"/{PROJECT}/ami/{system}")["Parameter"]["Value"]
     parameter_name = f"/{PROJECT}/jobs/{job_id}/config"
+    # This expires_at is the worker-facing build deadline carried in the SSM
+    # run configuration. The DynamoDB expires_at attribute is the 93-day TTL
+    # set in reserve() and must stay independent of individual build attempts.
     run_config = {
         "mode": "build-job", "job_id": job_id, "installable": job["installable"],
         "source_kind": job["source_kind"], "source_ref": job["source_ref"],
-        "system": system, "expires_at": expires_at,
+        "system": system, "expires_at": deadline,
     }
     ssm.put_parameter(
         Name=parameter_name, Type="SecureString", KeyId=KMS_KEY_ID,
         Value=json.dumps(run_config), Overwrite=True,
     )
-    launch_data = _launch_data(job, profile, ami_id, parameter_name, expires_at)
+    launch_data = _launch_data(job, profile, ami_id, parameter_name, deadline)
     template = ec2.create_launch_template(
         LaunchTemplateName=f"{PROJECT}-job-{job_id[:12]}-{attempts}-{uuid.uuid4().hex[:6]}",
         LaunchTemplateData=launch_data,
@@ -310,7 +322,7 @@ def provision(job):
     job["started_at"] = _now()
     _update_job(
         job, state="building", instance_id=instance_id, fleet_id=fleet_id,
-        launch_template_id=launch_template_id, attempts=attempts, expires_at=expires_at,
+        launch_template_id=launch_template_id, attempts=attempts, build_deadline=deadline,
     )
     _put_status(job_id, {
         "state": "building", "job_id": job_id, "instance_id": instance_id, "started_at": _now(),
@@ -348,7 +360,7 @@ def check_status(job):
     if build_state not in TERMINAL_STATES and instance_state in ("terminated", "shutting-down", "absent"):
         build_state = "interrupted"
         job["error"] = {"kind": "infra", "message": "worker instance terminated (spot interruption)"}
-    elif build_state == "building" and _now() > int(job.get("expires_at", 0)):
+    elif build_state == "building" and _now() > int(job.get("build_deadline", 0)):
         build_state = "timeout"
         job["error"] = {"kind": "infra", "message": "build exceeded the profile TTL"}
     job["build_state"] = build_state

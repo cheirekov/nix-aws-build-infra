@@ -186,7 +186,7 @@ def test_check_status_completed(orch):
     clients["ec2"].describe_instances.return_value = {
         "Reservations": [{"Instances": [{"State": {"Name": "running"}}]}]
     }
-    result = mod.check_status(_job(instance_id="i-1", expires_at=9999999999))
+    result = mod.check_status(_job(instance_id="i-1", build_deadline=9999999999))
     assert result["build_state"] == "completed"
     assert result["result_path"] == "/nix/store/out123-x"
 
@@ -197,7 +197,7 @@ def test_check_status_interrupted(orch):
     clients["ec2"].describe_instances.return_value = {
         "Reservations": [{"Instances": [{"State": {"Name": "terminated"}}]}]
     }
-    result = mod.check_status(_job(instance_id="i-1", expires_at=9999999999))
+    result = mod.check_status(_job(instance_id="i-1", build_deadline=9999999999))
     assert result["build_state"] == "interrupted"
     assert result["error"]["kind"] == "infra"
 
@@ -208,7 +208,7 @@ def test_check_status_timeout(orch):
     clients["ec2"].describe_instances.return_value = {
         "Reservations": [{"Instances": [{"State": {"Name": "running"}}]}]
     }
-    result = mod.check_status(_job(instance_id="i-1", expires_at=1))
+    result = mod.check_status(_job(instance_id="i-1", build_deadline=1))
     assert result["build_state"] == "timeout"
 
 
@@ -254,7 +254,7 @@ def test_check_status_transient_describe_waits(orch):
     mod, clients, _ddb, _table = orch
     clients["ssm"].get_parameter.return_value = {"Parameter": {"Value": '{"state": "building"}'}}
     clients["ec2"].describe_instances.side_effect = FakeClientError({"Error": {"Code": "Throttling"}})
-    result = mod.check_status(_job(instance_id="i-1", expires_at=9999999999))
+    result = mod.check_status(_job(instance_id="i-1", build_deadline=9999999999))
     assert result["build_state"] == "building"
     assert result["instance_state"] == "unknown"
 
@@ -266,3 +266,28 @@ def test_finalize_writes_status_marker(orch, monkeypatch):
     assert result["state"] == "failed"
     clients["ssm"].put_parameter.assert_called()
     ddb.update_item.assert_called_once()
+
+
+def test_finalize_stores_cost_as_number(orch, monkeypatch):
+    mod, _clients, ddb, _table = orch
+    monkeypatch.setattr(mod, "NOTIFY_TOPIC_ARN", "")
+    mod.finalize(_job(build_state="completed", started_at=1, result_path="/nix/store/out123-x"))
+    cost_cell = ddb.update_item.call_args.kwargs["ExpressionAttributeValues"][":cost_usd"]
+    assert "N" in cost_cell
+    assert "S" not in cost_cell
+
+
+def test_provision_sets_build_deadline_not_ttl(orch):
+    mod, clients, ddb, _table = orch
+    clients["ssm"].get_parameter.return_value = {"Parameter": {"Value": "ami-123"}}
+    clients["ec2"].create_launch_template.return_value = {
+        "LaunchTemplate": {"LaunchTemplateId": "lt-1"}
+    }
+    clients["ec2"].create_fleet.return_value = {
+        "FleetId": "fleet-1", "Instances": [{"InstanceIds": ["i-1"]}],
+    }
+    result = mod.provision(_job())
+    values = ddb.update_item.call_args.kwargs["ExpressionAttributeValues"]
+    assert result["build_deadline"] > 0
+    assert ":build_deadline" in values
+    assert ":expires_at" not in values
