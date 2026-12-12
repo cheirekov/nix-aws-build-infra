@@ -36,6 +36,47 @@ run_config="$(aws_retry aws ssm get-parameter \
   --output text)"
 
 run_mode="$(jq -r '.mode // "github-runner"' <<<"${run_config}")"
+if [[ "${run_mode}" == "build-job" ]]; then
+  job_id="$(jq -er .job_id <<<"${run_config}")"
+  attempt_token="$(jq -r '.attempt_token // ""' <<<"${run_config}")"
+  job_parameter="/${project_name}/jobs/${job_id}"
+  if [[ -n "${attempt_token}" ]]; then
+    job_parameter+="/${attempt_token}"
+  fi
+  status_parameter="${job_parameter}/status"
+  heartbeat_pid=
+  status_published=false
+  # Invoked by the EXIT trap below.
+  # shellcheck disable=SC2329
+  build_job_exit() {
+    local code=$?
+    if [[ "${status_published}" != true ]]; then
+      # Use a short write here so a broken SSM connection cannot prevent termination.
+      local fallback='{"state":"failed","error":{"kind":"infra","message":"worker bootstrap failed"}}'
+      timeout 15s aws ssm put-parameter --region "${aws_region}" --name "${status_parameter}" \
+        --type String --value "${marker:-${fallback}}" \
+        --overwrite >/dev/null || true
+    fi
+    if [[ -n "${heartbeat_pid}" ]]; then
+      kill "${heartbeat_pid}" 2>/dev/null || true
+    fi
+    log "job ${job_id} exited (code ${code}); shutting down"
+    shutdown -h now
+  }
+  trap build_job_exit EXIT
+  if [[ -n "${attempt_token}" ]]; then
+    (
+      trap - EXIT
+      while true; do
+        AWS_MAX_ATTEMPTS=2 timeout 15s aws ssm put-parameter --region "${aws_region}" \
+          --name "${job_parameter}/heartbeat" --type String --value alive --overwrite >/dev/null ||
+          log "could not write worker heartbeat"
+        sleep 60
+      done
+    ) &
+    heartbeat_pid=$!
+  fi
+fi
 nix_bin_dir=/nix/var/nix/profiles/default/bin
 
 if [[ ! -x "${nix_bin_dir}/nix" ]]; then
@@ -96,9 +137,32 @@ install -m 0644 /dev/null /etc/nix-aws-runner/cache.env
   printf 'NIX_AWS_BUILT_PATHS_FILE=%q\n' "${build_manifest_file}"
 } >/etc/nix-aws-runner/cache.env
 
+substituters="${cache_url} https://cache.nixos.org"
+public_keys="${trusted_cache_keys} cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
+managed_cache_policy=false
+if [[ "${run_mode}" == "build-job" ]]; then
+  max_jobs="$(jq -er '(.max_jobs // 2) | select(type == "number" and . > 0 and floor == .)' <<<"${run_config}")"
+  cores="$(jq -er '(.cores // 4) | select(type == "number" and . > 0 and floor == .)' <<<"${run_config}")"
+  if jq -e '.cache_policy != null' <<<"${run_config}" >/dev/null; then
+    managed_cache_policy=true
+    substituters="$(jq -er '.cache_policy.substituters | select(length > 0 and all(.[]; test("^https://[^[:space:]#]+$"))) | join(" ")' <<<"${run_config}")"
+    public_keys="$(jq -er '.cache_policy.trusted_public_keys | select(length > 0 and all(.[]; test("^[A-Za-z0-9._-]+:[A-Za-z0-9+/=]+$"))) | join(" ")' <<<"${run_config}")"
+    printf 'accept-flake-config = false\nrequire-sigs = true\n' >>/etc/nix/nix.conf
+  fi
+  printf 'max-jobs = %s\ncores = %s\n' "${max_jobs}" "${cores}" >>/etc/nix/nix.conf
+  # Advertise the feature explicitly for local scheduling of browser builds.
+  printf 'extra-system-features = big-parallel\n' >>/etc/nix/nix.conf
+  # Keep the daemon alive when a build child is OOM-killed, so its cgroup
+  # counters remain readable and Nix can return the build error.
+  install -d /run/systemd/system/nix-daemon.service.d
+  printf '[Service]\nOOMPolicy=continue\n' >/run/systemd/system/nix-daemon.service.d/build-job.conf
+  systemctl daemon-reload
+  log "job ${job_id} parallelism: max-jobs=${max_jobs}, cores=${cores}"
+fi
+
 cat >>/etc/nix/nix.conf <<EOF
-substituters = ${cache_url} https://cache.nixos.org
-trusted-public-keys = ${trusted_cache_keys} cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
+substituters = ${substituters}
+trusted-public-keys = ${public_keys}
 post-build-hook = /opt/nix-aws-build-infra/bin/post-build-hook.sh
 narinfo-cache-negative-ttl = 300
 EOF
@@ -155,11 +219,9 @@ EOF
 fi
 
 if [[ "${run_mode}" == "build-job" ]]; then
-  job_id="$(jq -er .job_id <<<"${run_config}")"
   installable="$(jq -er .installable <<<"${run_config}")"
   source_kind="$(jq -er .source_kind <<<"${run_config}")"
   source_ref="$(jq -er .source_ref <<<"${run_config}")"
-  status_parameter="/${project_name}/jobs/${job_id}/status"
   job_dir=/run/nix-aws-job
   install -d -m 0755 "${job_dir}"
   src="${job_dir}/src"
@@ -169,36 +231,114 @@ if [[ "${run_mode}" == "build-job" ]]; then
     tar --zstd -xf "${job_dir}/src.tar.zst" -C "${src}"
   elif [[ "${source_kind}" == "git" ]]; then
     git clone "${source_ref}" "${src}"
+  elif [[ "${source_kind}" == "github" ]]; then
+    commit="$(jq -er '.commit | select(test("^[a-f0-9]{40}$"))' <<<"${run_config}")"
+    git init --quiet "${src}"
+    GIT_TERMINAL_PROMPT=0 git -C "${src}" fetch --no-tags --depth=1 "${source_ref}" "${commit}"
+    git -C "${src}" checkout --quiet --detach FETCH_HEAD
+    [[ "$(git -C "${src}" rev-parse HEAD)" == "${commit}" ]]
+    log "job ${job_id} checked out commit ${commit}"
   else
     src="${source_ref}"
   fi
   log "job ${job_id} building ${installable} (source ${source_kind})"
   build_log="${job_dir}/build.log"
-  set +e
-  if [[ -d "${src}" ]]; then
-    (cd "${src}" && PATH="${runner_path}" nix build "${installable}" --out-link "${job_dir}/result") 2>&1 | tee "${build_log}"
-  else
-    PATH="${runner_path}" nix build "${installable}" --out-link "${job_dir}/result" 2>&1 | tee "${build_log}"
+  oom_kills() {
+    local service group events
+    for service in nix-aws-runner.service nix-daemon.service; do
+      group="$(systemctl show --property=ControlGroup --value "${service}")"
+      events="/sys/fs/cgroup${group}/memory.events"
+      if [[ -n "${group}" && -r "${events}" ]]; then
+        awk '$1 == "oom_kill" { print $2 }' "${events}"
+      fi
+    done | awk '{ count += $1 } END { print count + 0 }'
+  }
+  oom_before="$(oom_kills)"
+  started_at="$(date +%s)"
+  nix_flags=()
+  if [[ "${managed_cache_policy}" == true ]]; then
+    # Keep stored interactive flake approvals out of the managed build.
+    export XDG_DATA_HOME="${job_dir}/nix-data"
+    nix_flags+=(--no-accept-flake-config)
   fi
+  if [[ "${source_kind}" == "github" ]]; then
+    nix_flags+=(--no-write-lock-file --no-update-lock-file)
+  fi
+  if [[ -d "${src}" ]]; then
+    cd "${src}"
+  fi
+  set +e
+  PATH="${runner_path}" nix build "${nix_flags[@]}" "${installable}" --out-link "${job_dir}/result" </dev/null 2>&1 | tee "${build_log}"
   build_status=${PIPESTATUS[0]}
   set -e
   result_path=""
   if [[ -e "${job_dir}/result" ]]; then
     result_path="$(readlink -f "${job_dir}/result")"
   fi
+  kind=build
+  if ((build_status != 0 && "$(oom_kills)" > oom_before)); then
+    kind=oom
+  fi
+  if ((build_status == 0)) && [[ "${source_kind}" == "github" ]]; then
+    verification="$(jq -r '.verification // ""' <<<"${run_config}")"
+    if [[ -n "${verification}" ]]; then
+      script="$(realpath -e -- "${src}/${verification}" || true)"
+      if [[ "${script}" != "${src}/"* || ! -f "${script}" ]]; then
+        printf 'Verification script must resolve to a file in the exact checkout\n' | tee -a "${build_log}"
+        build_status=1
+      else
+        # Repository tests run with read-only system files and no instance network.
+        systemd-run --quiet --wait --pipe --collect --uid=nobody \
+          --working-directory="${src}" --property=PrivateNetwork=yes \
+          --property=PrivateTmp=yes --property=ProtectSystem=strict \
+          --property=NoNewPrivileges=yes --property=PrivateDevices=yes \
+          /usr/bin/bash "${script}" "${job_dir}/result" 2>&1 | tee -a "${build_log}" ||
+          build_status=1
+      fi
+      kind=verification
+    fi
+    if ((build_status == 0)); then
+      kind=cache
+      # The post-build hook is best effort. Require the complete closure here,
+      # even when nix build reused an already substituted output.
+      (
+        [[ "${result_path}" == /nix/store/* ]] &&
+          "${nix_bin_dir}/nix" copy --to "${cache_store_url}" "${result_path}" &&
+          aws_retry timeout 15s "${nix_bin_dir}/nix" store verify --store "${cache_url}" \
+            --no-contents --sigs-needed 1 --option narinfo-cache-negative-ttl 0 "${result_path}"
+      ) 2>&1 | tee -a "${build_log}" || build_status=1
+    fi
+  fi
   if ((build_status == 0)); then
     marker="$(jq -cn --arg state completed --arg result "${result_path}" --argjson code 0 '{state:$state,result_path:$result,exit_code:$code}')"
   else
-    excerpt="$(tail -n 40 "${build_log}" 2>/dev/null || true)"
-    message="$(tail -n 1 "${build_log}" 2>/dev/null || true)"
+    excerpt="$(tail -n 40 "${build_log}" | tail -c 1900)"
+    message="$(tail -n 1 "${build_log}" | tail -c 200)"
+    if [[ "${kind}" == "oom" ]]; then
+      message="kernel recorded an OOM kill in the worker or Nix daemon cgroup"
+    fi
     marker="$(jq -cn --arg state failed --arg result "${result_path}" --argjson code "${build_status}" \
-      --arg message "${message}" --arg excerpt "${excerpt}" \
-      '{state:$state,result_path:$result,exit_code:$code,error:{kind:"build",message:$message,log_excerpt:$excerpt}}')"
+      --arg kind "${kind}" --arg message "${message}" --arg excerpt "${excerpt}" \
+      '{state:$state,result_path:$result,exit_code:$code,error:{kind:$kind,message:$message,log_excerpt:$excerpt}}')"
+    if (
+      export LC_ALL=C
+      ((${#marker} > 3000))
+    ); then
+      marker="$(jq -c 'del(.error.log_excerpt)' <<<"${marker}")"
+    fi
   fi
-  aws_retry aws ssm put-parameter --region "${aws_region}" --name "${status_parameter}" --type String --value "${marker}" --overwrite >/dev/null
-  log "job ${job_id} finished (exit ${build_status}); shutting down"
-  shutdown -h now
-  exit "${build_status}"
+  daemon_cgroup="$(systemctl show --property=ControlGroup --value nix-daemon.service)"
+  peak_file="/sys/fs/cgroup${daemon_cgroup}/memory.peak"
+  memory_peak=0
+  if [[ -n "${daemon_cgroup}" && -r "${peak_file}" ]]; then
+    memory_peak="$(<"${peak_file}")"
+  fi
+  marker="$(jq -c --argjson seconds "$(($(date +%s) - started_at))" \
+    --argjson peak "${memory_peak}" --argjson jobs "${max_jobs}" --argjson cores "${cores}" \
+    '.metrics = {seconds:$seconds,daemon_peak_bytes:$peak,max_jobs:$jobs,cores:$cores}' <<<"${marker}")"
+  aws_retry timeout 15s aws ssm put-parameter --region "${aws_region}" --name "${status_parameter}" --type String --value "${marker}" --overwrite >/dev/null
+  status_published=true
+  exit 0
 fi
 
 if [[ "${run_mode}" != "github-runner" ]]; then

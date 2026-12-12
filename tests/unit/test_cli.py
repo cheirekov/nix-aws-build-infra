@@ -1061,7 +1061,7 @@ def test_plan_failed_dry_run_reports_error(
     assert "attribute not found" in result["error"]
 
 
-def test_plan_dry_run_accepts_flake_config(
+def test_plan_dry_run_uses_the_deployed_cache_policy(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app = _job_app(tmp_path, monkeypatch)
@@ -1074,11 +1074,19 @@ def test_plan_dry_run_accepts_flake_config(
         cmds.append(cmd)
         return subprocess.CompletedProcess(cmd, 0, stdout=dry, stderr="")
 
+    policy = {
+        "substituters": ["https://project-cache.test", "https://cache.cyberus-linux.com"],
+        "trusted_public_keys": ["project-1:test=", "ctrl-os:baPzGxj33zp/P+GAIJXsr8ss9Law+qEEFViX1+flbv8="],
+    }
+    monkeypatch.setattr(app, "provisioner_config", lambda: {"build_job_cache_policy": policy})
     monkeypatch.setattr("nix_aws.cli.subprocess.run", fake_run)
     monkeypatch.setattr(app, "load_telemetry", dict)
     monkeypatch.setattr(app, "estimate", lambda *a: (_ for _ in ()).throw(NixAwsError("no aws")))
-    app.plan(".#foo", "x86_64-linux", "standard", [])
-    assert "--accept-flake-config" in cmds[0]
+    result = app.plan(".#foo", "x86_64-linux", "standard", [])
+    assert "--no-accept-flake-config" in cmds[0]
+    assert cmds[0][cmds[0].index("substituters") + 1] == " ".join(policy["substituters"])
+    assert cmds[0][cmds[0].index("trusted-public-keys") + 1] == " ".join(policy["trusted_public_keys"])
+    assert result["project_cache_config_available"] is True
 
 
 def test_plan_reports_heavy_matched(

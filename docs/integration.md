@@ -150,12 +150,34 @@ reads the SSM completion marker. `fetch` copies the result closure from the cach
 once the job completes. A Spot reclamation is tolerable: completed derivations
 are cached, so re-submitting resumes from the cache instead of rebuilding.
 
-The remote `build-job` mode lives in `packer/runtime/start-runner.sh`; deploying
-it requires a runner AMI rebuild (`scripts/deploy.sh build-amis`). Source staging
-is transient (1-day expiration). Staging a private deployment still places its
+The standard build-job profile starts at two concurrent Nix jobs with four cores
+per job on both architectures. With `job start`, a kernel OOM kill or a lost
+worker heartbeat can trigger one retry at one job and two cores. The retry uses
+the same Spot pool and the remaining time from the original profile window.
+`nix-aws job status` exposes the first attempt's reason and the final outcome.
+
+`plan` and the AWS build-job worker read the deployment's
+`build_job_cache_policy` from the provisioner configuration. It contains the
+project cache and publisher public keys, cache.nixos.org, and the Cyberus cache
+with its `ctrl-os` key. The dry-run and managed worker use this policy with
+signature checks and without automatic flake configuration approval. When the
+deployment configuration is unavailable, `plan` falls back to the built-in
+public pair and reports project-cache coverage as unknown. A dry-run reflects
+the submitting machine's local store and cache access.
+
+Roll out the state machine, Lambda, and both runner AMIs together once old
+executions have drained. `job start` checks the AMI's build-job protocol tag
+before launching. The AMIs are built with `scripts/deploy.sh build-amis`.
+Source staging is transient (1-day expiration). Staging a private deployment still places its
 source in the encrypted cache bucket briefly; a dedicated staging bucket is the
 hardened follow-up. The build itself does not need decrypted secrets, since
 sops-nix decrypts at activation.
+
+## GitHub Actions
+
+Use the [orchestrated GitHub Actions workflow](github-ci.md) for trusted public
+repositories. Its GitHub-hosted job submits the exact commit and AWS publishes
+a separate check after the build and verification.
 
 ## CI decision gate
 

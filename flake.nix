@@ -76,6 +76,7 @@
               awscli2
               gh
               jq
+              nodejs
               opentofu
               packer
               python3Packages.pytest

@@ -179,6 +179,10 @@ resource "aws_ssm_parameter" "cache_local_public_key" {
   value = var.local_cache_public_key != "" ? var.local_cache_public_key : "pending"
 }
 
+locals {
+  upstream_caches = jsondecode(file("${path.module}/../nix_aws/upstream-caches.json"))
+}
+
 resource "aws_ssm_parameter" "provisioner_config" {
   name = "${local.parameter_prefix}/config/provisioner"
   type = "String"
@@ -187,17 +191,27 @@ resource "aws_ssm_parameter" "provisioner_config" {
     cache_signing_secret_arn       = aws_secretsmanager_secret.cache_signing_key.arn
     local_cache_signing_secret_arn = aws_secretsmanager_secret.cache_local_signing_key.arn
     cache_url                      = "https://${aws_cloudfront_distribution.cache.domain_name}"
-    build_lock_table               = aws_dynamodb_table.build_lock.name
-    jobs_table                     = aws_dynamodb_table.jobs.name
-    build_state_machine_arn        = aws_sfn_state_machine.build.arn
-    instance_profile_name          = aws_iam_instance_profile.runner.name
-    local_instance_profile_name    = aws_iam_instance_profile.local_runner.name
-    kms_key_id                     = aws_kms_key.runner_config.arn
-    root_volume_gb                 = var.runner_root_volume_gb
-    root_volume_iops               = var.runner_root_volume_iops
-    root_volume_throughput         = var.runner_root_volume_throughput
-    runner_security_group_id       = aws_security_group.runner.id
-    runner_subnet_ids              = aws_subnet.builder[*].id
+    build_job_cache_policy = {
+      substituters = concat(
+        ["https://${aws_cloudfront_distribution.cache.domain_name}"],
+        local.upstream_caches.substituters,
+      )
+      trusted_public_keys = concat(
+        compact([var.cache_public_key, var.local_cache_public_key]),
+        local.upstream_caches.trusted_public_keys,
+      )
+    }
+    build_lock_table            = aws_dynamodb_table.build_lock.name
+    jobs_table                  = aws_dynamodb_table.jobs.name
+    build_state_machine_arn     = aws_sfn_state_machine.build.arn
+    instance_profile_name       = aws_iam_instance_profile.runner.name
+    local_instance_profile_name = aws_iam_instance_profile.local_runner.name
+    kms_key_id                  = aws_kms_key.runner_config.arn
+    root_volume_gb              = var.runner_root_volume_gb
+    root_volume_iops            = var.runner_root_volume_iops
+    root_volume_throughput      = var.runner_root_volume_throughput
+    runner_security_group_id    = aws_security_group.runner.id
+    runner_subnet_ids           = aws_subnet.builder[*].id
     ami_parameters = {
       x86_64-linux  = aws_ssm_parameter.builder_amis["x86_64-linux"].name
       aarch64-linux = aws_ssm_parameter.builder_amis["aarch64-linux"].name

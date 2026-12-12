@@ -1,6 +1,7 @@
 # GitHub App setup
 
-The App exists only to mint short-lived repository runner-registration tokens.
+This page configures the App for the self-hosted runner workflow. For commit
+Checks from the orchestrator, see [GitHub CI](github-ci.md).
 AWS authentication is independent and uses GitHub OIDC. No OAuth user flow,
 callback URL, webhook, or OAuth client secret is used by this project.
 

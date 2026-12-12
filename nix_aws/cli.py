@@ -14,11 +14,12 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import uuid
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from .lease import LeaseError, LeaseManager, LeaseRecord
@@ -30,6 +31,7 @@ DEFAULT_BUDGET = 25.0
 ROLE_RE = re.compile(r":assumed-role/AWSReservedSSO_NixAwsBuildOperator_[^/]+/")
 BUILD_ACTIVITY_TYPE = 105
 DEFAULT_PUBLIC_SUBSTITUTERS = ("https://cache.nixos.org",)
+UPSTREAM_CACHES = json.loads(pathlib.Path(__file__).with_name("upstream-caches.json").read_text())
 DEFAULT_LOCAL_LEDGER = pathlib.Path("/var/lib/nix-aws/local-builds.jsonl")
 DEFAULT_LOCAL_THRESHOLD_MIN = 5.0
 DEFAULT_LOCAL_THRESHOLD_USD = 0.50
@@ -56,6 +58,9 @@ class BuildProfile:
     throughput: int
     ttl_hours: int
     instance_types: tuple[str, ...]
+    max_jobs: int = 2
+    cores: int = 4
+    job_spot_hourly_cap: float = 0.35
 
 
 PROFILES: dict[tuple[str, str], BuildProfile] = {
@@ -78,6 +83,8 @@ PROFILES: dict[tuple[str, str], BuildProfile] = {
         250,
         10,
         ("c7i.8xlarge", "m7i.8xlarge", "c6i.8xlarge", "m6i.8xlarge"),
+        max_jobs=4,
+        job_spot_hourly_cap=0.70,
     ),
     ("aarch64-linux", "standard"): BuildProfile(
         "standard",
@@ -98,6 +105,8 @@ PROFILES: dict[tuple[str, str], BuildProfile] = {
         250,
         10,
         ("c7g.8xlarge", "m7g.8xlarge", "c6g.8xlarge", "m6g.8xlarge"),
+        max_jobs=4,
+        job_spot_hourly_cap=0.70,
     ),
 }
 
@@ -649,12 +658,29 @@ class App:
         profile_name: str,
         nix_args: Sequence[str],
     ) -> dict[str, Any]:
-        dry = subprocess.run(
-            ["nix", "build", "--dry-run", "--accept-flake-config", installable, *nix_args],
-            check=False,
-            text=True,
-            capture_output=True,
-        )
+        workload = self.job_workload(profile_name)
+        try:
+            cache_policy = self.provisioner_config().get("build_job_cache_policy")
+        except (OSError, NixAwsError, ValueError, subprocess.CalledProcessError):
+            cache_policy = None
+        caches = cache_policy or UPSTREAM_CACHES
+        # A previous interactive flake approval must not alter this dry-run's
+        # cache policy. Nix stores those approvals in its XDG data directory.
+        with tempfile.TemporaryDirectory(prefix="nix-aws-plan-") as data_dir:
+            dry = subprocess.run(
+                [
+                    "nix", "build", "--dry-run", installable, *nix_args,
+                    "--no-accept-flake-config",
+                    "--option", "substituters", " ".join(caches["substituters"]),
+                    "--option", "trusted-public-keys", " ".join(caches["trusted_public_keys"]),
+                    "--option", "require-sigs", "true",
+                ],
+                env={**os.environ, "XDG_DATA_HOME": data_dir},
+                stdin=subprocess.DEVNULL,
+                check=False,
+                text=True,
+                capture_output=True,
+            )
         to_build, to_fetch = self.parse_dry_run(dry.stdout + dry.stderr)
         history = self.load_telemetry()
         by_name: dict[str, float] = {}
@@ -721,18 +747,30 @@ class App:
             "history_matched": matched,
             "confidence": confidence,
             "remote_cost": cost,
+            "orchestrated_job": {
+                "workload": workload,
+                "max_jobs": 1 if workload == "memory-heavy" else profile.max_jobs,
+                "cores": 8 if workload == "memory-heavy" else profile.cores,
+                "total_time_limit_hours": profile.ttl_hours,
+                "spot_hourly_cap_usd": profile.job_spot_hourly_cap,
+                "reserved_estimate_usd": round(
+                    (profile.job_spot_hourly_cap + 0.10) * profile.ttl_hours, 2
+                ),
+            },
             "threshold": {"minutes": threshold_min, "usd": threshold_usd},
             "recommendation": recommendation,
             "dry_run_status": dry.returncode,
             "heavy_matched": heavy_matched,
+            "cache_substituters": caches["substituters"],
+            "project_cache_config_available": cache_policy is not None,
         }
         if dry.returncode != 0:
             result["error"] = (dry.stderr.strip() or dry.stdout.strip())[-600:]
             result["coverage_note"] = "dry-run failed; coverage and estimate are unknown"
         else:
             result["coverage_note"] = (
-                "coverage reflects the substituters trusted for this dry-run; the remote "
-                "builder also substitutes from the project cache through its instance role"
+                "coverage reflects this machine's dry-run; project-cache hits are unknown "
+                "if the policy is unavailable or access differs from the AWS worker"
             )
         return result
 
@@ -815,6 +853,13 @@ class App:
     def estimate(self, system: str, profile_name: str) -> tuple[float, float]:
         self.require_operator_identity()
         profile = PROFILES[(system, profile_name)]
+        if self.job_workload(profile_name) == "memory-heavy":
+            profile = replace(
+                profile, memory_gib=128,
+                instance_types=tuple(
+                    instance for instance in profile.instance_types if instance.startswith("m")
+                ),
+            )
         prices = self.spot_prices(profile)
         if not prices:
             raise NixAwsError("AWS returned no current Spot prices for the selected profile")
@@ -1561,6 +1606,12 @@ class App:
         }, indent=2))
         return job_id
 
+    def job_workload(self, profile_name: str) -> str:
+        workload = getattr(self.args, "workload", "throughput")
+        if workload == "memory-heavy" and profile_name != "large":
+            raise NixAwsError("memory-heavy requires --profile large")
+        return workload
+
     def job_start_orchestrated(
         self,
         job_id: str,
@@ -1571,6 +1622,7 @@ class App:
         out_path: str,
         drv_path: str,
     ) -> str:
+        workload = self.job_workload(profile_name)
         state_machine_arn = config.get("build_state_machine_arn")
         if not state_machine_arn:
             raise NixAwsError(
@@ -1584,6 +1636,7 @@ class App:
             "job_id": job_id, "installable": job_installable, "system": system,
             "profile": profile_name, "out_path": out_path, "drv_path": drv_path,
             "source_kind": source_kind, "source_ref": source_ref, "attempts": 0,
+            "workload": workload,
         }
         execution = self.aws_json(
             "stepfunctions", "start-execution",
@@ -1686,6 +1739,9 @@ class App:
             "mode": "build-job", "job_id": job_id, "installable": job_installable,
             "source_kind": source_kind, "source_ref": source_ref, "system": system,
             "expires_at": expires_at,
+            "max_jobs": profile.max_jobs,
+            "cores": profile.cores,
+            "cache_policy": config.get("build_job_cache_policy"),
         }
         self.aws(
             "ssm", "put-parameter", "--name", parameter_name, "--type", "SecureString",
@@ -1873,6 +1929,7 @@ def parser() -> argparse.ArgumentParser:
         "--system", choices=("x86_64-linux", "aarch64-linux"), default="x86_64-linux"
     )
     plan_cmd.add_argument("--profile", choices=("standard", "large"), default="standard")
+    plan_cmd.add_argument("--workload", choices=("throughput", "memory-heavy"), default="throughput")
 
     job = commands.add_parser("job", help="autonomous remote build job decoupled from the SSH tunnel")
     job_commands = job.add_subparsers(dest="job_command", required=True)
@@ -1889,6 +1946,7 @@ def parser() -> argparse.ArgumentParser:
         "--system", choices=("x86_64-linux", "aarch64-linux"), default="x86_64-linux"
     )
     job_start.add_argument("--profile", choices=("standard", "large"), default="standard")
+    job_start.add_argument("--workload", choices=("throughput", "memory-heavy"), default="throughput")
     job_start.add_argument("--allow-budget-override", action="store_true")
     job_status = job_commands.add_parser("status")
     job_status.add_argument("job_id")

@@ -13,6 +13,7 @@ actionlint \
   "${repo_root}"/.github/workflows/*.yml
 ruff check "${repo_root}/nix_aws" "${repo_root}/tests/unit"
 python3 -m pytest -q "${repo_root}/tests/unit"
+node --test "${repo_root}/tests/unit/github_report.test.mjs"
 "${repo_root}/scripts/check-security.sh"
 "${repo_root}/scripts/check-portability.sh"
 tofu -chdir="${repo_root}/infra" fmt -check -recursive

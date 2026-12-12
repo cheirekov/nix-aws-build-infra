@@ -1,0 +1,26 @@
+name: Orchestrated Nix build fixture
+
+on:
+  workflow_dispatch:
+    inputs:
+      system:
+        type: choice
+        options: [x86_64-linux, aarch64-linux]
+        default: x86_64-linux
+      reject_result:
+        description: Exercise the failing verification path
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write
+
+jobs:
+  build:
+    uses: ./.github/workflows/nix-job.yml
+    with:
+      aws_region: ${{ vars.NIX_AWS_REGION || 'eu-central-1' }}
+      github_environment: ${{ vars.NIX_AWS_GITHUB_ENVIRONMENT || 'aws-build' }}
+      system: ${{ inputs.system }}
+      flake_attribute: checks.${{ inputs.system }}.fixture
+      verification_script: ${{ inputs.reject_result && 'tests/fixture/reject-result.sh' || 'tests/fixture/verify-result.sh' }}

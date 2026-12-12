@@ -21,3 +21,6 @@ infra/crash.log
 # Packer
 packer/manifest.json
 packer/packer_cache/
+
+# GitHub CI Lambda archives
+infra/.github-job-*.zip

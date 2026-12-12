@@ -15,15 +15,14 @@ consumes the result from the shared cache by substitution.
 Clean separation of concerns:
 
 - The agent owns the Nix code. It fixes eval/build errors.
-- The service owns the infrastructure. It provisions, retries transient
-  failures (spot interruption, capacity, tunnel), monitors, publishes, cleans.
+- The service owns provisioning, monitoring, eligible retries, publication
+  and cleanup.
 - The interface is a simple job contract plus the cache.
 
 Consequences that save agent effort:
 
-- Transient infra failures auto-retry and never reach the agent. Only genuine
-  build errors surface, with a structured error (derivation, message, log
-  excerpt) so the agent fixes code, not infra.
+- The service retries eligible infrastructure failures and reports the final
+  outcome with a structured reason and available log excerpt.
 - Consumption is pure cache substitution. No manual fetch/copy of results.
 - Jobs are idempotent and content-addressed (keyed by the target derivation).
   Re-submitting the same inputs returns the same job or a cache hit.
@@ -103,18 +102,11 @@ rebuilds only what is missing.
 
 - CheckCache: if `result_path` is substitutable, go to Completed.
 - Provision: EC2 Fleet spot (reuse existing fleet logic), budget check first.
-- Build/Wait: worker runs autonomously; wait for completion event or marker,
-  bounded by the profile TTL.
-- Retry decision: transient infra failure -> terminate the previous worker and
-  provision again (max 3 attempts, resume from cache); permanent build/eval
-  error -> Failed.
-- Completed: record result, notify, Cleanup.
-- Failed: record structured error, notify, Cleanup.
-- Cleanup: terminate worker and release resources (always runs).
-
-Retry policy distinguishes failure kinds via the worker exit code and event
-`error.kind`. Spot interruption and capacity errors are transient; a non-zero
-nix build with an eval/build error is permanent.
+- Build/Wait: the worker runs independently and reports through SSM until it
+  completes or reaches the job deadline.
+- Retry decision: on OOM or a lost heartbeat, check the attempt count and
+  remaining time, then clean up before any replacement.
+- Terminal outcome: clean up, write the structured outcome, then notify.
 
 ## Worker and events
 
@@ -224,8 +216,8 @@ work, come back and consume. The build never occupies the agent's context window
 
 - One skill call per phase, structured JSON output. No raw AWS CLI reconstruction.
 - Auth is delegated to vault-access. The agent never rebuilds credential flows.
-- Transient infra failures auto-retry inside the service. The agent sees only
-  genuine build errors, with derivation + message + log excerpt.
+- The agent receives the terminal outcome and the first attempt's recorded
+  failure reason when the service considers a retry.
 - Submit then disconnect frees the agent for other work. Consumption is a later
   substitution, not a held connection.
 - The cache is the completion signal. The agent can simply try to substitute the
@@ -302,7 +294,8 @@ override owned by the build-target repository, not by this infrastructure.
 
 Pending:
 
-- P2: GitHub webhook trigger plus check-run reporting, concurrency/budget enforcement.
+- GitHub Actions submission and check-run reporting are implemented locally. The
+  deployment and fixture validation are described in [GitHub CI](github-ci.md).
 - P3: skill integration (nix-build-router service client), CloudWatch dashboard,
   portability abstraction.
 
@@ -329,22 +322,29 @@ job_id (hash), state, installable, system, profile, out_path, result_path, attem
 cost_usd, build_deadline, instance_id, fleet_id, launch_template_id, created_at,
 ended_at, expires_at (history garbage collection at 93 days).
 
-State machine: CheckCache -> Reserve -> Provision -> WaitBuild(30s) -> CheckStatus
--> {completed or failed -> Finalize; interrupted or timeout -> RetryChoice;
-building -> WaitBuild}. RetryChoice: attempts < 3 -> CleanupRetry -> Provision,
-else Finalize. Finalize -> Cleanup -> DoneChoice -> Succeeded or Failed. A cache
-hit or dedup goes straight to Succeeded. CleanupRetry terminates the previous
-worker before a retry provision, so a timeout or spot interruption never double
-bills. The terminal reflects the build outcome, so a failed build ends the
-execution with a Fail state. Provision Catch -> Finalize. Lambda tasks retry
-transient service errors (3x, backoff 2).
+State machine: CheckCache -> Reserve -> PrepareAttempt -> Provision ->
+WaitBuild(30s) -> CheckStatus. A cache hit or dedup exits early. A successful
+build or terminal failure goes through Cleanup before Finalize. An OOM or lost
+heartbeat can go through CleanupRetry and PrepareAttempt once. The replacement
+requires confirmed termination of the first instance. A cleanup error ends the
+execution as failed and surfaces `cleanup_pending` in DynamoDB.
 
-Failure kinds: `build` (nix build or eval error, permanent, surfaces to the agent),
-`infra` (spot interruption, TTL timeout, capacity, budget; transient retries or a
-clean failure). The worker writes error.kind=build with a log excerpt; the
-orchestrator sets error.kind=infra for interruption and timeout.
+The standard Spot pool has at least 32 GiB of RAM on both architectures. Its
+first attempt uses `max-jobs = 2` and `cores = 4`, followed by `1 / 2` when
+the retry is eligible. The large profile starts at `4 / 4` and retries at
+`2 / 2`. A kernel OOM kill in the worker or Nix daemon cgroup is reported as
+`oom`. A worker that cannot report uses the heartbeat path, with an 8-minute
+startup grace and a 3-minute expiry. Attempt-specific SSM keys keep status and
+heartbeat writes isolated across replacements. Step Functions owns the retry.
+Systemd gives each orchestrated worker one run and schedules a shutdown at the
+job deadline. The existing 15-minute watchdog sweep uses the deadline tag to
+recover expired orchestrated EC2 resources if orchestration stops unexpectedly.
 
-TTL per profile: standard 4h, large 10h. The per-attempt build deadline is
-`build_deadline`, distinct from `expires_at`, which is the 93-day table history
-TTL. `cost_usd` is stored as a number so the monthly budget ceiling engages
-before provisioning.
+The 4-hour standard and 10-hour large deadlines cover the entire execution
+window. A retry requires at least nine minutes remaining, including after
+cleanup. The profiles cap the Spot fleet bid at USD 0.35 and USD 0.70 per hour,
+respectively. Admission uses that cap plus an estimated USD 0.10 per hour
+for EBS and IPv4. `plan` reports these values under `orchestrated_job`.
+The monthly guard compares estimated reservations and costs. AWS bills storage,
+data transfer and service usage separately. `build_deadline` is separate from
+the 93-day job history TTL in `expires_at`.

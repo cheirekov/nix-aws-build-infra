@@ -14,6 +14,9 @@ nix-aws = "nix_aws.cli:main"
 [tool.setuptools]
 packages = ["nix_aws"]
 
+[tool.setuptools.package-data]
+nix_aws = ["upstream-caches.json"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"

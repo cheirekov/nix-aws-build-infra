@@ -11,6 +11,8 @@ or discovered into ignored deployment files. The `deployments/` directory
 contains optional, public, read-only references; generic code does not default
 to any reference deployment.
 
+For GitHub CI/CD, see the [orchestrated GitHub Actions workflow](docs/github-ci.md).
+
 ## What it provides
 
 - private S3 binary-cache origin with public read-only CloudFront access;

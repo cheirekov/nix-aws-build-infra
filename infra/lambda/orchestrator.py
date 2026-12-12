@@ -10,6 +10,7 @@ under its own instance role, so no agent credentials are needed during a build.
 import base64
 import json
 import os
+import shlex
 import time
 import urllib.error
 import urllib.request
@@ -28,25 +29,39 @@ SECURITY_GROUP_ID = os.environ["SECURITY_GROUP_ID"]
 SUBNET_IDS = json.loads(os.environ["SUBNET_IDS"])
 NOTIFY_TOPIC_ARN = os.environ.get("NOTIFY_TOPIC_ARN", "")
 MONTHLY_BUDGET_USD = float(os.environ.get("MONTHLY_BUDGET_USD", "25"))
-MAX_ATTEMPTS = int(os.environ.get("MAX_ATTEMPTS", "3"))
+MAX_ATTEMPTS = 2
+STARTUP_GRACE_SECONDS = 8 * 60
+HEARTBEAT_TIMEOUT_SECONDS = 3 * 60
+MIN_RETRY_SECONDS = STARTUP_GRACE_SECONDS + 60
+RETRYABLE_FAILURES = {"oom", "heartbeat_lost"}
+STOPPED_STATES = {"terminated", "absent"}
+
+
+class CleanupIncomplete(RuntimeError):
+    """AWS has yet to confirm that the attempt's resources were released."""
+
 
 # Instance pools and TTL per (system, profile), mirroring the CLI profiles.
 PROFILES = {
     ("x86_64-linux", "standard"): {
         "types": ["c7i.4xlarge", "m7i.4xlarge", "c6i.4xlarge", "m6i.4xlarge"],
         "volume_gb": 150, "iops": 3000, "throughput": 125, "ttl_hours": 4,
+        "max_jobs": 2, "cores": 4, "spot_hourly_cap": 0.35,
     },
     ("x86_64-linux", "large"): {
         "types": ["c7i.8xlarge", "m7i.8xlarge", "c6i.8xlarge", "m6i.8xlarge"],
         "volume_gb": 350, "iops": 6000, "throughput": 250, "ttl_hours": 10,
+        "max_jobs": 4, "cores": 4, "spot_hourly_cap": 0.70,
     },
     ("aarch64-linux", "standard"): {
         "types": ["c7g.4xlarge", "m7g.4xlarge", "c6g.4xlarge", "m6g.4xlarge"],
         "volume_gb": 150, "iops": 3000, "throughput": 125, "ttl_hours": 4,
+        "max_jobs": 2, "cores": 4, "spot_hourly_cap": 0.35,
     },
     ("aarch64-linux", "large"): {
         "types": ["c7g.8xlarge", "m7g.8xlarge", "c6g.8xlarge", "m6g.8xlarge"],
         "volume_gb": 350, "iops": 6000, "throughput": 250, "ttl_hours": 10,
+        "max_jobs": 4, "cores": 4, "spot_hourly_cap": 0.70,
     },
 }
 
@@ -60,8 +75,6 @@ table = dynamodb.Table(JOBS_TABLE)
 # {"N": ...} attribute values below into maps and break the expressions.
 ddb = boto3.client("dynamodb", region_name=REGION)
 
-TERMINAL_STATES = ("completed", "failed")
-
 
 def _store_hash(path):
     return path.removeprefix("/nix/store/").split("-", 1)[0]
@@ -71,11 +84,12 @@ def _now():
     return int(time.time())
 
 
-def _suppress_clienterror(fn):
+def _ignore_not_found(fn, *codes):
     try:
-        fn()
-    except ClientError:
-        pass
+        return fn()
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] not in codes:
+            raise
 
 
 def check_cache(job):
@@ -121,54 +135,59 @@ def _monthly_cost():
 
 
 def reserve(job):
-    """Idempotent reservation. An active job deduplicates; a terminal one resumes.
-
-    A provisioning record with no instance is an orphan from an execution that
-    died before provisioning, so it is recovered rather than deduplicated.
-    """
+    """Deduplicate active jobs and admit one profile time window."""
+    existing = table.get_item(Key={"job_id": job["job_id"]}, ConsistentRead=True).get("Item", {})
+    if existing.get("execution_id") == job["execution_id"]:
+        # A Lambda response may be lost after the conditional write succeeded.
+        job.update(reserved=True, deduplicated=False, attempts=0,
+                   build_deadline=int(existing["build_deadline"]))
+        return job
     profile = PROFILES[(job["system"], job["profile"])]
-    projected = profile["ttl_hours"] * 0.35
+    # Allow for EBS and IPv4 in the estimate. The EC2 bid cap applies to Spot only.
+    projected = profile["ttl_hours"] * (profile["spot_hourly_cap"] + 0.10)
     if _monthly_cost() + projected > MONTHLY_BUDGET_USD:
-        job["reserved"] = False
-        job["state"] = "failed"
+        job.update(reserved=False, deduplicated=False, state="failed")
         job["error"] = {"kind": "infra", "message": "monthly budget ceiling reached"}
         return job
+    now = _now()
+    deadline = now + profile["ttl_hours"] * 3600
     item = {
         "job_id": {"S": job["job_id"]},
         "state": {"S": "provisioning"},
+        "execution_id": {"S": job["execution_id"]},
         "installable": {"S": job["installable"]},
         "system": {"S": job["system"]},
         "profile": {"S": job["profile"]},
-        "out_path": {"S": job["out_path"]},
+        "out_path": {"S": job.get("out_path", "")},
         "attempts": {"N": "0"},
-        "created_at": {"N": str(_now())},
-        "expires_at": {"N": str(_now() + 93 * 86400)},
+        "cost_usd": {"N": str(round(projected, 4))},
+        "build_deadline": {"N": str(deadline)},
+        "created_at": {"N": str(now)},
+        "expires_at": {"N": str(now + 93 * 86400)},
     }
     try:
         ddb.put_item(
             TableName=JOBS_TABLE,
             Item=item,
             ConditionExpression=(
-                "attribute_not_exists(job_id) OR #s IN (:completed, :failed) "
-                "OR (#s = :provisioning AND attribute_not_exists(instance_id))"
+                "attribute_not_exists(job_id) OR "
+                "(#s IN (:completed, :failed) AND attribute_not_exists(cleanup_pending))"
             ),
             ExpressionAttributeNames={"#s": "state"},
             ExpressionAttributeValues={
                 ":completed": {"S": "completed"}, ":failed": {"S": "failed"},
-                ":provisioning": {"S": "provisioning"},
             },
         )
-        job["reserved"] = True
-        job["deduplicated"] = False
-        job["attempts"] = 0
     except ClientError as exc:
         if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
             raise
-        existing = table.get_item(Key={"job_id": job["job_id"]}).get("Item", {})
-        job["reserved"] = False
-        job["deduplicated"] = True
-        job["state"] = existing.get("state", "building")
-        job["result_path"] = existing.get("result_path", "")
+        existing = table.get_item(Key={"job_id": job["job_id"]}, ConsistentRead=True).get("Item", {})
+        if existing.get("execution_id") != job["execution_id"]:
+            job.update(reserved=False, deduplicated=True, state=existing.get("state", "building"))
+            job["result_path"] = existing.get("result_path", "")
+            return job
+        deadline = int(existing["build_deadline"])
+    job.update(reserved=True, deduplicated=False, attempts=0, build_deadline=deadline)
     return job
 
 
@@ -177,8 +196,19 @@ def _launch_data(job, profile, ami_id, parameter_name, deadline):
     user_data = "\n".join([
         "#!/usr/bin/env bash",
         "set -euo pipefail",
-        f"echo {REGION} > /etc/nix-aws-runner/aws-region",
-        f"echo {parameter_name} > /etc/nix-aws-runner/run-parameter",
+        f"if (( $(date +%s) >= {deadline} )); then shutdown -h now; exit 0; fi",
+        f"echo {shlex.quote(REGION)} > /etc/nix-aws-runner/aws-region",
+        f"echo {shlex.quote(parameter_name)} > /etc/nix-aws-runner/run-parameter",
+        "mkdir -p /etc/systemd/system/nix-aws-runner.service.d",
+        (
+            r"printf '[Service]\nRestart=no\nOOMPolicy=continue\n' > "
+            "/etc/systemd/system/nix-aws-runner.service.d/build-job.conf"
+        ),
+        "systemctl daemon-reload",
+        (
+            "systemd-run --unit=nix-aws-build-deadline --timer-property=AccuracySec=1s "
+            f"--on-calendar=@{deadline} /usr/sbin/shutdown -h now"
+        ),
         "systemctl enable --now nix-aws-runner.service",
     ])
     tags = [
@@ -186,6 +216,7 @@ def _launch_data(job, profile, ami_id, parameter_name, deadline):
         {"Key": "ManagedBy", "Value": PROJECT},
         {"Key": "Project", "Value": PROJECT},
         {"Key": "SessionId", "Value": job_id},
+        {"Key": "BuildAttempt", "Value": job["attempt_token"]},
         {"Key": "ExpiresAt", "Value": str(deadline)},
     ]
     return {
@@ -212,16 +243,18 @@ def _launch_data(job, profile, ami_id, parameter_name, deadline):
     }
 
 
-def _create_fleet(launch_template_id, overrides, job_id):
+def _create_fleet(launch_template_id, overrides, job, profile):
     """One instant spot fleet, excluding capacity-starved pools between tries."""
     remaining = list(overrides)
     last_errors = []
-    while remaining:
+    for request in range(len(overrides)):
         fleet = ec2.create_fleet(
             Type="instant",
+            ClientToken=f"{job['attempt_token']}-{request}",
             SpotOptions={
                 "AllocationStrategy": "price-capacity-optimized",
                 "InstanceInterruptionBehavior": "terminate",
+                "MaxTotalPrice": str(profile["spot_hourly_cap"]),
             },
             TargetCapacitySpecification={"TotalTargetCapacity": 1, "DefaultTargetCapacityType": "spot"},
             LaunchTemplateConfigs=[{
@@ -235,7 +268,9 @@ def _create_fleet(launch_template_id, overrides, job_id):
                 "Tags": [
                     {"Key": "ManagedBy", "Value": PROJECT},
                     {"Key": "Project", "Value": PROJECT},
-                    {"Key": "SessionId", "Value": job_id},
+                    {"Key": "SessionId", "Value": job["job_id"]},
+                    {"Key": "BuildAttempt", "Value": job["attempt_token"]},
+                    {"Key": "ExpiresAt", "Value": str(job["build_deadline"])},
                 ],
             }],
         )
@@ -251,17 +286,33 @@ def _create_fleet(launch_template_id, overrides, job_id):
             for e in errors
         }
         if fleet_id:
-            ec2.delete_fleets(FleetIds=[fleet_id], TerminateInstances=True)
-        remaining = [o for o in remaining if o["InstanceType"] not in rejected]
-        if not remaining or not errors:
+            _delete_fleet(fleet_id)
+        available = [o for o in remaining if o["InstanceType"] not in rejected]
+        if not available or available == remaining:
             break
-    raise RuntimeError(f"no spot capacity for profile; last fleet errors: {json.dumps(last_errors)[:800]}")
+        remaining = available
+    raise RuntimeError(f"no Spot capacity within the profile price cap: {json.dumps(last_errors)[:800]}")
+
+
+def _delete_fleet(fleet_id):
+    result = _ignore_not_found(
+        lambda: ec2.delete_fleets(FleetIds=[fleet_id], TerminateInstances=True),
+        "InvalidFleetId.NotFound",
+    )
+    for entry in (result or {}).get("UnsuccessfulFleetDeletions", []):
+        error = entry["Error"]
+        if error["Code"] != "fleetIdDoesNotExist":
+            raise CleanupIncomplete(f"could not delete fleet {fleet_id}: {error['Code']}")
 
 
 def _put_status(job_id, marker):
+    value = json.dumps(marker, ensure_ascii=False, separators=(",", ":"))
+    if len(value.encode()) > 4096 and marker.get("error"):
+        error = {key: val for key, val in marker["error"].items() if key != "log_excerpt"}
+        value = json.dumps({**marker, "error": error}, ensure_ascii=False, separators=(",", ":"))
     ssm.put_parameter(
         Name=f"/{PROJECT}/jobs/{job_id}/status", Type="String",
-        Value=json.dumps(marker), Overwrite=True,
+        Value=value, Overwrite=True,
     )
 
 
@@ -273,38 +324,85 @@ def _update_job(job, **fields):
             {"N": str(value)} if isinstance(value, (int, float)) else {"S": str(value)}
         )
         updates.append(f"#{key} = :{key}")
+    names["#owner"] = "execution_id"
+    values[":owner"] = {"S": job["execution_id"]}
     ddb.update_item(
         TableName=JOBS_TABLE, Key={"job_id": {"S": job["job_id"]}},
         UpdateExpression="SET " + ", ".join(updates),
+        ConditionExpression="#owner = :owner",
         ExpressionAttributeNames=names, ExpressionAttributeValues=values,
     )
 
 
+def _parameter(job, name):
+    return f"/{PROJECT}/jobs/{job['job_id']}/{name}"
+
+
+def prepare_attempt(job):
+    if job["attempts"] and job["build_deadline"] - _now() < MIN_RETRY_SECONDS:
+        job["skip_provision"] = True
+        job["retry_skipped"] = "insufficient time in the approved build window after cleanup"
+        return job
+    job["skip_provision"] = False
+    job["attempts"] += 1
+    job["attempt_token"] = uuid.uuid4().hex
+    job["started_at"] = _now()
+    job["state"] = "provisioning"
+    for field in ("instance_id", "fleet_id", "launch_template_id", "error", "build_state"):
+        job.pop(field, None)
+    return job
+
+
+def _parallelism(job, profile):
+    if job.get("workload") == "memory-heavy":
+        if job["profile"] != "large":
+            raise ValueError("memory-heavy requires the large profile")
+        return (1, 8) if job["attempts"] == 1 else (1, 4)
+    if job["attempts"] == 1:
+        return profile["max_jobs"], profile["cores"]
+    return max(1, profile["max_jobs"] // 2), max(1, profile["cores"] // 2)
+
+
 def provision(job):
     profile = PROFILES[(job["system"], job["profile"])]
-    attempts = int(job.get("attempts", 0)) + 1
-    job["attempts"] = attempts
-    deadline = _now() + profile["ttl_hours"] * 3600
-    job["build_deadline"] = deadline
+    deadline = job["build_deadline"]
+    if _now() >= deadline:
+        raise RuntimeError("approved build window expired before provisioning")
     system = job["system"]
-    job_id = job["job_id"]
+    token = job["attempt_token"]
+    max_jobs, cores = _parallelism(job, profile)
+    protocol = ["3"] if "github" in job else ["2", "3"]
     ami_id = ssm.get_parameter(Name=f"/{PROJECT}/ami/{system}")["Parameter"]["Value"]
-    parameter_name = f"/{PROJECT}/jobs/{job_id}/config"
-    # This expires_at is the worker-facing build deadline carried in the SSM
-    # run configuration. The DynamoDB expires_at attribute is the 93-day TTL
-    # set in reserve() and must stay independent of individual build attempts.
+    compatible = ec2.describe_images(
+        ImageIds=[ami_id], Owners=["self"],
+        Filters=[{"Name": "tag:BuildJobProtocol", "Values": protocol}],
+    )
+    if not compatible["Images"]:
+        raise RuntimeError(f"worker AMI for {system} lacks the required build-job protocol; rebuild the AMI")
+    config = json.loads(ssm.get_parameter(Name=f"/{PROJECT}/config/provisioner")["Parameter"]["Value"])
+    parameter_name = _parameter(job, f"{token}/config")
     run_config = {
-        "mode": "build-job", "job_id": job_id, "installable": job["installable"],
+        "mode": "build-job", "job_id": job["job_id"], "installable": job["installable"],
         "source_kind": job["source_kind"], "source_ref": job["source_ref"],
-        "system": system, "expires_at": deadline,
+        "system": system, "expires_at": deadline, "attempt_token": token,
+        "max_jobs": max_jobs, "cores": cores,
+        "cache_policy": config["build_job_cache_policy"],
     }
+    if "github" in job:
+        run_config.update(commit=job["commit"], verification=job["verification"])
+    _put_status(job["job_id"], {
+        "state": "building", "attempts": job["attempts"],
+        "max_jobs": run_config["max_jobs"], "cores": run_config["cores"],
+        "attempt_failure": job.get("attempt_failure"),
+    })
     ssm.put_parameter(
         Name=parameter_name, Type="SecureString", KeyId=KMS_KEY_ID,
         Value=json.dumps(run_config), Overwrite=True,
     )
     launch_data = _launch_data(job, profile, ami_id, parameter_name, deadline)
     template = ec2.create_launch_template(
-        LaunchTemplateName=f"{PROJECT}-job-{job_id[:12]}-{attempts}-{uuid.uuid4().hex[:6]}",
+        ClientToken=token,
+        LaunchTemplateName=f"{PROJECT}-job-{token}",
         LaunchTemplateData=launch_data,
         TagSpecifications=[{
             "ResourceType": "launch-template",
@@ -313,20 +411,18 @@ def provision(job):
     )
     launch_template_id = template["LaunchTemplate"]["LaunchTemplateId"]
     job["launch_template_id"] = launch_template_id
-    overrides = [{"SubnetId": s, "InstanceType": t} for s in SUBNET_IDS for t in profile["types"]]
-    fleet_id, instance_id = _create_fleet(launch_template_id, overrides, job_id)
-    job["instance_id"] = instance_id
-    job["fleet_id"] = fleet_id
-    job["parameter_name"] = parameter_name
-    job["state"] = "building"
-    job["started_at"] = _now()
+    types = profile["types"]
+    if job.get("workload") == "memory-heavy":
+        types = [instance for instance in types if instance.startswith("m")]
+    overrides = [{"SubnetId": subnet, "InstanceType": instance}
+                 for subnet in SUBNET_IDS for instance in types]
+    fleet_id, instance_id = _create_fleet(launch_template_id, overrides, job, profile)
+    job.update(instance_id=instance_id, fleet_id=fleet_id, state="building")
     _update_job(
         job, state="building", instance_id=instance_id, fleet_id=fleet_id,
-        launch_template_id=launch_template_id, attempts=attempts, build_deadline=deadline,
+        launch_template_id=launch_template_id, attempts=job["attempts"],
+        max_jobs=run_config["max_jobs"], cores=run_config["cores"],
     )
-    _put_status(job_id, {
-        "state": "building", "job_id": job_id, "instance_id": instance_id, "started_at": _now(),
-    })
     return job
 
 
@@ -345,78 +441,196 @@ def _instance_state(instance_id):
     return "absent"
 
 
+def _get_parameter(job, name):
+    result = _ignore_not_found(
+        lambda: ssm.get_parameter(Name=_parameter(job, name)), "ParameterNotFound",
+    )
+    return result["Parameter"] if result else None
+
+
+def _read_attempt_result(job):
+    status = _get_parameter(job, f"{job['attempt_token']}/status")
+    if not status:
+        return False
+    marker = json.loads(status["Value"])
+    job.update(
+        build_state=marker["state"], result_path=marker.get("result_path", ""),
+        error=marker.get("error"),
+    )
+    if "metrics" in marker:
+        job.setdefault("attempt_metrics", {})[str(job["attempts"])] = marker["metrics"]
+    return True
+
+
 def check_status(job):
-    job_id = job["job_id"]
-    try:
-        raw = ssm.get_parameter(Name=f"/{PROJECT}/jobs/{job_id}/status")["Parameter"]["Value"]
-        marker = json.loads(raw)
-    except (ClientError, KeyError, json.JSONDecodeError):
-        marker = {"state": "building"}
-    build_state = marker.get("state", "building")
-    job["result_path"] = marker.get("result_path", "") or job.get("result_path", "")
-    job["error"] = marker.get("error")
-    instance_state = _instance_state(job.get("instance_id", ""))
-    job["instance_state"] = instance_state
-    if build_state not in TERMINAL_STATES and instance_state in ("terminated", "shutting-down", "absent"):
-        build_state = "interrupted"
-        job["error"] = {"kind": "infra", "message": "worker instance terminated (spot interruption)"}
-    elif build_state == "building" and _now() > int(job.get("build_deadline", 0)):
-        build_state = "timeout"
-        job["error"] = {"kind": "infra", "message": "build exceeded the profile TTL"}
-    job["build_state"] = build_state
+    if _read_attempt_result(job):
+        return job
+
+    now = _now()
+    instance_state = _instance_state(job["instance_id"])
+    if instance_state in STOPPED_STATES | {"shutting-down"}:
+        # The worker may have written its marker and shut down between reads.
+        if _read_attempt_result(job):
+            return job
+        # EC2 instance descriptions can lag right after CreateFleet.
+        if instance_state != "absent" or now - job["started_at"] >= STARTUP_GRACE_SECONDS:
+            return _failed(job, "heartbeat_lost", f"worker vanished ({instance_state})")
+    if now >= job["build_deadline"]:
+        return _failed(job, "timeout", "approved build window expired")
+
+    heartbeat = _get_parameter(job, f"{job['attempt_token']}/heartbeat")
+    if heartbeat:
+        stale = now - heartbeat["LastModifiedDate"].timestamp() >= HEARTBEAT_TIMEOUT_SECONDS
+        if stale:
+            return _failed(job, "heartbeat_lost", "worker heartbeat expired")
+    elif now - job["started_at"] >= STARTUP_GRACE_SECONDS:
+        return _failed(job, "heartbeat_lost", "worker did not send its initial heartbeat")
+    job["build_state"] = "building"
+    return job
+
+
+def _failed(job, kind, message):
+    job.update(build_state="failed", error={"kind": kind, "message": message})
+    return job
+
+
+def retry_decision(job):
+    failure = job.get("error") or {}
+    eligible = (
+        job.get("build_state") == "failed"
+        and failure.get("kind") in RETRYABLE_FAILURES
+        and job["attempts"] < MAX_ATTEMPTS
+    )
+    job["retry_build"] = eligible and job["build_deadline"] - _now() >= MIN_RETRY_SECONDS
+    if eligible:
+        job["attempt_failure"] = {"kind": failure["kind"], "message": failure["message"][:200]}
+        _update_job(job, first_failure=json.dumps(job["attempt_failure"]), attempts=job["attempts"])
+        if not job["retry_build"]:
+            job["retry_skipped"] = "insufficient time in the approved build window"
     return job
 
 
 def finalize(job):
-    completed = job.get("build_state") == "completed"
+    if not job.get("reserved"):
+        job["state"] = "failed"
+        return job
+    completed = job.get("build_state") == "completed" and not job.get("cleanup_error")
     job["state"] = "completed" if completed else "failed"
-    started = int(job.get("started_at", _now()))
-    duration_hours = max(0.0, (_now() - started) / 3600)
-    cost = round(duration_hours * 0.30, 4)
+    now = _now()
+    profile = PROFILES[(job["system"], job["profile"])]
+    # Approximation at the bid cap plus storage/IPv4, summed across attempts.
+    elapsed = job.get("worker_seconds", 0)
+    cost = round(elapsed / 3600 * (profile["spot_hourly_cap"] + 0.10), 4)
     job["cost_usd"] = cost
-    _update_job(
-        job, state=job["state"], result_path=job.get("result_path", ""),
-        cost_usd=cost, ended_at=_now(),
-    )
-    _put_status(job["job_id"], {
-        "state": job["state"],
-        "result_path": job.get("result_path", ""),
-        "error": job.get("error"),
-        "exit_code": 0 if completed else 1,
-    })
+    error = job.get("error")
+    if isinstance(error, dict) and "Error" in error:
+        error = {"kind": "infra", "message": str(error.get("Cause", error["Error"]))[:700]}
+    fields = {
+        "state": job["state"], "result_path": job.get("result_path", ""),
+        "cost_usd": cost, "ended_at": now, "attempts": job["attempts"],
+        "error": json.dumps(error),
+        "attempt_metrics": json.dumps(job.get("attempt_metrics", {})),
+    }
+    if "cleanup_error" in job:
+        job["cleanup_error"] = str(job["cleanup_error"])[:350]
+        fields["cleanup_pending"] = job["cleanup_error"]
+    marker = {
+        "state": job["state"], "result_path": job.get("result_path", ""),
+        "error": error, "attempts": job["attempts"], "exit_code": 0 if completed else 1,
+    }
+    for field in ("attempt_failure", "retry_skipped", "cleanup_error"):
+        if field in job:
+            marker[field] = job[field]
+    if job.get("attempt_metrics"):
+        marker["attempt_metrics"] = job["attempt_metrics"]
+    _put_status(job["job_id"], marker)
+    _update_job(job, **fields)
     if NOTIFY_TOPIC_ARN:
-        sns.publish(
-            TopicArn=NOTIFY_TOPIC_ARN,
-            Subject=f"nix build {job['state']}: {job['installable']}",
-            Message=json.dumps({
-                k: job.get(k)
-                for k in ("job_id", "state", "result_path", "error", "cost_usd", "attempts")
-            }),
-        )
+        try:
+            sns.publish(
+                TopicArn=NOTIFY_TOPIC_ARN,
+                Subject=f"nix build {job['state']}: {job['job_id'][:12]}",
+                Message=json.dumps(marker),
+            )
+        except ClientError as exc:
+            print(f"[orchestrator] notification failed: {exc}")
     return job
 
 
+def _attempt_resources(job):
+    """Find resources if Provision failed after EC2 accepted a request."""
+    token = job["attempt_token"]
+    filters = [
+        {"Name": "tag:ManagedBy", "Values": [PROJECT]},
+        {"Name": "tag:BuildAttempt", "Values": [token]},
+    ]
+    if job.get("launch_template_id"):
+        templates = [job["launch_template_id"]]
+    else:
+        templates = [
+            template["LaunchTemplateId"]
+            for template in ec2.describe_launch_templates(Filters=filters)["LaunchTemplates"]
+        ]
+    if job.get("fleet_id"):
+        fleets = [job["fleet_id"]]
+    else:
+        fleets = [
+            fleet["FleetId"]
+            for page in ec2.get_paginator("describe_fleets").paginate()
+            for fleet in page["Fleets"]
+            if {"BuildAttempt": token, "ManagedBy": PROJECT}.items()
+            <= {tag["Key"]: tag["Value"] for tag in fleet.get("Tags", [])}.items()
+        ]
+    if job.get("instance_id"):
+        instances = [job["instance_id"]]
+    else:
+        instances = [
+            instance["InstanceId"]
+            for reservation in ec2.describe_instances(Filters=filters)["Reservations"]
+            for instance in reservation["Instances"]
+        ]
+    return templates, fleets, instances
+
+
 def cleanup(job):
-    instance_id = job.get("instance_id", "")
-    fleet_id = job.get("fleet_id", "")
-    launch_template_id = job.get("launch_template_id", "")
-    job_id = job["job_id"]
-    if instance_id:
-        _suppress_clienterror(lambda: ec2.terminate_instances(InstanceIds=[instance_id]))
-    if fleet_id:
-        _suppress_clienterror(lambda: ec2.delete_fleets(FleetIds=[fleet_id], TerminateInstances=False))
-    if launch_template_id:
-        _suppress_clienterror(lambda: ec2.delete_launch_template(LaunchTemplateId=launch_template_id))
-    _suppress_clienterror(lambda: ssm.delete_parameter(Name=f"/{PROJECT}/jobs/{job_id}/config"))
-    job["cleaned"] = True
+    if not job.get("attempt_token"):
+        return job
+    templates, fleets, instances = _attempt_resources(job)
+    # Terminate first. A failed fleet/template deletion must not defer that request.
+    for instance in instances:
+        _ignore_not_found(
+            lambda instance=instance: ec2.terminate_instances(InstanceIds=[instance]),
+            "InvalidInstanceID.NotFound",
+        )
+    for fleet in fleets:
+        _delete_fleet(fleet)
+    for template in templates:
+        _ignore_not_found(
+            lambda template=template: ec2.delete_launch_template(LaunchTemplateId=template),
+            "InvalidLaunchTemplateId.NotFound",
+        )
+    for _ in range(10):
+        if all(_instance_state(instance) in STOPPED_STATES for instance in instances):
+            break
+        time.sleep(5)
+    else:
+        raise CleanupIncomplete("EC2 termination could not be confirmed")
+    for field in ("config", "heartbeat", "status"):
+        name = _parameter(job, f"{job['attempt_token']}/{field}")
+        _ignore_not_found(
+            lambda name=name: ssm.delete_parameter(Name=name), "ParameterNotFound",
+        )
+    job["worker_seconds"] = job.get("worker_seconds", 0) + max(0, _now() - job["started_at"])
     return job
 
 
 ACTIONS = {
     "check_cache": check_cache,
     "reserve": reserve,
+    "prepare_attempt": prepare_attempt,
     "provision": provision,
     "check_status": check_status,
+    "retry_decision": retry_decision,
     "finalize": finalize,
     "cleanup": cleanup,
 }
@@ -425,4 +639,6 @@ ACTIONS = {
 def handler(event, context):
     action = event["action"]
     job = event["job"]
+    if action == "reserve":
+        job["execution_id"] = event["execution_id"]
     return ACTIONS[action](job)

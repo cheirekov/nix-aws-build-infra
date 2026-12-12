@@ -1,6 +1,6 @@
 # Agent-oriented build orchestration: a durable jobs table, a Step Functions
 # state machine that owns the build lifecycle, and a single orchestrator Lambda
-# invoked for each step. The worker AMI build-job mode is reused unchanged.
+# invoked for each step. The worker AMI executes exactly one build attempt.
 
 resource "aws_dynamodb_table" "jobs" {
   name         = "${var.project_name}-jobs"
@@ -91,7 +91,10 @@ data "aws_iam_policy_document" "orchestrator" {
     actions = [
       "ec2:CreateFleet",
       "ec2:CreateLaunchTemplate",
+      "ec2:DescribeFleets",
+      "ec2:DescribeImages",
       "ec2:DescribeInstances",
+      "ec2:DescribeLaunchTemplates",
       "ec2:RunInstances",
     ]
     resources = ["*"]
@@ -205,18 +208,24 @@ resource "aws_iam_role_policy" "states" {
     Statement = [{
       Effect   = "Allow"
       Action   = ["lambda:InvokeFunction"]
-      Resource = aws_lambda_function.orchestrator.arn
+      Resource = concat([aws_lambda_function.orchestrator.arn], aws_lambda_function.github_report[*].arn)
     }]
   })
 }
 
 locals {
   job_task_retry = [{
-    ErrorEquals     = ["Lambda.ServiceException", "Lambda.TooManyRequestsException", "States.Timeout"]
+    ErrorEquals     = ["Lambda.ServiceException", "Lambda.TooManyRequestsException", "States.Timeout", "ClientError"]
     IntervalSeconds = 3
     MaxAttempts     = 3
     BackoffRate     = 2
   }]
+  job_cleanup_retry = concat(local.job_task_retry, [{
+    ErrorEquals     = ["CleanupIncomplete"]
+    IntervalSeconds = 15
+    MaxAttempts     = 2
+    BackoffRate     = 2
+  }])
 }
 
 resource "aws_sfn_state_machine" "build" {
@@ -225,15 +234,19 @@ resource "aws_sfn_state_machine" "build" {
 
   definition = jsonencode({
     Comment = "Agent-oriented Nix build orchestration"
-    StartAt = "CheckCache"
-    States = {
+    StartAt = "SourceChoice"
+    States = merge({
+      SourceChoice = {
+        Type    = "Choice"
+        Choices = [{ Variable = "$.github", IsPresent = true, Next = "Reserve" }]
+        Default = "CheckCache"
+      }
       CheckCache = {
         Type       = "Task"
         Resource   = aws_lambda_function.orchestrator.arn
         Parameters = { action = "check_cache", "job.$" = "$" }
         ResultPath = "$"
         Retry      = local.job_task_retry
-        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "Finalize" }]
         Next       = "CacheChoice"
       }
       CacheChoice = {
@@ -244,18 +257,53 @@ resource "aws_sfn_state_machine" "build" {
       Reserve = {
         Type       = "Task"
         Resource   = aws_lambda_function.orchestrator.arn
-        Parameters = { action = "reserve", "job.$" = "$" }
+        Parameters = { action = "reserve", "job.$" = "$", "execution_id.$" = "$$.Execution.Id" }
         ResultPath = "$"
         Retry      = local.job_task_retry
-        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "Finalize" }]
+        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "InfrastructureFailed" }]
         Next       = "ReserveChoice"
       }
       ReserveChoice = {
         Type = "Choice"
         Choices = [
-          { Variable = "$.deduplicated", BooleanEquals = true, Next = "Succeeded" },
-          { Variable = "$.reserved", BooleanEquals = false, Next = "Finalize" },
+          { Variable = "$.deduplicated", BooleanEquals = true, Next = "DuplicateChoice" },
+          { Variable = "$.reserved", BooleanEquals = false, Next = "BudgetChoice" },
         ]
+        Default = "PrepareAttempt"
+      }
+      DuplicateChoice = {
+        Type    = "Choice"
+        Choices = [{ Variable = "$.github", IsPresent = true, Next = "ReportChoice" }]
+        Default = "Succeeded"
+      }
+      BudgetChoice = {
+        Type    = "Choice"
+        Choices = [{ Variable = "$.github", IsPresent = true, Next = "ReportChoice" }]
+        Default = "BudgetRejected"
+      }
+      InfrastructureFailed = {
+        Type       = "Pass"
+        Result     = "failed"
+        ResultPath = "$.state"
+        Next       = "ReportChoice"
+      }
+      BudgetRejected = {
+        Type  = "Fail"
+        Error = "BuildBudgetExceeded"
+        Cause = "The estimated reserved cost exceeds the monthly budget ceiling"
+      }
+      PrepareAttempt = {
+        Type       = "Task"
+        Resource   = aws_lambda_function.orchestrator.arn
+        Parameters = { action = "prepare_attempt", "job.$" = "$" }
+        ResultPath = "$"
+        Retry      = local.job_task_retry
+        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "Finalize" }]
+        Next       = "PrepareChoice"
+      }
+      PrepareChoice = {
+        Type    = "Choice"
+        Choices = [{ Variable = "$.skip_provision", BooleanEquals = true, Next = "Finalize" }]
         Default = "Provision"
       }
       Provision = {
@@ -264,7 +312,7 @@ resource "aws_sfn_state_machine" "build" {
         Parameters = { action = "provision", "job.$" = "$" }
         ResultPath = "$"
         Retry      = local.job_task_retry
-        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "Finalize" }]
+        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "Cleanup" }]
         Next       = "WaitBuild"
       }
       WaitBuild = {
@@ -278,31 +326,48 @@ resource "aws_sfn_state_machine" "build" {
         Parameters = { action = "check_status", "job.$" = "$" }
         ResultPath = "$"
         Retry      = local.job_task_retry
-        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "Finalize" }]
+        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "Cleanup" }]
         Next       = "StatusChoice"
       }
       StatusChoice = {
         Type = "Choice"
         Choices = [
-          { Variable = "$.build_state", StringEquals = "completed", Next = "Finalize" },
-          { Variable = "$.build_state", StringEquals = "failed", Next = "Finalize" },
-          { Variable = "$.build_state", StringEquals = "interrupted", Next = "RetryChoice" },
-          { Variable = "$.build_state", StringEquals = "timeout", Next = "RetryChoice" },
+          { Variable = "$.build_state", StringEquals = "completed", Next = "Cleanup" },
+          { Variable = "$.build_state", StringEquals = "failed", Next = "RetryDecision" },
         ]
         Default = "WaitBuild"
       }
+      RetryDecision = {
+        Type       = "Task"
+        Resource   = aws_lambda_function.orchestrator.arn
+        Parameters = { action = "retry_decision", "job.$" = "$" }
+        ResultPath = "$"
+        Retry      = local.job_task_retry
+        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.control_error", Next = "Cleanup" }]
+        Next       = "RetryChoice"
+      }
       RetryChoice = {
         Type    = "Choice"
-        Choices = [{ Variable = "$.attempts", NumericLessThan = 3, Next = "CleanupRetry" }]
-        Default = "Finalize"
+        Choices = [{ Variable = "$.retry_build", BooleanEquals = true, Next = "CleanupRetry" }]
+        Default = "Cleanup"
       }
       CleanupRetry = {
         Type       = "Task"
         Resource   = aws_lambda_function.orchestrator.arn
         Parameters = { action = "cleanup", "job.$" = "$" }
         ResultPath = "$"
-        Retry      = local.job_task_retry
-        Next       = "Provision"
+        Retry      = local.job_cleanup_retry
+        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.cleanup_error", Next = "Finalize" }]
+        Next       = "PrepareAttempt"
+      }
+      Cleanup = {
+        Type       = "Task"
+        Resource   = aws_lambda_function.orchestrator.arn
+        Parameters = { action = "cleanup", "job.$" = "$" }
+        ResultPath = "$"
+        Retry      = local.job_cleanup_retry
+        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.cleanup_error", Next = "Finalize" }]
+        Next       = "Finalize"
       }
       Finalize = {
         Type       = "Task"
@@ -310,19 +375,23 @@ resource "aws_sfn_state_machine" "build" {
         Parameters = { action = "finalize", "job.$" = "$" }
         ResultPath = "$"
         Retry      = local.job_task_retry
-        Next       = "Cleanup"
+        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "InfrastructureFailed" }]
+        Next       = "ReportChoice"
       }
-      Cleanup = {
-        Type       = "Task"
-        Resource   = aws_lambda_function.orchestrator.arn
-        Parameters = { action = "cleanup", "job.$" = "$" }
-        ResultPath = "$"
-        Retry      = local.job_task_retry
-        Next       = "DoneChoice"
+      ReportChoice = {
+        Type = "Choice"
+        Choices = local.github_jobs_enabled ? [
+          { Variable = "$.github", IsPresent = true, Next = "ReportGitHub" }
+        ] : [{ Variable = "$.github", IsPresent = true, Next = "Failed" }]
+        Default = "DoneChoice"
       }
       DoneChoice = {
-        Type    = "Choice"
-        Choices = [{ Variable = "$.state", StringEquals = "completed", Next = "Succeeded" }]
+        Type = "Choice"
+        Choices = [{ And = [
+          { Variable = "$.state", IsPresent = true },
+          { Variable = "$.state", StringEquals = "completed" },
+          { Variable = "$.deduplicated", BooleanEquals = false },
+        ], Next = "Succeeded" }]
         Default = "Failed"
       }
       Succeeded = {
@@ -333,6 +402,19 @@ resource "aws_sfn_state_machine" "build" {
         Error = "BuildFailed"
         Cause = "remote Nix build failed, was interrupted, or timed out (see the jobs table and SSM status parameter for the build error)"
       }
-    }
+      }, local.github_jobs_enabled ? {
+      ReportGitHub = {
+        Type       = "Task"
+        Resource   = aws_lambda_function.github_report[0].arn
+        ResultPath = null
+        Retry = [{
+          ErrorEquals     = ["States.ALL"]
+          IntervalSeconds = 15
+          BackoffRate     = 2
+          MaxAttempts     = 5
+        }]
+        Next = "DoneChoice"
+      }
+    } : {})
   })
 }

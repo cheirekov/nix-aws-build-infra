@@ -1,0 +1,7 @@
+{
+  "substituters": ["https://cache.nixos.org", "https://cache.cyberus-linux.com"],
+  "trusted_public_keys": [
+    "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=",
+    "ctrl-os:baPzGxj33zp/P+GAIJXsr8ss9Law+qEEFViX1+flbv8="
+  ]
+}

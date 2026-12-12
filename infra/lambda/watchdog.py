@@ -4,7 +4,6 @@ import os
 import boto3
 from botocore.exceptions import ClientError
 
-
 PROJECT = os.environ["PROJECT_NAME"]
 MAX_AGE = datetime.timedelta(hours=float(os.environ.get("MAX_AGE_HOURS", "12")))
 KEEP_AMIS = int(os.environ.get("KEEP_AMIS_PER_ARCHITECTURE", "2"))
@@ -13,6 +12,14 @@ LOCK_TABLE = os.environ["LOCK_TABLE"]
 
 def expired(timestamp, now):
     return timestamp is not None and now - timestamp > MAX_AGE
+
+
+def resource_expired(resource, age_field, now):
+    tags = {tag["Key"]: tag["Value"] for tag in resource.get("Tags", [])}
+    deadline = tags.get("ExpiresAt", "")
+    if tags.get("BuildAttempt") and deadline.isascii() and deadline.isdecimal():
+        return int(deadline) <= int(now.timestamp())
+    return expired(resource.get(age_field), now)
 
 
 def lease_has_active_resources(ec2, item):
@@ -106,7 +113,7 @@ def delete_expired_inactive_lease(dynamodb, ec2, now):
 
 
 def handler(_event, _context):
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     ec2 = boto3.client("ec2")
     ssm = boto3.client("ssm")
     dynamodb = boto3.client("dynamodb")
@@ -130,7 +137,7 @@ def handler(_event, _context):
     for page in pages:
         for reservation in page["Reservations"]:
             for instance in reservation["Instances"]:
-                if expired(instance.get("LaunchTime"), now):
+                if resource_expired(instance, "LaunchTime", now):
                     instance_ids.append(instance["InstanceId"])
     if instance_ids:
         ec2.terminate_instances(InstanceIds=instance_ids)
@@ -138,14 +145,14 @@ def handler(_event, _context):
 
     for fleet in ec2.describe_fleets().get("Fleets", []):
         tags = {tag["Key"]: tag["Value"] for tag in fleet.get("Tags", [])}
-        if tags.get("ManagedBy") == PROJECT and expired(fleet.get("CreateTime"), now):
+        if tags.get("ManagedBy") == PROJECT and resource_expired(fleet, "CreateTime", now):
             ec2.delete_fleets(FleetIds=[fleet["FleetId"]], TerminateInstances=True)
             removed["fleets"].append(fleet["FleetId"])
 
     paginator = ec2.get_paginator("describe_launch_templates")
     for page in paginator.paginate(Filters=[{"Name": "tag:ManagedBy", "Values": [PROJECT]}]):
         for template in page["LaunchTemplates"]:
-            if expired(template.get("CreateTime"), now):
+            if resource_expired(template, "CreateTime", now):
                 try:
                     ec2.delete_launch_template(LaunchTemplateId=template["LaunchTemplateId"])
                     removed["launch_templates"].append(template["LaunchTemplateId"])

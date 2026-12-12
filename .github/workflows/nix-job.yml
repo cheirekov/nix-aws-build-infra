@@ -1,0 +1,93 @@
+name: Submit an AWS Nix build
+
+on:
+  workflow_call:
+    inputs:
+      aws_region:
+        type: string
+        default: eu-central-1
+      github_environment:
+        type: string
+        default: aws-build
+      system:
+        type: string
+        default: x86_64-linux
+      profile:
+        type: string
+        default: standard
+      workload:
+        type: string
+        default: throughput
+      flake_attribute:
+        type: string
+        default: default
+      verification_script:
+        type: string
+        default: ""
+      commit:
+        description: Optional assertion of the full workflow commit SHA
+        type: string
+        default: ""
+    outputs:
+      execution_arn:
+        value: ${{ jobs.submit.outputs.execution_arn }}
+
+permissions:
+  id-token: write
+
+jobs:
+  submit:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
+    environment: ${{ inputs.github_environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      execution_arn: ${{ steps.submit.outputs.execution_arn }}
+    steps:
+      - name: Validate submission
+        env:
+          REQUESTED_COMMIT: ${{ inputs.commit }}
+          ROLE: ${{ vars.NIX_AWS_JOB_ROLE_ARN }}
+          FUNCTION: ${{ vars.NIX_AWS_JOB_SUBMIT_ARN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$ROLE" || -z "$FUNCTION" ]]; then
+            echo "Configure NIX_AWS_JOB_ROLE_ARN and NIX_AWS_JOB_SUBMIT_ARN in the protected environment" >&2
+            exit 1
+          fi
+          [[ -z "$REQUESTED_COMMIT" || "$REQUESTED_COMMIT" == "$GITHUB_SHA" ]]
+      - name: Assume the repository submission role
+        uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c
+        with:
+          aws-region: ${{ inputs.aws_region }}
+          role-to-assume: ${{ vars.NIX_AWS_JOB_ROLE_ARN }}
+          role-session-name: nix-job-${{ github.run_id }}
+          role-duration-seconds: 900
+      - id: submit
+        name: Submit the exact commit
+        env:
+          FUNCTION: ${{ vars.NIX_AWS_JOB_SUBMIT_ARN }}
+          ATTRIBUTE: ${{ inputs.flake_attribute }}
+          SYSTEM: ${{ inputs.system }}
+          PROFILE: ${{ inputs.profile }}
+          WORKLOAD: ${{ inputs.workload }}
+          VERIFICATION: ${{ inputs.verification_script }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2016
+          payload=$(jq -cn --arg commit "$GITHUB_SHA" --arg attribute "$ATTRIBUTE" \
+            --arg system "$SYSTEM" --arg profile "$PROFILE" --arg workload "$WORKLOAD" \
+            --arg verification "$VERIFICATION" --arg run_id "$GITHUB_RUN_ID" \
+            --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
+            '{$commit,$attribute,$system,$profile,$workload,$verification,$run_id,$run_attempt}')
+          response="$RUNNER_TEMP/nix-job-response.json"
+          invoke=$(aws lambda invoke --function-name "$FUNCTION" --cli-binary-format raw-in-base64-out \
+            --payload "$payload" "$response")
+          if ! jq -e 'has("FunctionError") | not' <<<"$invoke" >/dev/null; then
+            jq -r '.errorMessage // "AWS submission failed"' "$response" >&2
+            exit 1
+          fi
+          arn=$(jq -er .execution_arn "$response")
+          printf 'execution_arn=%s\n' "$arn" >>"$GITHUB_OUTPUT"
+          printf 'AWS accepted commit %s. The build outcome appears as a separate Check.\n\nExecution: %s\n' \
+            "$GITHUB_SHA" "$arn" >>"$GITHUB_STEP_SUMMARY"

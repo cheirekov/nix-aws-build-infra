@@ -1,0 +1,43 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import { test } from "node:test";
+
+import { publish } from "../../infra/lambda/github_report.mjs";
+
+test("reports the exact SHA and updates the same Check on delivery retry", async (t) => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const sha = "a".repeat(40);
+  const github = {
+    repository: "owner/repo", repository_id: "7", commit: sha, attribute: "br",
+    run_id: "9", execution: "ci-test-9-1",
+  };
+  const writes = [];
+  t.mock.method(globalThis, "fetch", async (url, request) => {
+    let data;
+    if (url.endsWith("/installation")) {
+      data = { id: 12 };
+    } else if (url.endsWith("/access_tokens")) {
+      assert.deepEqual(JSON.parse(request.body), {
+        repository_ids: [7], permissions: { checks: "write" },
+      });
+      data = { token: "fixture" };
+    } else if (request.method === "GET") {
+      assert.ok(url.includes(`/commits/${sha}/check-runs`));
+      data = { check_runs: writes.length ? [{ external_id: github.execution, id: 13 }] : [] };
+    } else {
+      writes.push({ url, method: request.method, payload: JSON.parse(request.body) });
+      data = { id: 13 };
+    }
+    return new Response(JSON.stringify(data));
+  });
+
+  const failure = { github, state: "failed", error: { kind: "verification", message: "private log" } };
+  await publish(failure, "42", privateKey);
+  await publish(failure, "42", privateKey);
+  assert.equal(writes[0].method, "POST");
+  assert.equal(writes[0].payload.head_sha, sha);
+  assert.equal(writes[0].payload.conclusion, "failure");
+  assert.ok(!JSON.stringify(writes).includes("private log"));
+  assert.equal(writes[1].method, "PATCH");
+  assert.ok(writes[1].url.endsWith("/13"));
+});
