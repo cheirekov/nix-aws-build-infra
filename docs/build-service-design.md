@@ -1,7 +1,7 @@
 # Nix Build Service — design
 
-Status: proposal for review. Evolves the existing job mode (Phase 2) into an
-agent-oriented, CI-like build service. The cache/bucket stays parked.
+Status: Phase 1 implemented, deployed and live-tested. Evolves the existing job
+mode into an agent-oriented, CI-like build service. The cache/bucket stays parked.
 
 ## Goal
 
@@ -105,8 +105,9 @@ rebuilds only what is missing.
 - Provision: EC2 Fleet spot (reuse existing fleet logic), budget check first.
 - Build/Wait: worker runs autonomously; wait for completion event or marker,
   bounded by the profile TTL.
-- Retry decision: transient infra failure -> Provision again (max 3 attempts,
-  resume from cache); permanent build/eval error -> Failed.
+- Retry decision: transient infra failure -> terminate the previous worker and
+  provision again (max 3 attempts, resume from cache); permanent build/eval
+  error -> Failed.
 - Completed: record result, notify, Cleanup.
 - Failed: record structured error, notify, Cleanup.
 - Cleanup: terminate worker and release resources (always runs).
@@ -268,32 +269,39 @@ Still open:
 The worker + cache + job mode are the portable, working core. This adds the
 orchestration layer incrementally. No discard of the existing foundation.
 
-## Implementation status (2026-12-11)
+## Implementation status (2026-12-12)
 
-Built and unit-tested on `codex/local-cache-integration` (local commits, not pushed):
+Deployed and live-tested, fast-forwarded into `main` (93 unit tests):
 
-- Content-addressed jobs: `job_id` is the target derivation hash. A cached result
-  short-circuits `job submit` with no builder. Re-submit deduplicates against an
-  in-flight or completed job (local record plus shared SSM status).
-- Step Functions orchestrator (`infra/jobs.tf`, `infra/lambda/orchestrator.py`): a
-  durable DynamoDB jobs table, a state machine that owns the lifecycle, and one
-  orchestrator Lambda invoked per step. Auto-retry on spot interruption and TTL
-  timeout (max 3 attempts, resume from cache); permanent build errors surface. The
-  watchdog also reclaims job SSM parameters.
-- Client orchestration path: `nix-aws job start` stages the source and starts a
-  Step Functions execution, then disconnects. `job submit` keeps the direct path
-  until the orchestrator is deployed and verified.
+- Content-addressed jobs, the Step Functions orchestrator, the durable jobs table
+  and the client `nix-aws job start` path are live and were exercised end to end
+  by a real `hybrid2gb` system build.
+- The worker writes its own status marker under the builder instance role. A live
+  run confirmed the worker reports failure promptly (the execution ended FAILED
+  in minutes, not after the full TTL), the cache was reused across attempts, and
+  the Step Functions terminal reflects the real outcome.
 
-Verified locally: 86 unit tests, ruff, shellcheck/shfmt, security and portability
-assertions, and `tofu validate`. Not yet deployed or live-tested.
+Fixes landed in the deployed pass:
 
-Pending, gated on deployment approval:
+- The builder role gained `ssm:PutParameter` and `ssm:GetParameter` on
+  `jobs/*`, so the worker can report completed or failed instead of failing with
+  AccessDenied.
+- The state machine now ends in a Fail state on build failure, cleans up the
+  previous worker before a timeout or spot retry provisions again, stores cost as
+  a number so the monthly budget engages, and separates the per-attempt build
+  deadline from the 93-day table TTL.
+- The watchdog no longer sweeps the job status parameters that `job status` and
+  `job consume` read.
+- The SSO operator policy document gained the states and jobs-parameter
+  permissions required by `job start`, `status` and `fetch`.
 
-- Apply `infra/jobs.tf` (jobs table, Lambda, state machine, SNS notification).
-- Rebuild AMIs so the worker emits the structured build error (the CLI already
-  handles markers with or without it).
-- Live test: `nix-aws job start` for a real target, verify retry on interruption
-  and cache consumption.
+The live test surfaced a genuine build error, not an infrastructure one: the
+watchdog derivation test `test_select_fd` fails with `OSError: [Errno 24] Too
+many open files` under the build sandbox. That is a project-level derivation
+override owned by the build-target repository, not by this infrastructure.
+
+Pending:
+
 - P2: GitHub webhook trigger plus check-run reporting, concurrency/budget enforcement.
 - P3: skill integration (nix-build-router service client), CloudWatch dashboard,
   portability abstraction.
@@ -318,19 +326,25 @@ Job input (client to StartExecution):
 
 DynamoDB jobs table (`<project>-jobs`, pay-per-request, PITR, TTL on expires_at):
 job_id (hash), state, installable, system, profile, out_path, result_path, attempts,
-cost_usd, instance_id, fleet_id, launch_template_id, created_at, ended_at, expires_at
-(history garbage collection at 93 days).
+cost_usd, build_deadline, instance_id, fleet_id, launch_template_id, created_at,
+ended_at, expires_at (history garbage collection at 93 days).
 
 State machine: CheckCache -> Reserve -> Provision -> WaitBuild(30s) -> CheckStatus
 -> {completed or failed -> Finalize; interrupted or timeout -> RetryChoice;
-building -> WaitBuild}. RetryChoice: attempts < 3 -> Provision, else Finalize.
-Finalize -> Cleanup -> Done. Provision Catch -> Finalize -> Cleanup. A cache hit or
-dedup goes straight to Done. Lambda tasks retry transient service errors (3x, backoff 2).
+building -> WaitBuild}. RetryChoice: attempts < 3 -> CleanupRetry -> Provision,
+else Finalize. Finalize -> Cleanup -> DoneChoice -> Succeeded or Failed. A cache
+hit or dedup goes straight to Succeeded. CleanupRetry terminates the previous
+worker before a retry provision, so a timeout or spot interruption never double
+bills. The terminal reflects the build outcome, so a failed build ends the
+execution with a Fail state. Provision Catch -> Finalize. Lambda tasks retry
+transient service errors (3x, backoff 2).
 
 Failure kinds: `build` (nix build or eval error, permanent, surfaces to the agent),
 `infra` (spot interruption, TTL timeout, capacity, budget; transient retries or a
 clean failure). The worker writes error.kind=build with a log excerpt; the
 orchestrator sets error.kind=infra for interruption and timeout.
 
-TTL per profile: standard 4h, large 10h. Cost is an estimate (duration times an
-hourly approximation); the monthly budget ceiling is checked before provisioning.
+TTL per profile: standard 4h, large 10h. The per-attempt build deadline is
+`build_deadline`, distinct from `expires_at`, which is the 93-day table history
+TTL. `cost_usd` is stored as a number so the monthly budget ceiling engages
+before provisioning.

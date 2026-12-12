@@ -132,8 +132,13 @@ completed derivation to the cache through its instance role, writes a completion
 marker, and shuts down. The local side only submits, polls and fetches, so a
 tunnel drop or local disconnect cannot kill the build.
 
+`nix-aws job start` stages the source and hands the build to the Step Functions
+orchestrator, then disconnects. `job submit` is the direct path that provisions a
+Spot builder itself and stays for manual one-off builds. Both write the same
+content-addressed identity and status marker, so `status` and `fetch` serve either.
+
 ```console
-nix-aws job submit <installable> --system x86_64-linux --profile standard
+nix-aws job start <installable> --system x86_64-linux --profile standard
 nix-aws job status <job-id>
 nix-aws job fetch <job-id>
 ```

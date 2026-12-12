@@ -23,6 +23,8 @@ to any reference deployment.
   estimates;
 - `nix-aws cache push-local` reconciliation of locally built outputs and
   `nix-aws plan` dry-run estimation with a threshold-gated remote decision;
+- a durable Step Functions build orchestrator with content-addressed jobs,
+  auto-retry and a worker-side status report (`nix-aws job start`, `status`, `fetch`);
 - DynamoDB concurrency lease, unconditional cleanup and a 12-hour watchdog;
 - OpenTofu budget alarms, cache-size alarm and AMI/snapshot retention.
 
