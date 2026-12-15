@@ -27,9 +27,10 @@ let
         installable = [plan["drv_path"] + "^out"]
     else:
         installable = ["--file", str(request)]
+    build_logs = ["--print-build-logs"] if (firmware / "compiler-phase/raw").exists() else []
     paths = subprocess.check_output([
         "nix", "build", "--store", "daemon", "--offline", "--no-link", "--print-out-paths",
-        "--option", "builders", "", "--option", "substitute", "false", *installable,
+        "--option", "builders", "", "--option", "substitute", "false", *build_logs, *installable,
     ], text=True).splitlines()
     if paths != [expected]:
         raise ValueError("Offline build produced a different output from the approved store path")

@@ -85,6 +85,8 @@
           default = nix-aws;
         } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
           worker-vm-image = workerImage pkgs [ ];
+          worker-compiler-cache-image = workerImage pkgs [ ./tests/worker-vm/compiler-cache.nix ];
+          worker-compiler-cache-fixture = pkgs.callPackage ./tests/fixture/compiler-cache.nix { };
           worker-publisher-image = import ./infra/publisher-image.nix { inherit pkgs; };
           worker-runtime = portable.runtime;
           worker-artifacts = portable.artifacts;
