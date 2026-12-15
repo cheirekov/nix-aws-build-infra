@@ -34,6 +34,12 @@ def test_build_contained_takes_compiler_cache_policy_from_operator(tmp_path, mon
     operator_policy = tmp_path / "operator.json"
     assert main([*args, "--compiler-cache-policy", str(operator_policy)]) == 0
     assert run.call_args.kwargs["compiler_cache_policy"] == operator_policy
+    policies = tmp_path / "policies"
+    assert main([*args, "--compiler-cache-policy-dir", str(policies)]) == 0
+    assert run.call_args.kwargs["compiler_cache_policy"] == policies / f"{digest}.json"
+    plan.write_text(json.dumps({"store_path": store_path, "attribute": "different"}))
+    assert main([*args, "--compiler-cache-policy-dir", str(policies)]) == 1
+    assert run.call_count == 3
 
 
 def test_memory_guard_distinguishes_qemu_exit_from_unlock(monkeypatch):

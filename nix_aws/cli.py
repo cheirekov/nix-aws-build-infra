@@ -1974,8 +1974,11 @@ def parser() -> argparse.ArgumentParser:
     legacy_build.add_argument("--lease-file", type=pathlib.Path)
     legacy_build.add_argument("--worker-plan", type=pathlib.Path)
     legacy_build.add_argument("--closure-inputs", type=pathlib.Path)
-    legacy_build.add_argument("--compiler-cache-policy", type=pathlib.Path,
+    cache_policy = legacy_build.add_mutually_exclusive_group()
+    cache_policy.add_argument("--compiler-cache-policy", type=pathlib.Path,
                               help="private operator policy for a preallocated compiler cache volume")
+    cache_policy.add_argument("--compiler-cache-policy-dir", type=pathlib.Path,
+                              help="require the local policy named by the approved plan's SHA-256")
     prepare_offline = worker_commands.add_parser("prepare-offline", help="export a pinned Git target's offline inputs")
     prepare_offline.add_argument("--repository", required=True, type=pathlib.Path)
     prepare_offline.add_argument("--commit", required=True)
@@ -1985,6 +1988,11 @@ def parser() -> argparse.ArgumentParser:
     prepare_offline.add_argument("--max-input-bytes", type=int, default=512 * 2**20)
     prepare_offline.add_argument("--cache")
     prepare_offline.add_argument("--cache-public-key", type=pathlib.Path)
+    inspect_offline = worker_commands.add_parser("inspect-offline", help="measure the input set against pilot limits")
+    inspect_offline.add_argument("--repository", required=True, type=pathlib.Path)
+    inspect_offline.add_argument("--commit", required=True)
+    inspect_offline.add_argument("--attribute", required=True)
+    inspect_offline.add_argument("--system", choices=("x86_64-linux", "aarch64-linux"), required=True)
     stage_offline = worker_commands.add_parser("stage-offline", help="approve an evaluated offline closure in private S3")
     stage_offline.add_argument("--bundle", type=pathlib.Path, required=True)
     stage_offline.add_argument("--repository-id", required=True)
@@ -2089,6 +2097,12 @@ def run(args: argparse.Namespace) -> int:
                                         args.bucket, args.account, args.aws_region)
             print(json.dumps({"approval_key": key}))
             return 0
+        if args.worker_command == "inspect-offline":
+            from .worker_bundle import inspect_offline_inputs
+
+            report = inspect_offline_inputs(args.repository, args.commit, args.attribute, args.system)
+            print(json.dumps(report, indent=2))
+            return 1 if report["blockers"] else 0
         if args.worker_command == "prepare-offline":
             from .worker_bundle import prepare_inputs
 
@@ -2129,6 +2143,7 @@ def run(args: argparse.Namespace) -> int:
 
             request = json.loads(args.request.read_text())
             output = request["output"]
+            compiler_cache_policy = args.compiler_cache_policy
             if args.closure_inputs is not None:
                 if args.worker_plan is None or args.lease_file is None:
                     raise NixAwsError("Closure builds require an approved plan and a coordinator lease")
@@ -2136,11 +2151,15 @@ def run(args: argparse.Namespace) -> int:
                 if (hashlib.sha256(plan).hexdigest() != request["expression_sha256"]
                         or json.loads(plan)["store_path"] != output["store_path"]):
                     raise NixAwsError("The offline request does not match the approved closure plan")
+                if args.compiler_cache_policy_dir is not None:
+                    compiler_cache_policy = args.compiler_cache_policy_dir / f"{request['expression_sha256']}.json"
             elif args.worker_plan is not None:
                 plan = json.loads(args.worker_plan.read_text())
                 if (args.lease_file is None or request["expression_sha256"] != plan["expression_sha256"]
                         or output["store_path"] != plan["store_path"]):
                     raise NixAwsError("The offline request does not match the approved worker plan")
+            if args.compiler_cache_policy_dir is not None and args.closure_inputs is None:
+                raise NixAwsError("Automatic compiler cache selection requires an approved offline closure")
             build = OfflineBuild(pathlib.Path(request["expression"]), request["expression_sha256"],
                                  pathlib.Path(output["nar"]), output["max_bytes"], output["store_path"],
                                  inputs=args.closure_inputs)
@@ -2148,7 +2167,7 @@ def run(args: argparse.Namespace) -> int:
                 pathlib.Path(request["image"]), request["image_sha256"],
                 pathlib.Path(request["workspace"]), VmLimits(**request["limits"]), request["device"],
                 request["guest_memory_mib"], request["minimum_available_mib"], build,
-                lease_file=args.lease_file, compiler_cache_policy=args.compiler_cache_policy,
+                lease_file=args.lease_file, compiler_cache_policy=compiler_cache_policy,
             )
             print(json.dumps(report, indent=2))
             return 0

@@ -16,19 +16,18 @@ ATTRIBUTE = re.compile(r"[A-Za-z0-9_+-]+(?:\.[A-Za-z0-9_+-]+)*")
 CHUNK_SIZE = 1024**2
 MAX_BUNDLE_BYTES = 4 * 1024**3
 MAX_INPUT_PATHS = 4096
+SHARED_INPUT_BYTES = 512 * 1024**2
 
 
 def nix_lines(*args: str) -> list[str]:
     return subprocess.check_output(args, text=True, timeout=180).splitlines()
 
 
-def prepare_inputs(repo: Path, commit: str, attribute: str, system: str, destination: Path,
-                   max_bytes: int, *, cache_probe: Callable[[str], bool] | None = None) -> dict:
-    """Evaluate one Git commit and export its .drv and locally available inputs."""
+def evaluate_offline_target(repo: Path, commit: str, attribute: str, system: str) -> dict:
     if not re.fullmatch(r"[a-f0-9]{40}", commit) or not ATTRIBUTE.fullmatch(attribute) or len(attribute) > 160:
         raise ValueError("An exact Git SHA and a simple flake attribute are required")
-    if system not in ("x86_64-linux", "aarch64-linux") or not 1 <= max_bytes <= MAX_BUNDLE_BYTES:
-        raise ValueError("Invalid system or input bundle size limit")
+    if system not in ("x86_64-linux", "aarch64-linux"):
+        raise ValueError("Invalid system for an offline input bundle")
     source = f"git+{repo.resolve(strict=True).as_uri()}?rev={commit}"
     options = (
         "--extra-experimental-features", "nix-command flakes", "--option", "accept-flake-config", "false",
@@ -59,22 +58,69 @@ def prepare_inputs(repo: Path, commit: str, attribute: str, system: str, destina
     if (derivation["system"] != system or set(outputs) != {"out"}
             or resolved not in (output, Path(output).name)):
         raise ValueError("The target must have one static out path for the requested system")
-    plan = {"protocol": "offline-closure-v1", "commit": commit, "attribute": attribute,
+    return {"protocol": "offline-closure-v1", "commit": commit, "attribute": attribute,
             "system": system, "source_nar_hash": metadata["locked"]["narHash"],
             "drv_path": drv, "store_path": output}
-    if cache_probe is not None and cache_probe(output):
-        return plan | {"state": "cache-hit"}
-    available = set(nix_lines("nix-store", "--query", "--requisites", "--include-outputs", drv))
+
+
+def available_offline_paths(plan: dict) -> list[str]:
+    available = set(nix_lines("nix-store", "--query", "--requisites", "--include-outputs", plan["drv_path"]))
     # A previous build may be present in the evaluator's store. Its result is
     # never included, so the guest can distinguish computation from a cache hit.
-    available.discard(output)
-    if drv not in available or len(available) > MAX_INPUT_PATHS or any(not STORE_PATH.fullmatch(p) for p in available):
-        raise ValueError("Input closure is empty, oversized, or contains an invalid path")
+    available.discard(plan["store_path"])
+    if plan["drv_path"] not in available or any(not STORE_PATH.fullmatch(path) for path in available):
+        raise ValueError("Input closure is empty or contains an invalid path")
+    return sorted(available)
+
+
+def inspect_offline_inputs(repo: Path, commit: str, attribute: str, system: str) -> dict:
+    """Report pilot limits before exporting or uploading the input closure."""
+    plan = evaluate_offline_target(repo, commit, attribute, system)
+    available = available_offline_paths(plan)
+    result = subprocess.run(
+        ["nix", "--extra-experimental-features", "nix-command", "path-info", "--json", "--stdin"],
+        input="\n".join(available) + "\n", text=True, capture_output=True, check=True, timeout=180,
+    )
+    details = json.loads(result.stdout)
+    if isinstance(details, list):
+        details = {entry["path"]: entry for entry in details}
+    if not isinstance(details, dict) or set(details) != set(available):
+        raise ValueError("Nix path metadata does not match the offline input set")
+    sizes = [item.get("narSize") if isinstance(item, dict) else None for item in details.values()]
+    if any(type(size) is not int or size <= 0 for size in sizes):
+        raise ValueError("Nix returned incomplete NAR size metadata")
+    blockers = []
+    if system != "x86_64-linux":
+        blockers.append("unsupported_shared_architecture")
+    if len(available) > MAX_INPUT_PATHS:
+        blockers.append("input_path_limit")
+    nar_bytes = sum(sizes)
+    if nar_bytes > SHARED_INPUT_BYTES:
+        blockers.append("input_byte_limit")
+    return plan | {
+        "input_paths": len(available), "max_input_paths": MAX_INPUT_PATHS,
+        "input_nar_bytes": nar_bytes, "max_input_bytes": SHARED_INPUT_BYTES,
+        "blockers": blockers,
+    }
+
+
+def prepare_inputs(repo: Path, commit: str, attribute: str, system: str, destination: Path,
+                   max_bytes: int, *, cache_probe: Callable[[str], bool] | None = None) -> dict:
+    """Evaluate one Git commit and export its .drv and locally available inputs."""
+    if not 1 <= max_bytes <= MAX_BUNDLE_BYTES:
+        raise ValueError("Invalid input bundle size limit")
+    plan = evaluate_offline_target(repo, commit, attribute, system)
+    output = plan["store_path"]
+    if cache_probe is not None and cache_probe(output):
+        return plan | {"state": "cache-hit"}
+    available = available_offline_paths(plan)
+    if len(available) > MAX_INPUT_PATHS:
+        raise ValueError(f"Offline input closure has {len(available)} paths; the limit is {MAX_INPUT_PATHS}")
     with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".worker-inputs-") as temporary:
         directory = Path(temporary)
         archive = directory / "inputs.export"
         with (archive.open("xb") as stream,
-              subprocess.Popen(["nix-store", "--export", *sorted(available)], stdout=subprocess.PIPE) as export):
+              subprocess.Popen(["nix-store", "--export", *available], stdout=subprocess.PIPE) as export):
             try:
                 plan["input_bytes"], plan["input_sha256"] = copy_and_hash(export.stdout, stream, max_bytes)
                 if export.wait() != 0:
@@ -153,7 +199,7 @@ def stage_approved_inputs(bundle: Path, repository_id: str, profile: str, worklo
         raise ValueError("Offline closure plan exceeds the staging limit")
     plan = json.loads(raw)
     validate_plan(plan)
-    if plan["system"] != "x86_64-linux" or plan["input_bytes"] > 512 * 1024**2:
+    if plan["system"] != "x86_64-linux" or plan["input_bytes"] > SHARED_INPUT_BYTES:
         raise ValueError("The staged route requires an x86_64 plan with at most 512 MiB of inputs")
     expression = hashlib.sha256(raw).hexdigest()
     fields = ("protocol", "commit", "attribute", "store_path", "input_sha256", "input_bytes")

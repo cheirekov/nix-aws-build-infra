@@ -142,6 +142,12 @@ access. It submits only the commit, target, resource profile and OIDC proof.
 The submission Lambda reads the approval from the repository's configured
 prefix and selects trusted hosts from the deployment configuration.
 
+Run `nix-aws worker inspect-offline` with the same repository, commit,
+attribute and system before staging. It reports the number of paths selected
+from the local store and their uncompressed NAR bytes. Any reported blocker
+stops submission. The measurement covers the evaluator's locally available
+inputs. Transfer readiness and the eventual result size are separate checks.
+
 ```bash
 nix-aws worker prepare-offline --repository "$REPO_CHECKOUT" --commit "$SHA" \
   --attribute "$ATTRIBUTE" --system x86_64-linux --destination "$BUNDLE"

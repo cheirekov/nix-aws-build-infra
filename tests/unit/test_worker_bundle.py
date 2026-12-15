@@ -8,6 +8,27 @@ import pytest
 from nix_aws import worker_bundle
 
 
+def test_inspect_offline_reports_both_caps_without_writing_bundle(tmp_path, monkeypatch):
+    drv = f"/nix/store/{'a' * 32}-target.drv"
+    source = f"/nix/store/{'b' * 32}-source"
+    output = drv.removesuffix(".drv")
+    monkeypatch.setattr(worker_bundle, "evaluate_offline_target", Mock(return_value={
+        "drv_path": drv, "store_path": output,
+    }))
+    monkeypatch.setattr(worker_bundle, "MAX_INPUT_PATHS", 1)
+    monkeypatch.setattr(worker_bundle, "nix_lines", Mock(return_value=[drv, source, output]))
+    query = Mock(return_value=SimpleNamespace(stdout=json.dumps({
+        drv: {"narSize": 64}, source: {"narSize": worker_bundle.SHARED_INPUT_BYTES},
+    })))
+    monkeypatch.setattr(worker_bundle.subprocess, "run", query)
+    report = worker_bundle.inspect_offline_inputs(tmp_path, "a" * 40, "target", "x86_64-linux")
+    assert report["blockers"] == ["input_path_limit", "input_byte_limit"]
+    assert report["input_paths"] == 2
+    assert report["input_nar_bytes"] == worker_bundle.SHARED_INPUT_BYTES + 64
+    assert set(query.call_args.kwargs["input"].splitlines()) == {drv, source}
+    assert not list(tmp_path.iterdir())
+
+
 def test_evaluator_approval_is_written_only_after_verified_inputs(tmp_path, monkeypatch):
     inputs = b"offline bytes"
     plan = {"protocol": "offline-closure-v1", "commit": "a" * 40, "attribute": "packages.x86_64-linux.report",
