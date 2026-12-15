@@ -87,6 +87,11 @@
         } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
           worker-vm-image = workerImage pkgs [ ];
           worker-public-git-image = workerImageWithSpace pkgs [ ./tests/worker-vm/public-git.nix ] "3000M";
+          worker-close-range-compat = pkgs.runCommandCC "nix-aws-close-range-compat" { } ''
+            mkdir -p "$out/lib"
+            $CC -Wall -Wextra -Werror -fPIC -shared ${./tests/worker-vm/close-range-compat.c} \
+              -o "$out/lib/close-range-compat.so"
+          '';
           worker-compiler-cache-image = workerImage pkgs [ ./tests/worker-vm/compiler-cache.nix ];
           worker-compiler-cache-fixture = pkgs.callPackage ./tests/fixture/compiler-cache.nix { };
           worker-publisher-image = import ./infra/publisher-image.nix { inherit pkgs; };
