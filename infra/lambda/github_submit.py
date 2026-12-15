@@ -68,7 +68,7 @@ def verify_hybrid_identity(event, repository, repository_id):
         )
     except sts.exceptions.ClientError:
         raise ValueError("AWS rejected the GitHub job identity") from None
-    if not isinstance(claims.get("sub"), str) or proof.get("SubjectFromWebIdentity") != claims["sub"]:
+    if not isinstance(claims.get("sub"), str) or proof.get("SubjectFromWebIdentityToken") != claims["sub"]:
         raise ValueError("AWS did not confirm the GitHub subject")
 
 

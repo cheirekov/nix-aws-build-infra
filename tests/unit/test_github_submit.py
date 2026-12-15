@@ -82,7 +82,6 @@ def test_hybrid_submits_only_pinned_recipe_and_exact_manifest(submit, monkeypatc
     }
     encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
     expected["github_proof"] = f"header.{encoded}.signature"
-    client.assume_role_with_web_identity.return_value = {"SubjectFromWebIdentity": claims["sub"]}
     with pytest.raises(ValueError, match="does not match"):
         handler(expected | {"commit": "d" * 40}, None)
     with pytest.raises(ValueError, match="verifier"):
@@ -91,9 +90,13 @@ def test_hybrid_submits_only_pinned_recipe_and_exact_manifest(submit, monkeypatc
         handler(expected | {"run_id": "987"}, None)
     with pytest.raises(ValueError, match="signed GitHub job identity"):
         handler(expected | {"github_proof": ""}, None)
+    client.assume_role_with_web_identity.return_value = {"SubjectFromWebIdentityToken": "another-subject"}
+    with pytest.raises(ValueError, match="did not confirm the GitHub subject"):
+        handler(expected, None)
     client.start_execution.assert_not_called()
     client.put_object.assert_not_called()
 
+    client.assume_role_with_web_identity.return_value = {"SubjectFromWebIdentityToken": claims["sub"]}
     result = handler(expected, None)
     payload = json.loads(client.start_execution.call_args.kwargs["input"])
     job = hashlib.sha256(result["execution_arn"].encode()).hexdigest()
