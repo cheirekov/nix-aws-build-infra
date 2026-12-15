@@ -4,6 +4,7 @@ import hashlib
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -11,7 +12,9 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from nix_aws.worker_bundle import prepare_inputs
 from nix_aws.worker_health import HealthThresholds, ProcHostHealth
+from nix_aws.worker_publish import _nix, has_verified_closure, publish_trusted_closure
 from nix_aws.worker_vm import OfflineBuild, VmLimits, run_local_vm
 
 
@@ -22,6 +25,73 @@ class Health(BaseHTTPRequestHandler):
 
     def log_message(self, *_):
         pass
+
+
+def build_git_closure(source, pin, workspace, profile, host_health, use_kvm, serial, bash):
+    with tempfile.TemporaryDirectory(dir=workspace) as directory:
+        scratch = Path(directory)
+        repo = scratch / "source"
+        repo.mkdir()
+        (repo / "flake.nix").write_text("""
+{
+  outputs = { self }: let
+    mk = attrs: derivation ({
+      system = "x86_64-linux";
+      builder = builtins.appendContext "@BASH@/bin/bash" { "@BASH@".path = true; };
+    } // attrs);
+    dep = mk {
+      name = "project-data";
+      src = ./input.txt;
+      args = [ "-c" ''IFS= read -r line < "$src"; printf '%s\\n' "$line" > "$out"'' ];
+    };
+  in {
+    packages.x86_64-linux.report = mk {
+      name = "report";
+      dependency = dep;
+      args = [ "-c" ''printf '%s\\n' "$dependency" > "$out"'' ];
+    };
+  };
+}
+""".replace("@BASH@", bash))
+        expected = f"committed-input-{uuid.uuid4().hex}\n"
+        (repo / "input.txt").write_text(expected)
+        git = ["git", "-C", str(repo), "-c", "user.name=Worker fixture", "-c", "user.email=fixture@example.invalid"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "add", "flake.nix", "input.txt"], check=True)
+        subprocess.run([*git, "commit", "-qm", "Pin test source"], check=True)
+        commit = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        (repo / "input.txt").write_text("uncommitted source should be ignored\n")
+        bundle = scratch / "bundle"
+        plan = prepare_inputs(repo, commit, "packages.x86_64-linux.report", "x86_64-linux", bundle, 64 * 2**20)
+        request = bundle / "plan.json"
+        archive = scratch / "result.export"
+        build = OfflineBuild(request, hashlib.sha256(request.read_bytes()).hexdigest(), archive,
+                             8 * 2**20, plan["store_path"], inputs=bundle / "inputs.export")
+        secret = scratch / "secret"
+        secret.touch(mode=0o600)
+        secret.write_text(_nix("key", "generate-secret", "--key-name", "closure-fixture") + "\n")
+        with secret.open("rb") as key:
+            public = _nix("key", "convert-secret-to-public", stdin=key)
+        cache = scratch / "cache"
+        cache.mkdir()
+        assert not has_verified_closure(cache.as_uri(), plan["store_path"], public)
+        serial.unlink(missing_ok=True)
+        deadline = time.monotonic() + 180
+        result = run_local_vm(source, pin, workspace, profile, host_health,
+                              lambda: time.monotonic() < deadline, use_kvm=use_kvm,
+                              serial_log=serial, lease_deadline=lambda: deadline, build=build)
+        assert result == 0, serial.read_text(errors="replace")[-4000:]
+        root = publish_trusted_closure(plan, archive, 8 * 2**20, cache, secret, public)
+        clean = scratch / "clean"
+        _nix("--option", "trusted-public-keys", public, "copy", "--from", cache.as_uri(),
+             "--to", f"local?root={clean}", root)
+        reference = (clean / root.lstrip("/")).read_text().strip()
+        assert reference != root and (clean / reference.lstrip("/")).read_text() == expected
+        repeat = scratch / "repeat"
+        replay = prepare_inputs(repo, commit, "packages.x86_64-linux.report", "x86_64-linux", repeat, 64 * 2**20,
+                                cache_probe=lambda path: has_verified_closure(cache.as_uri(), path, public))
+        assert replay["state"] == "cache-hit" and replay["store_path"] == root and not repeat.exists()
+        print("D4/D5 Git commit built offline and restored with its dependency from signed cache")
 
 
 def main(source: Path, pinned_hash: Path, workspace: Path, bash: str) -> None:
@@ -129,6 +199,7 @@ derivation {{
                 out.unlink()
                 restored.unlink()
                 expression.unlink()
+            build_git_closure(source, pin, workspace, profile, host_health, use_kvm, serial, bash)
         finally:
             serial.unlink(missing_ok=True)
             service.shutdown()

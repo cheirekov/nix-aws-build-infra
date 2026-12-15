@@ -5,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 from time import monotonic, sleep
+from unittest.mock import Mock
 
 import pytest
 
@@ -96,8 +97,6 @@ def test_offline_exchange_checks_digest_bounds_and_preexisting_result(tmp_path):
 
 
 def test_vm_controller_throttles_and_cleans_up_its_unit_on_lease_loss(tmp_path, monkeypatch):
-    from unittest.mock import Mock
-
     image = tmp_path / "guest.raw"
     image.write_bytes(b"fixture")
     runner = Mock()
@@ -115,6 +114,27 @@ def test_vm_controller_throttles_and_cleans_up_its_unit_on_lease_loss(tmp_path, 
     assert "-nic" in start and start[start.index("-nic") + 1] == "none"
     assert throttle[4] == target and "CPUQuota=50%" in throttle
     assert stop == ["systemctl", "--user", "stop", target]
+    assert not list(tmp_path.glob("nix-build-vm-*"))
+
+
+@pytest.mark.parametrize("second_timeout", [False, True])
+def test_vm_retries_one_status_timeout_and_cleans_up(tmp_path, monkeypatch, second_timeout):
+    image = tmp_path / "guest.raw"
+    image.write_bytes(b"fixture")
+    timeout = subprocess.TimeoutExpired("systemctl", 5)
+    second = timeout if second_timeout else "SubState=exited\nExecMainStatus=0\n"
+    status = Mock(side_effect=[timeout, second])
+    runner = Mock()
+    monkeypatch.setattr("nix_aws.worker_vm.subprocess.run", runner)
+    monkeypatch.setattr("nix_aws.worker_vm.subprocess.check_output", status)
+    args = image, hashlib.sha256(b"fixture").hexdigest(), tmp_path, LIMITS, lambda: HEALTHY, lambda: True
+    if second_timeout:
+        with pytest.raises(subprocess.TimeoutExpired):
+            run_local_vm(*args)
+    else:
+        assert run_local_vm(*args) == 0
+    assert status.call_count == 2
+    assert runner.call_args.args[0][:3] == ["systemctl", "--user", "stop"]
     assert not list(tmp_path.glob("nix-build-vm-*"))
 
 

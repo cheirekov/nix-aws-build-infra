@@ -3,8 +3,10 @@ import hashlib
 import json
 import shutil
 import subprocess
+import sys
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
+from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
 
@@ -14,6 +16,15 @@ from nix_aws import worker_publish, worker_publisher_lambda
 from nix_aws.worker_publish import PublicationRejected, publish_fixture
 
 pytestmark = pytest.mark.skipif(shutil.which("nix") is None, reason="Nix CLI required for signing fixture")
+
+
+def test_fixture_lambda_imports_from_its_deployed_package(tmp_path):
+    package = tmp_path / "nix_aws"
+    package.mkdir()
+    for module in (worker_publish, worker_publisher_lambda):
+        shutil.copyfile(module.__file__, package / Path(module.__file__).name)
+    subprocess.run([sys.executable, "-c", "from nix_aws.worker_publisher_lambda import lambda_handler"],
+                   cwd=tmp_path, env={"PYTHONPATH": str(tmp_path)}, check=True)
 
 
 @pytest.fixture
@@ -48,6 +59,40 @@ def fixture(tmp_path):
 def restore(root, cache, public, store):
     worker_publish._nix("--option", "trusted-public-keys", public, "copy",
                         "--from", cache.as_uri(), "--to", f"local?root={store}", root)
+
+
+def test_trusted_result_reuse_requires_the_whole_signed_closure(fixture, tmp_path):
+    _, manifest, _, cache, secret, public = fixture
+    root = manifest["root"]
+    plan = {
+        "protocol": "offline-closure-v1", "commit": "a" * 40, "attribute": "packages.x86_64-linux.fixture",
+        "system": "x86_64-linux", "drv_path": f"/nix/store/{'a' * 32}-fixture.drv",
+        "source_nar_hash": "sha256-" + "a" * 43 + "=", "store_path": root,
+        "input_bytes": 64, "input_sha256": "a" * 64,
+    }
+    store = f"local?root={tmp_path / 'trusted-store'}"
+    archive = tmp_path / "result.export"
+
+    def export(*paths):
+        with archive.open("wb") as stream:
+            subprocess.run(["nix-store", "--store", store, "--export", *paths], stdout=stream, check=True)
+
+    extra = worker_publish._nix("--store", store, "eval", "--impure", "--raw", "--expr",
+                                'builtins.toFile "unrelated" "outside result closure"')
+    cache.mkdir()
+    assert not worker_publish.has_verified_closure(cache.as_uri(), root, public)
+    export(*manifest["paths"], extra)
+    with pytest.raises(PublicationRejected, match="outside the result closure"):
+        worker_publish.publish_trusted_closure(plan, archive, 2**20, cache, secret, public)
+    assert not list(cache.glob("*.narinfo"))
+
+    export(*manifest["paths"])
+    assert worker_publish.publish_trusted_closure(plan, archive, 2**20, cache, secret, public) == root
+    assert worker_publish.has_verified_closure(cache.as_uri(), root, public)
+    restore(root, cache, public, tmp_path / "trusted-result-consumer")
+    dependency, = manifest["paths"][root]["references"]
+    (cache / (dependency.split("/")[-1].split("-", 1)[0] + ".narinfo")).unlink()
+    assert not worker_publish.has_verified_closure(cache.as_uri(), root, public)
 
 
 def test_publish_and_restore_signed_closure_with_retry(fixture, tmp_path, monkeypatch):

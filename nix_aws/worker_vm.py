@@ -2,6 +2,7 @@
 
 import errno
 import hashlib
+import json
 import math
 import os
 import re
@@ -48,13 +49,14 @@ class VmLimits:
 
 @dataclass(frozen=True)
 class OfflineBuild:
-    """Pinned expression and bounded result exchange for the offline executor."""
+    """Pinned request and bounded result exchange for the offline executor."""
 
     expression: Path
     digest: str
     result: Path
     result_limit: int
     expected_output: str
+    inputs: Path | None = None
 
     def prepare(self, directory: Path, disk: Path, limits: VmLimits) -> list[str]:
         if not re.fullmatch(r"/nix/store/[0123456789abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+._?=-]{1,211}",
@@ -62,11 +64,6 @@ class OfflineBuild:
             raise ValueError("Offline build requires an independently resolved store path")
         if self.result_limit < 4096 or self.result_limit % 512:
             raise ValueError("Result disk must be at least 4096 bytes and sector-aligned")
-        # The exported NAR coexists with the virtual result disk during collection.
-        if disk.stat().st_size + 2 * self.result_limit + 2**20 > limits.disk_bytes:
-            raise ValueError("VM and exchange disks exceed the workspace limit")
-        if shutil.disk_usage(directory).free < self.result_limit + 2**20 + limits.reserve_disk_bytes:
-            raise ValueError("Insufficient space for result exchange and service reserve")
         request = directory / "request.nix"
         # A separate, small cap applies before reading the source into memory.
         request_fd = os.open(self.expression, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -76,6 +73,20 @@ class OfflineBuild:
             data = source.read(2**20 + 1)
         if not data or len(data) > 2**20 or hashlib.sha256(data).hexdigest() != self.digest:
             raise ValueError("Offline build request violates its size or digest")
+        input_bytes = 0
+        if self.inputs is not None:
+            from .worker_bundle import prepare_input_disk, validate_plan
+
+            plan = json.loads(data)
+            validate_plan(plan)
+            if plan["store_path"] != self.expected_output or plan["system"] != "x86_64-linux":
+                raise ValueError("Input plan does not match the approved output or guest architecture")
+            input_bytes = math.ceil(plan["input_bytes"] / 512) * 512
+        # The exported result coexists with the virtual exchange disks during collection.
+        if disk.stat().st_size + input_bytes + 2 * self.result_limit + 2**20 > limits.disk_bytes:
+            raise ValueError("VM and exchange disks exceed the workspace limit")
+        if shutil.disk_usage(directory).free < input_bytes + 2 * self.result_limit + 2**20 + limits.reserve_disk_bytes:
+            raise ValueError("Insufficient space for result exchange and service reserve")
         request.write_bytes(data)
         expected = directory / "expected"
         expected.write_text(self.expected_output)
@@ -85,17 +96,28 @@ class OfflineBuild:
         request_name = str(request).replace(",", ",,")
         expected_name = str(expected).replace(",", ",,")
         exchange_name = str(exchange).replace(",", ",,")
-        return [
+        devices = [
             "-fw_cfg", f"name=opt/nix-aws/request,file={request_name}",
             "-fw_cfg", f"name=opt/nix-aws/expected,file={expected_name}",
             "-drive", f"file={exchange_name},if=virtio,format=raw,cache=none,aio=native",
         ]
+        if self.inputs is not None:
+            input_disk = directory / "inputs.raw"
+            prepare_input_disk(plan, self.inputs, input_disk)
+            input_name = str(input_disk).replace(",", ",,")
+            devices += ["-fw_cfg", "name=opt/nix-aws/closure,string=offline-closure-v1", "-drive",
+                        f"file={input_name},if=virtio,format=raw,readonly=on,cache=none,aio=native"]
+        return devices
 
     def collect(self, directory: Path, reserve_disk_bytes: int) -> None:
         with (directory / "result.raw").open("rb") as source:
-            magic, length = struct.unpack(">8sQ", source.read(16))
-            if magic != b"NIXNAR01" or not 0 < length <= self.result_limit - 16:
-                raise ValueError("Guest did not return a bounded NAR")
+            header = source.read(16)
+            if len(header) != 16:
+                raise ValueError("Guest result header is missing")
+            magic, length = struct.unpack(">8sQ", header)
+            expected_magic = b"NIXCLS01" if self.inputs is not None else b"NIXNAR01"
+            if magic != expected_magic or not 0 < length <= self.result_limit - 16:
+                raise ValueError("Guest did not return a bounded result for this protocol")
             if shutil.disk_usage(self.result.parent).free < length + reserve_disk_bytes:
                 raise ValueError("Insufficient space to collect NAR while keeping the disk reserve")
             # Keep the caller's existing result untouched and publish atomically.
@@ -286,11 +308,20 @@ def run_local_vm(
         try:
             owns_unit = True
             subprocess.run(command, check=True, timeout=15)
+            status_timed_out = False
             while True:
-                status = subprocess.check_output(
-                    ["systemctl", "--user", "show", unit,
-                     "-p", "SubState", "-p", "ExecMainStatus"], text=True, timeout=5,
-                )
+                try:
+                    status = subprocess.check_output(
+                        ["systemctl", "--user", "show", unit,
+                         "-p", "SubState", "-p", "ExecMainStatus"], text=True, timeout=5,
+                    )
+                except subprocess.TimeoutExpired:
+                    if status_timed_out:
+                        raise
+                    # The in-unit watchdog continues to enforce the last deadline.
+                    status_timed_out = True
+                    continue
+                status_timed_out = False
                 state = dict(line.split("=", 1) for line in status.splitlines())
                 if state["SubState"] != "running":
                     failed = state["SubState"] == "failed"

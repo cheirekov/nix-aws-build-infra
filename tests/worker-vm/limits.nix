@@ -23,10 +23,12 @@ in pkgs.testers.runNixOSTest {
     };
     systemd.services."user@".serviceConfig.Delegate = "cpu io memory pids";
     environment.systemPackages = [
-      pkgs.e2fsprogs pkgs.nix pkgs.python3 pkgs.qemu_kvm pkgs.util-linux pkgs.zstd
+      pkgs.e2fsprogs pkgs.gitMinimal pkgs.nix pkgs.python3 pkgs.qemu_kvm pkgs.util-linux pkgs.zstd
     ];
     environment.etc."c1/nix_aws/worker_vm.py".source = ../../nix_aws/worker_vm.py;
     environment.etc."c1/nix_aws/worker_health.py".source = ../../nix_aws/worker_health.py;
+    environment.etc."c1/nix_aws/worker_bundle.py".source = ../../nix_aws/worker_bundle.py;
+    environment.etc."c1/nix_aws/worker_publish.py".source = ../../nix_aws/worker_publish.py;
     environment.etc."c1/validate.py".source = ./validate.py;
     environment.etc."c1/check-io".source = pkgs.writeShellScript "worker-io-fixture" ''
       set -eu

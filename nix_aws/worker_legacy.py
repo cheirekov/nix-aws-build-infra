@@ -203,7 +203,9 @@ def run_contained_offline(image: Path, image_digest: str, workspace: Path, limit
         ]
         require_time()
         file_limits = resource.getrlimit(resource.RLIMIT_FSIZE)
-        overlay_ceiling = limits.disk_bytes - 2 * build.result_limit - 3 * 2**20
+        input_disk = temp / "inputs.raw"
+        input_bytes = input_disk.stat().st_size if build.inputs is not None else 0
+        overlay_ceiling = limits.disk_bytes - input_bytes - 2 * build.result_limit - 3 * 2**20
         soft = min(overlay_ceiling, file_limits[0]) if file_limits[0] != resource.RLIM_INFINITY else overlay_ceiling
         try:
             resource.setrlimit(resource.RLIMIT_FSIZE, (soft, file_limits[1]))

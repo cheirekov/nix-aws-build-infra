@@ -39,23 +39,23 @@ def _expect_identity(candidate, manifest):
         raise PublicationRejected("Candidate does not match the authorized fixture")
 
 
-def _closure(manifest):
+def _closure(manifest, max_bytes=_MAX_NAR_BYTES, max_paths=_MAX_PATHS):
     paths = manifest["paths"]
     root = manifest["root"]
-    if not isinstance(paths, dict) or root not in paths or not 1 <= len(paths) <= _MAX_PATHS:
-        raise PublicationRejected("Invalid fixture closure")
+    if not isinstance(paths, dict) or root not in paths or not 1 <= len(paths) <= max_paths:
+        raise PublicationRejected("Invalid result closure")
     sizes = 0
     for path, meta in paths.items():
         if (not _STORE_PATH.fullmatch(path) or not isinstance(meta.get("narHash"), str)
                 or not re.fullmatch(r"sha256-[a-zA-Z0-9+/]{43}=", meta["narHash"])
-                or type(meta.get("narSize")) is not int or not 0 < meta["narSize"] <= _MAX_NAR_BYTES
+                or type(meta.get("narSize")) is not int or not 0 < meta["narSize"] <= max_bytes
                 or not isinstance(meta.get("references"), list)
                 or len(set(meta["references"])) != len(meta["references"])
                 or any(ref not in paths for ref in meta["references"])):
             raise PublicationRejected("Invalid trusted NAR metadata")
         sizes += meta["narSize"]
-    if sizes > _MAX_NAR_BYTES:
-        raise PublicationRejected("Fixture exceeds the NAR size limit")
+    if sizes > max_bytes:
+        raise PublicationRejected("Result exceeds the NAR size limit")
     visited = set()
     todo = [root]
     while todo:
@@ -64,7 +64,7 @@ def _closure(manifest):
             visited.add(path)
             todo.extend(paths[path]["references"])
     if visited != paths.keys():
-        raise PublicationRejected("Manifest includes paths outside the fixture closure")
+        raise PublicationRejected("Manifest includes paths outside the result closure")
     return root, paths
 
 
@@ -144,28 +144,79 @@ def publish_fixture(candidate, manifest, staging: Path, cache: Path, secret_key:
     """Verify an authorized staged candidate and publish its complete fixture closure."""
     _expect_identity(candidate, manifest)
     root, paths = _closure(manifest)
-    cache.mkdir(parents=True, exist_ok=True)
-    cache = cache.resolve()
     with tempfile.TemporaryDirectory(prefix="nix-worker-verified-") as directory:
         unsigned = Path(directory)
         with _stage_dir(staging, candidate) as result:
             _make_unsigned_cache(result, paths, unsigned)
-        key_path = secret_key() if callable(secret_key) else secret_key
-        with key_path.open("rb") as private:
-            if _nix("key", "convert-secret-to-public", stdin=private) != public_key:
-                raise PublicationRejected("Signing key does not match the authorized public key")
-        with (cache / ".publisher.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            existing = {path: meta for path, meta in paths.items()
-                        if (cache / f"{Path(path).name.split('-', 1)[0]}.narinfo").is_file()}
-            if len(existing) == len(paths):
-                _verify_cache(cache, existing, public_key, root)
-                return root
+        _publish_verified_store(unsigned.as_uri(), root, paths, cache, secret_key, public_key)
+    return root
+
+
+def _publish_verified_store(source, root, paths, cache, secret_key, public_key):
+    cache.mkdir(parents=True, exist_ok=True)
+    cache = cache.resolve()
+    key_path = secret_key() if callable(secret_key) else secret_key
+    with key_path.open("rb") as private:
+        if _nix("key", "convert-secret-to-public", stdin=private) != public_key:
+            raise PublicationRejected("Signing key does not match the authorized public key")
+    with (cache / ".publisher.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        existing = {path: meta for path, meta in paths.items()
+                    if (cache / f"{Path(path).name.split('-', 1)[0]}.narinfo").is_file()}
+        if len(existing) != len(paths):
             _verify_cache(cache, existing, public_key)
             destination = f"{cache.as_uri()}?secret-key={quote(str(key_path.resolve()), safe='/')}"
-            _nix("copy", "--from", unsigned.as_uri(), "--to", destination, "--no-check-sigs", root)
-            _verify_cache(cache, paths, public_key, root)
+            _nix("copy", "--from", source, "--to", destination, "--no-check-sigs", root)
+        _verify_cache(cache, paths, public_key, root)
+
+
+def publish_trusted_closure(plan, archive: Path, max_bytes: int, cache: Path, secret_key: Path,
+                            public_key: str) -> str:
+    """Publish a result delivered by an explicitly trusted local executor.
+
+    The caller must bind the result to its own approved execution. A Nix store
+    path identifies a derivation output, not the contents of that output.
+    """
+    # The deployed fixture publisher packages only the existing publisher pair.
+    from .worker_bundle import MAX_BUNDLE_BYTES, MAX_INPUT_PATHS, copy_and_hash, validate_plan
+
+    validate_plan(plan)
+    if not 1 <= max_bytes <= MAX_BUNDLE_BYTES:
+        raise PublicationRejected("Invalid trusted result size limit")
+    root = plan["store_path"]
+    with tempfile.TemporaryDirectory(prefix="nix-worker-closure-") as directory:
+        store = f"local?root={directory}"
+        descriptor = os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as source, tempfile.TemporaryFile(dir=directory) as bounded:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise PublicationRejected("Invalid worker closure archive")
+            copy_and_hash(source, bounded, max_bytes)
+            bounded.seek(0)
+            imported = subprocess.check_output(
+                ["nix-store", "--store", store, "--import"], stdin=bounded, text=True, timeout=180,
+            ).splitlines()
+        if root not in imported or len(imported) > MAX_INPUT_PATHS:
+            raise PublicationRejected("Worker result is missing the approved root or exceeds the path limit")
+        paths = json.loads(_nix("--store", store, "path-info", "--json", "--recursive", root))
+        if set(imported) != set(paths):
+            raise PublicationRejected("Worker export contains paths outside the result closure")
+        _closure({"root": root, "paths": paths}, max_bytes, MAX_INPUT_PATHS)
+        _nix("--store", store, "store", "verify", "--no-trust", "--recursive", root)
+        _publish_verified_store(store, root, paths, cache, secret_key, public_key)
     return root
+
+
+def has_verified_closure(cache: str, root: str, public_key: str) -> bool:
+    """A positive result permits reuse before opening a worker lease."""
+    if not _STORE_PATH.fullmatch(root) or not public_key:
+        raise ValueError("Cache reuse requires an expected store path and an approved public key")
+    try:
+        _nix("--store", cache, "--option", "narinfo-cache-negative-ttl", "0",
+             "--option", "narinfo-cache-positive-ttl", "0", "--option", "trusted-public-keys", public_key,
+             "--option", "extra-trusted-public-keys", "", "store", "verify", "--recursive", "--sigs-needed", "1", root)
+    except subprocess.CalledProcessError:
+        return False
+    return True
 
 
 def publish_s3_fixture(candidate, s3, bucket: str, cache: Path, secret_key: Path | Callable[[], Path],

@@ -1973,6 +1973,16 @@ def parser() -> argparse.ArgumentParser:
     legacy_build.add_argument("--request", required=True, type=pathlib.Path)
     legacy_build.add_argument("--lease-file", type=pathlib.Path)
     legacy_build.add_argument("--worker-plan", type=pathlib.Path)
+    legacy_build.add_argument("--closure-inputs", type=pathlib.Path)
+    prepare_offline = worker_commands.add_parser("prepare-offline", help="export a pinned Git target's offline inputs")
+    prepare_offline.add_argument("--repository", required=True, type=pathlib.Path)
+    prepare_offline.add_argument("--commit", required=True)
+    prepare_offline.add_argument("--attribute", required=True)
+    prepare_offline.add_argument("--system", choices=("x86_64-linux", "aarch64-linux"), required=True)
+    prepare_offline.add_argument("--destination", required=True, type=pathlib.Path)
+    prepare_offline.add_argument("--max-input-bytes", type=int, default=512 * 2**20)
+    prepare_offline.add_argument("--cache")
+    prepare_offline.add_argument("--cache-public-key", type=pathlib.Path)
     contained_lease = worker_commands.add_parser("serve-contained-lease",
                                                help="hold and stage one contained build lease")
     contained_lease.add_argument("--credential", required=True, type=pathlib.Path)
@@ -2062,6 +2072,24 @@ def run(args: argparse.Namespace) -> int:
         print(json.dumps(plan_snapshot(args.worker_snapshot, args.system), indent=2))
         return 0
     if args.command == "worker":
+        if args.worker_command == "prepare-offline":
+            from .worker_bundle import prepare_inputs
+
+            cache_probe = None
+            if bool(args.cache) != bool(args.cache_public_key):
+                raise NixAwsError("Cache reuse requires both --cache and --cache-public-key")
+            if args.cache:
+                from .worker_publish import has_verified_closure
+
+                public_key = args.cache_public_key.read_text().strip()
+
+                def cache_probe(path: str) -> bool:
+                    return has_verified_closure(args.cache, path, public_key)
+
+            report = prepare_inputs(args.repository, args.commit, args.attribute, args.system,
+                                    args.destination, args.max_input_bytes, cache_probe=cache_probe)
+            print(json.dumps(report, indent=2))
+            return 0
         if args.worker_command == "serve-contained-lease":
             from .worker_client import WorkerClient, run_contained_lease
 
@@ -2084,13 +2112,21 @@ def run(args: argparse.Namespace) -> int:
 
             request = json.loads(args.request.read_text())
             output = request["output"]
-            if args.worker_plan is not None:
+            if args.closure_inputs is not None:
+                if args.worker_plan is None or args.lease_file is None:
+                    raise NixAwsError("Closure builds require an approved plan and a coordinator lease")
+                plan = args.worker_plan.read_bytes()
+                if (hashlib.sha256(plan).hexdigest() != request["expression_sha256"]
+                        or json.loads(plan)["store_path"] != output["store_path"]):
+                    raise NixAwsError("The offline request does not match the approved closure plan")
+            elif args.worker_plan is not None:
                 plan = json.loads(args.worker_plan.read_text())
                 if (args.lease_file is None or request["expression_sha256"] != plan["expression_sha256"]
                         or output["store_path"] != plan["store_path"]):
                     raise NixAwsError("The offline request does not match the approved worker plan")
             build = OfflineBuild(pathlib.Path(request["expression"]), request["expression_sha256"],
-                                 pathlib.Path(output["nar"]), output["max_bytes"], output["store_path"])
+                                 pathlib.Path(output["nar"]), output["max_bytes"], output["store_path"],
+                                 inputs=args.closure_inputs)
             report = run_contained_offline(
                 pathlib.Path(request["image"]), request["image_sha256"],
                 pathlib.Path(request["workspace"]), VmLimits(**request["limits"]), request["device"],
