@@ -1,11 +1,13 @@
 import asyncio
 import hashlib
 import socket
+from unittest.mock import Mock, call
 
 import pytest
 
 from nix_aws import worker_egress
 from nix_aws.worker_bundle import git_plan_bytes
+from nix_aws.worker_client import run_contained_lease
 from nix_aws.worker_vm import OfflineBuild, VmLimits
 
 
@@ -41,6 +43,40 @@ def test_public_git_snapshot_is_digest_bound_and_has_no_input_device(tmp_path):
     (tmp_path / "result.raw").write_bytes(b"NIXCLS01" + len(payload).to_bytes(8, "big") + payload)
     build.collect(tmp_path, limits.reserve_disk_bytes)
     assert result.read_bytes() == payload
+
+
+@pytest.mark.parametrize("valid", [False, True])
+def test_public_git_pickup_uses_only_the_lease_plan(tmp_path, monkeypatch, valid):
+    approved = plan()
+    raw = git_plan_bytes(approved)
+    pin = hashlib.sha256(raw).hexdigest() if valid else "0" * 64
+    job = "a" * 64
+    client = Mock()
+    client.request.side_effect = [
+        {"state": "assigned", "job": job, "lease": "lease-1", "valid_for_seconds": 60,
+         "worker_plan": approved | {"expression_sha256": pin, "trusted_hosts": ["worker-1"]}},
+        {"state": "queued"},
+    ]
+
+    def finish_build(_seconds):
+        assert (tmp_path / "plan.json").read_bytes() == raw
+        assert (tmp_path / "lease-deadline").is_file()
+        (tmp_path / "completed").write_text("failed")
+
+    monkeypatch.setattr("nix_aws.worker_client.time.sleep", finish_build)
+    if valid:
+        assert run_contained_lease(client, None, tmp_path, tmp_path / "result",
+                                   wait_seconds=15, public_git=True) == {"job": job, "state": "queued"}
+    else:
+        with pytest.raises(ValueError, match="digest"):
+            run_contained_lease(client, None, tmp_path, tmp_path / "result",
+                                wait_seconds=15, public_git=True)
+        assert not (tmp_path / "lease-deadline").exists()
+    assert client.request.call_args_list == [
+        call("/claim", ready=True, protocol="public-git-v1"),
+        call("/release", lease="lease-1", stopped=True),
+    ]
+    client.download_closure_inputs.assert_not_called()
 
 
 @pytest.mark.parametrize("destination", ["cache.nixos.org:80", "169.254.169.254:443", "codeload.github.com:443"])

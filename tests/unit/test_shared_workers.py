@@ -111,6 +111,35 @@ def enroll(coordinator, host="host-a", project="demo", system="x86_64-linux"):
     return token
 
 
+def test_public_git_cancellation_keeps_slot_until_confirmed_stop(queue):
+    _, clock, coordinator = queue
+    plan = {
+        "protocol": "public-git-v1", "repository": "example/project",
+        "commit": "a" * 40, "attribute": "packages.x86_64-linux.large", "system": "x86_64-linux",
+        "source_nar_hash": "sha256-" + "A" * 43 + "=",
+        "drv_path": f"/nix/store/{'a' * 32}-large.drv", "store_path": f"/nix/store/{'b' * 32}-large",
+    }
+    plan["expression_sha256"] = hashlib.sha256((json.dumps(plan, sort_keys=True) + "\n").encode()).hexdigest()
+    plan["trusted_hosts"] = ["host-a"]
+    job = shared_workers.digest("execution-1")
+    launch(coordinator, clock[0], execution_policy="shared-closure", worker_plan=plan, commit=plan["commit"],
+           source_ref="https://github.com/example/project.git", target=f".#{plan['attribute']}")
+    worker = enroll(coordinator)
+    grant = coordinator.claim("host-a", worker, "session", True, plan["protocol"], job)
+    lease = grant["lease"]
+    stage = shared_workers.S3Staging(Mock(), "stage", clock=lambda: clock[0])
+    receipt = {"size": 136 * 2**20, "sha256": "c" * 64}
+    assert coordinator.closure_transfer("host-a", worker, lease, "session", stage, receipt)["result_ref"] == lease
+    result = coordinator.request_cancel(f"job#{job}")
+    assert result["state"] == "assigned"
+    with pytest.raises(Rejected, match="cannot be renewed"):
+        coordinator.renew("host-a", worker, lease, "session")
+    with pytest.raises(Rejected, match="cannot transfer"):
+        coordinator.closure_transfer("host-a", worker, lease, "session", stage, receipt)
+    assert coordinator.release("host-a", worker, lease, "session", True) == {"state": "cancelled"}
+    assert coordinator.claim("host-a", worker, "next", True, plan["protocol"], job) == {"state": "idle"}
+
+
 def test_closure_only_authorizes_the_right_worker_attempt_and_immutable_result(queue):
     _, clock, coordinator = queue
     plan = {"protocol": "offline-closure-v1", "commit": "a" * 40, "attribute": "packages.x86_64-linux.report",

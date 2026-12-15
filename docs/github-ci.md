@@ -164,11 +164,70 @@ publisher signs after rechecking the accepted attempt and staged bytes, then
 verifies delivery from the project cache before reporting success.
 
 Deploy the updated publisher image and the infrastructure plan together. This
-path remains opt-in. The initial worker validation uses a supervised contained
-lease on the enrolled host. Automated worker pickup, source inputs unavailable
-in the evaluator's store, large results and hybrid verification scripts require
-separate implementation or validation before workloads depend on them.
+path remains opt-in. For a targeted rollout, explicitly target the worker API
+Lambda, both closure routes, and both invocation permissions. Confirm the
+applied actions against the reviewed plan and query the live routes before
+dispatching. A targeted apply of the stage alone omitted these five operations
+in the December 15 pilot.
+
+The December 15 pilot built commit `98b21fa` on an enrolled x86_64 worker under a
+supervised contained lease. A fresh Nix store verified both signed paths from
+CloudFront. A second submission verified the same closure and returned a
+successful Check without entering the worker queue. The worker slot was empty
+and the temporary GitHub environment rule was removed after the test.
+[Cold Check](https://github.com/cheirekov/nix-aws-build-infra/runs/152634178440)
+· [Cache-hit Check](https://github.com/cheirekov/nix-aws-build-infra/runs/152634748575)
+
+This offline route requires the evaluator to export the approved inputs. The
+public Git route below covers guest-side fetching and larger results.
+
+### Public Git hybrid builds
+
+A repository with an explicit shared-closure policy can select
+`execution_policy: shared-public-git`. The evaluator pins the public
+repository, commit, source NAR hash and expected Nix derivation and output.
+Only the approval JSON is staged. The leased guest fetches and re-evaluates
+the exact source over its restricted HTTPS proxy with Nix sandboxing enabled.
+The host runs the proxy separately from credentials and from the network-isolated
+build container. Give the proxy a fixed allowlist and an aggregate byte limit.
+Repository-controlled flake settings cannot add substituters or signing keys.
+
+```bash
+nix-aws worker prepare-public-git --repository "$OWNER/$REPOSITORY" \
+  --commit "$SHA" --attribute "$ATTRIBUTE" --destination "$BUNDLE/plan.json"
+nix-aws worker stage-offline --bundle "$BUNDLE" --repository-id "$REPOSITORY_ID" \
+  --bucket "$PRIVATE_STAGING_BUCKET" --account "$AWS_ACCOUNT" --aws-region eu-central-1
+
+nix-aws job start "github:$OWNER/$REPOSITORY/$SHA#$ATTRIBUTE" \
+  --public-git-plan "$BUNDLE/plan.json"
+```
+
+GitHub reads the evaluator approval for its authenticated SHA. The operator CLI
+submits its pinned plan under the same repository policy to the same shared
+route. It has no EC2 fallback. Use `job status`, `job consume` and
+`job cancel` with the CLI submission ID. Cancellation requests a lease stop.
+An assigned slot stays fenced until the worker confirms cleanup.
+
+The public Git route accepts a static x86_64 output and a closure export up to
+512 MiB. The worker's individual profile may impose a tighter limit. The
+publisher verifies the attempt, archive digest and result closure, then
+publishes NARs before their narinfo records. The signed cache check runs before
+queueing a new worker. The original offline route keeps its previous caps.
 
 The reusable workflow supports GitHub.com public flake repositories, trusted
 `workflow_dispatch` and `push` events, and single-result targets. Private source
 delivery requires a separate private-source setup.
+
+The public Git lease broker can claim the next eligible assignment with
+`nix-aws worker serve-contained-lease --public-git`. Supply the credential,
+control directory, export path and wait limit. Use `--job` to restrict pickup
+to one approved job. The broker validates and writes the digest-bound plan
+before it signals the separate worker supervisor to start the guest. The
+supervisor owns the container and confirms that it stopped before release.
+
+On older Docker hosts with `close_range` denied as EPERM, build
+`.#worker-close-range-compat` and mount its library read-only in the execution
+container. Set `LD_PRELOAD` to that mount for the build container. The QEMU
+relay can then use GLib's userspace descriptor cleanup with the original
+seccomp filter active. Use the standard runtime on hosts where the relay
+passes preflight without the compatibility library.

@@ -95,7 +95,18 @@ class WorkerClient:
             source.seek(0)
             result = {"size": os.fstat(source.fileno()).st_size, "sha256": digest.hexdigest()}
             grant = self.request("/closure-result", lease=lease, result=result)
-            self._put_artifact(grant, source, result["sha256"], heartbeat=heartbeat)
+            try:
+                self._put_artifact(grant, source, result["sha256"], heartbeat=heartbeat)
+            except (OSError, http.client.HTTPException):
+                if heartbeat is None:
+                    raise
+                # The previous PUT may already have reached S3. Use a fresh
+                # grant for the same immutable object and let release check it.
+                heartbeat()
+                renewed = self.request("/closure-result", lease=lease, result=result)
+                if renewed["result_ref"] != grant["result_ref"]:
+                    raise CoordinatorRefused("Renewed upload grant changed the result reference")
+                self._put_artifact(renewed, source, result["sha256"], heartbeat=heartbeat)
         return {"result_ref": grant["result_ref"], "result": result}
 
     def _put_artifact(self, grant, source, sha256=None, *, heartbeat=None):
@@ -184,12 +195,15 @@ def enroll_worker(endpoint: str, host: str, credential: Path, invitation: str) -
     return {"host": host, "mode": "observe", "authenticated": True}
 
 
-def run_contained_lease(client: WorkerClient, job: str, control: Path, nar: Path,
-                        *, wait_seconds: float, worker_plan: dict | None = None) -> dict:
+def run_contained_lease(client: WorkerClient, job: str | None, control: Path, nar: Path,
+                        *, wait_seconds: float, worker_plan: dict | None = None, public_git: bool = False) -> dict:
     """Keep the coordinator connection outside the network-isolated build container."""
-    protocol = (worker_plan or {}).get("protocol")
+    if public_git and worker_plan is not None:
+        raise ValueError("Select public Git pickup or a locally pinned worker plan")
+    protocol = GIT_PROTOCOL if public_git else (worker_plan or {}).get("protocol")
     is_closure = protocol in ("offline-closure-v1", GIT_PROTOCOL)
-    if not re.fullmatch(r"[a-f0-9]{64}", job) or not 1 <= wait_seconds <= (1800 if is_closure else 900):
+    if ((job is None and not public_git) or (job is not None and not re.fullmatch(r"[a-f0-9]{64}", job))
+            or not 1 <= wait_seconds <= (1800 if is_closure else 900)):
         raise ValueError("Invalid job identity or wait time")
     expiry = control / "lease-deadline"
     completed = control / "completed"
@@ -201,31 +215,36 @@ def run_contained_lease(client: WorkerClient, job: str, control: Path, nar: Path
         while time.monotonic() < stop_at:
             started = time.monotonic()
             try:
-                request = {"protocol": protocol, "job": job} if is_closure else {}
+                request = {"protocol": protocol} if is_closure else {}
+                if is_closure and job is not None:
+                    request["job"] = job
                 grant = client.request("/claim", ready=True, **request)
             except (OSError, http.client.HTTPException):
                 time.sleep(2)
                 continue
             if grant["state"] == "assigned":
+                if public_git:
+                    worker_plan = grant.get("worker_plan")
                 return _serve_contained_lease(client, grant, job, expiry, completed, nar, started,
-                                              stop_at, worker_plan)
+                                              stop_at, worker_plan, protocol)
             if grant["state"] != "idle":
                 return grant
             time.sleep(2)
     return {"state": "no_assignment"}
 
 
-def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, stop_at, worker_plan):
+def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, stop_at, worker_plan, protocol):
     lease = grant["lease"]
     release = {"lease": lease, "stopped": True}
-    if grant["job"] != job:
+    assigned = grant.get("job")
+    if (not isinstance(assigned, str) or not re.fullmatch(r"[a-f0-9]{64}", assigned)
+            or (job is not None and assigned != job)):
         _confirm_stop(client, release)
         raise CoordinatorRefused("The coordinator assigned a different job")
     if grant.get("worker_plan") != worker_plan:
         _confirm_stop(client, release)
         raise CoordinatorRefused("The coordinator assigned a different worker plan")
 
-    protocol = (worker_plan or {}).get("protocol")
     is_closure = protocol in ("offline-closure-v1", GIT_PROTOCOL)
     ready = False
 
@@ -249,8 +268,11 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
     try:
         until, renew_at = renew_time(grant, started)
         if protocol == GIT_PROTOCOL:
+            if not isinstance(worker_plan, dict) or "expression_sha256" not in worker_plan:
+                raise CoordinatorRefused("The coordinator omitted the approved public Git plan digest")
+            plan = git_plan_bytes(worker_plan)
             with (expiry.parent / "plan.json").open("xb") as file:
-                file.write(git_plan_bytes(worker_plan))
+                file.write(plan)
         elif is_closure:
             client.download_closure_inputs(lease, worker_plan, expiry.parent, heartbeat)
             heartbeat()
@@ -281,7 +303,7 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
         while not completed.exists() and time.monotonic() < cleanup_by:
             time.sleep(0.25)
         if not completed.exists():
-            return {"job": job, "state": "cleanup_pending"}
+            return {"job": assigned, "state": "cleanup_pending"}
         until = 0
     try:
         if completed.read_text().strip() == "success" and time.monotonic() < until:
@@ -302,7 +324,7 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
                 # Cleanup is already confirmed. A rejected upload may not pin the worker slot.
                 _confirm_stop(client, {"lease": lease, "stopped": True})
             raise
-    return {"job": job, "state": released["state"]}
+    return {"job": assigned, "state": released["state"]}
 
 
 def run_worker_fixture(client: WorkerClient, source: Path, digest: str, workspace: Path,

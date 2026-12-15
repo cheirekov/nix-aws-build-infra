@@ -1903,7 +1903,7 @@ class App:
             execution = self.aws_json("stepfunctions", "describe-execution", "--execution-arn", state["execution_arn"])
             status = execution["status"]
             payload = json.loads(execution.get("output") or "{}")
-            shared = payload.get("shared_worker", {})
+            shared = payload.get("shared_worker", payload)
             if status == "SUCCEEDED" and shared.get("state") == "published":
                 return {"job_id": job_id, "state": "completed", "result_path": shared["store_path"],
                         "attempt": shared["attempt"], "cached": shared["attempt"] == 0}
@@ -2073,11 +2073,13 @@ def parser() -> argparse.ArgumentParser:
     contained_lease = worker_commands.add_parser("serve-contained-lease",
                                                help="hold and stage one contained build lease")
     contained_lease.add_argument("--credential", required=True, type=pathlib.Path)
-    contained_lease.add_argument("--job", required=True)
+    contained_lease.add_argument("--job", help="limit pickup to one approved job")
     contained_lease.add_argument("--control", required=True, type=pathlib.Path)
     contained_lease.add_argument("--nar", required=True, type=pathlib.Path)
     contained_lease.add_argument("--wait", required=True, type=float)
-    contained_lease.add_argument("--worker-plan", type=pathlib.Path)
+    lease_source = contained_lease.add_mutually_exclusive_group()
+    lease_source.add_argument("--worker-plan", type=pathlib.Path)
+    lease_source.add_argument("--public-git", action="store_true", help="accept a public Git plan from the lease")
     enroll = worker_commands.add_parser("enroll", help="redeem a central invitation from stdin")
     enroll.add_argument("--endpoint", required=True)
     enroll.add_argument("--host", required=True)
@@ -2207,7 +2209,7 @@ def run(args: argparse.Namespace) -> int:
             client = WorkerClient.from_endpoint(credential["endpoint"], credential["host"], credential["token"])
             plan = json.loads(args.worker_plan.read_text()) if args.worker_plan else None
             result = run_contained_lease(client, args.job, args.control, args.nar,
-                                         wait_seconds=args.wait, worker_plan=plan)
+                                         wait_seconds=args.wait, worker_plan=plan, public_git=args.public_git)
             print(json.dumps(result, indent=2))
             return 0 if result["state"] == "staged" else 1
         if args.worker_command == "enroll":

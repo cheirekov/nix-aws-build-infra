@@ -1133,3 +1133,26 @@ def test_job_status_orchestrated_execution_failed(
     result = app.job_status("j1")
     assert result["state"] == "failed"
     assert result["error"]["kind"] == "infra"
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_job_status_shared_cache_hit(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, nested: bool
+) -> None:
+    app = _job_app(tmp_path, monkeypatch)
+    app.job_state_file("j1").write_text(json.dumps({
+        "shared_closure": True,
+        "execution_arn": "arn:aws:states:eu-central-1:123:execution:sm:j1",
+    }))
+    published = {"state": "published", "attempt": 0, "store_path": "/nix/store/result"}
+    payload = {"shared_worker": published} if nested else published
+    monkeypatch.setattr(app, "aws_json", lambda *_args: {
+        "status": "SUCCEEDED", "output": json.dumps(payload),
+    })
+    assert app.job_status("j1") == {
+        "job_id": "j1",
+        "state": "completed",
+        "attempt": 0,
+        "cached": True,
+        "result_path": "/nix/store/result",
+    }

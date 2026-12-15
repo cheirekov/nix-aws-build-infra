@@ -1,4 +1,6 @@
+import base64
 import hashlib
+import http.client
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 
@@ -117,3 +119,37 @@ def test_worker_download_checks_plan_and_archive_digests(tmp_path, monkeypatch):
     assert (tmp_path / "plan.json").read_bytes() == plan
     assert not (tmp_path / "inputs.export").exists()
     assert not (tmp_path / "lease-deadline").exists()
+
+
+def test_public_git_upload_recovers_lost_response_from_staging(tmp_path, monkeypatch):
+    client = WorkerClient("test-worker", None, 443, None)
+    archive = tmp_path / "closure.export"
+    payload = b"closure bytes"
+    archive.write_bytes(payload)
+    digest = hashlib.sha256(payload)
+    result = {"sha256": digest.hexdigest(), "size": len(payload)}
+    headers = {"Content-Length": str(len(payload)), "If-None-Match": "*",
+               "x-amz-checksum-sha256": base64.b64encode(digest.digest()).decode()}
+    grant = {"headers": headers, "result_ref": "lease-1", "url": "https://bucket.amazonaws.com/result"}
+    request = Mock(side_effect=[grant, grant | {"url": grant["url"] + "?refreshed"}])
+    monkeypatch.setattr(client, "request", request)
+    first, second = Mock(), MagicMock()
+    first.getresponse.side_effect = http.client.RemoteDisconnected()
+    second.getresponse.return_value.__enter__.return_value = Mock(status=412)
+
+    def put(method, target, *, body, headers):
+        assert method == "PUT" and target == "/result"
+        assert headers["If-None-Match"] == "*" and list(body) == [payload]
+
+    for connection in (first, second):
+        connection.request.side_effect = put
+    monkeypatch.setattr(client, "_s3_connection", Mock(side_effect=[(first, "/result"), (second, "/result")]))
+    heartbeat = Mock()
+    assert client.upload_closure("lease-1", archive, heartbeat=heartbeat) == {
+        "result_ref": "lease-1", "result": result,
+    }
+    assert request.call_args_list == [call("/closure-result", lease="lease-1", result=result)] * 2
+    for connection in (first, second):
+        connection.request.assert_called_once()
+        connection.close.assert_called_once()
+    assert heartbeat.call_count >= 4
