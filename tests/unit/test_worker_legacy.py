@@ -1,6 +1,28 @@
+import subprocess
+from unittest.mock import Mock
+
 import pytest
 
+from nix_aws import worker_legacy
 from nix_aws.worker_legacy import verify_v1_limits
+
+
+def test_memory_guard_distinguishes_qemu_exit_from_unlock(monkeypatch):
+    guest = Mock(pid=42)
+    guest.poll.return_value = None
+    guest.wait.return_value = 0
+    status = Mock(return_value={"State": "R (running)"})
+    monkeypatch.setattr(worker_legacy, "_process_status", status)
+    assert worker_legacy._check_guest_memory(guest, 1024) is None
+    guest.wait.assert_called_once_with(timeout=0.25)
+
+    guest.wait.side_effect = subprocess.TimeoutExpired("qemu", 0.25)
+    with pytest.raises(ValueError, match="memory became unreadable before exit"):
+        worker_legacy._check_guest_memory(guest, 1024)
+
+    status.return_value = {"VmLck": "0 kB", "VmSwap": "0 kB"}
+    with pytest.raises(ValueError, match="locked=0 KiB"):
+        worker_legacy._check_guest_memory(guest, 1024)
 
 
 def test_legacy_readback_checks_membership_and_exact_backing_device(tmp_path):

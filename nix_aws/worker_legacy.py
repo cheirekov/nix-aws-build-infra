@@ -71,9 +71,9 @@ def probe_locked_kvm(memory_mib: int, limit_bytes: int) -> dict:
         try:
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline and guest.poll() is None:
-                locked, swapped = _guest_memory(guest.pid)
-                if locked >= memory_mib * 1024 and swapped == 0:
-                    return {"memory_lock": "paused_probe", "locked_kib": locked, "swap_kib": swapped}
+                memory = _guest_memory(guest.pid)
+                if memory is not None and memory[0] >= memory_mib * 1024 and memory[1] == 0:
+                    return {"memory_lock": "paused_probe", "locked_kib": memory[0], "swap_kib": memory[1]}
                 time.sleep(0.1)
             raise ValueError("QEMU did not demonstrate locked RAM inside the configured v1 limits")
         finally:
@@ -85,12 +85,31 @@ def _process_status(pid: int | str) -> dict[str, str]:
     return dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines())
 
 
-def _guest_memory(pid: int) -> tuple[int, int]:
+def _guest_memory(pid: int) -> tuple[int, int] | None:
     try:
         status = _process_status(pid)
-        return int(status.get("VmLck", "0").split()[0]), int(status.get("VmSwap", "0").split()[0])
     except FileNotFoundError:
-        return 0, 0
+        return None
+    if "VmLck" not in status or "VmSwap" not in status:
+        return None
+    return int(status["VmLck"].split()[0]), int(status["VmSwap"].split()[0])
+
+
+def _check_guest_memory(guest: subprocess.Popen, required_kib: int) -> int | None:
+    memory = _guest_memory(guest.pid)
+    if guest.poll() is not None:
+        return None
+    if memory is None:
+        # Linux can remove the QEMU address space just before waitpid sees exit.
+        try:
+            guest.wait(timeout=0.25)
+        except subprocess.TimeoutExpired:
+            raise ValueError("Legacy guest memory became unreadable before exit") from None
+        return None
+    locked, swapped = memory
+    if locked < required_kib or swapped:
+        raise ValueError(f"Legacy memory guard found locked={locked} KiB and swap={swapped} KiB")
+    return locked
 
 
 def _resume_guest(path: Path) -> None:
@@ -196,8 +215,9 @@ def run_contained_offline(image: Path, image_digest: str, workspace: Path, limit
                 start_deadline = min(deadline, time.monotonic() + 15)
                 while guest.poll() is None and time.monotonic() < start_deadline:
                     require_time()
-                    locked, swapped = _guest_memory(guest.pid)
-                    if qmp.exists() and locked >= memory_mib * 1024 and swapped == 0:
+                    memory = _guest_memory(guest.pid)
+                    if qmp.exists() and memory is not None and memory[0] >= memory_mib * 1024 and memory[1] == 0:
+                        locked = memory[0]
                         break
                     time.sleep(0.1)
                 else:
@@ -208,11 +228,10 @@ def run_contained_offline(image: Path, image_digest: str, workspace: Path, limit
                     check_health()
                     if console.exists() and console.stat().st_size > 2**20:
                         raise ValueError("Legacy guest exceeded its console log limit")
-                    locked, swapped = _guest_memory(guest.pid)
-                    if guest.poll() is not None:
+                    locked_now = _check_guest_memory(guest, memory_mib * 1024)
+                    if locked_now is None:
                         break
-                    if locked < memory_mib * 1024 or swapped:
-                        raise ValueError(f"Legacy memory guard found locked={locked} KiB and swap={swapped} KiB")
+                    locked = locked_now
                     time.sleep(0.25)
                 if guest.returncode:
                     raise ValueError(f"Legacy guest exited with code {guest.returncode}")
