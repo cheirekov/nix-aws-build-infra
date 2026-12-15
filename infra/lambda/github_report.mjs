@@ -53,8 +53,9 @@ export async function publish(job, appId, privateKey) {
     cleanup: "The orchestrator could not confirm resource cleanup.",
     attempt_limit: "The worker could not deliver a result within the allowed attempts.",
   };
+  const reused = job.execution_policy === "shared-closure" && job.shared_attempt === 0;
   const summary = completed
-    ? `Published ${job.result_path}`
+    ? `${reused ? "Reused signed result" : "Published"} ${job.result_path}`
     : job.deduplicated
       ? "An equivalent build is already active. See its originating GitHub Actions run."
       : (Object.hasOwn(reasons, reason) ? reasons[reason]
@@ -62,7 +63,7 @@ export async function publish(job, appId, privateKey) {
   const check = {
     name, external_id: execution, status: "completed", conclusion: completed ? "success" : "failure",
     details_url: `https://github.com/${repository}/actions/runs/${runId}`,
-    output: { title: completed ? "Build, verification and cache publication passed" : "AWS build failed", summary },
+    output: { title: completed ? (reused ? "Signed closure verified in cache" : "Build, verification and cache publication passed") : "AWS build failed", summary },
   };
   // Find the check for this execution after a lost response, without touching
   // checks created by another attempt or App.
@@ -110,5 +111,9 @@ export function checkSubmission(job, serialized) {
   if (!saved.github || fields.some((field) => saved.github[field] !== job.github[field])
       || ["system", "profile", "workload", "execution_policy"].some((key) => saved[key] !== job[key])) {
     throw new Error("This execution is not bound to the authenticated GitHub submission");
+  }
+  if (job.execution_policy === "shared-closure" && job.state === "completed"
+      && (typeof saved.result_path !== "string" || saved.result_path !== job.result_path)) {
+    throw new Error("Shared closure result is not bound to the evaluator approval");
   }
 }

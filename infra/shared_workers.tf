@@ -171,13 +171,13 @@ locals {
       Type     = "Task"
       Resource = one(aws_lambda_function.github_report[*].arn)
       Parameters = {
-        "github.$"        = "$.github"
-        "system.$"        = "$.system"
-        "profile.$"       = "$.profile"
-        "workload.$"      = "$.workload"
-        state             = "failed"
-        "worker_status.$" = "$.shared_worker.state"
-        execution_policy  = "shared-worker"
+        "github.$"           = "$.github"
+        "system.$"           = "$.system"
+        "profile.$"          = "$.profile"
+        "workload.$"         = "$.workload"
+        state                = "failed"
+        "worker_status.$"    = "$.shared_worker.state"
+        "execution_policy.$" = "$.execution_policy"
         github_authorization = {
           "execution_arn.$" = "$$.Execution.Id"
         }

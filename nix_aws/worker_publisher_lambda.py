@@ -1,12 +1,20 @@
 """Trusted Lambda entry point for publishing a staged shared-worker fixture."""
 
+import hashlib
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 from subprocess import CalledProcessError
 
-from .worker_publish import PublicationRejected, _nix, publish_s3_fixture
+from .worker_publish import (
+    PublicationRejected,
+    _nix,
+    has_verified_closure,
+    publish_s3_fixture,
+    publish_trusted_closure,
+)
 
 
 class CacheUnavailable(RuntimeError):
@@ -61,8 +69,43 @@ def _publish_cache(s3, bucket, cache, root, cache_url, allowed_keys):
         raise CacheUnavailable("Project cache did not verify the signed closure") from exc
 
 
+def _publish_closure(candidate, s3, bucket, workspace, cache, signing_key, public_key):
+    from .worker_bundle import copy_and_hash, validate_plan
+
+    job = candidate["job"]
+    attempt = candidate["attempt"]
+    reference = candidate["result_ref"]
+    wire = candidate["worker_plan"]
+    size = candidate["result_bytes"]
+    sha256 = candidate["result_sha256"]
+    if (candidate["state"] != "staged" or candidate["system"] != "x86_64-linux"
+            or not re.fullmatch(r"[a-f0-9]{64}", job) or type(attempt) is not int or attempt not in (1, 2)
+            or not re.fullmatch(r"[a-f0-9]{48}", reference) or not re.fullmatch(r"[a-f0-9]{64}", sha256)
+            or not re.fullmatch(r"[a-f0-9]{64}", wire["expression_sha256"])
+            or wire["protocol"] != "offline-closure-v1" or candidate["worker_host"] not in wire["trusted_hosts"]
+            or type(size) is not int or not 1 <= size <= 128 * 1024**2):
+        raise PublicationRejected("Closure receipt does not identify a trusted worker and attempt")
+    request = s3.get_object(Bucket=bucket, Key=f"closure-inputs/{wire['expression_sha256']}.json")
+    with request["Body"] as body:
+        raw = body.read(8193)
+    if not 1 <= len(raw) <= 8192 or hashlib.sha256(raw).hexdigest() != wire["expression_sha256"]:
+        raise PublicationRejected("Approved worker plan changed before publication")
+    plan = json.loads(raw)
+    validate_plan(plan)
+    if (any(plan[field] != wire[field] for field in ("commit", "attribute", "store_path", "input_bytes", "input_sha256"))
+            or plan["system"] != candidate["system"] or candidate["target"] != f".#{plan['attribute']}"):
+        raise PublicationRejected("Result disagrees with the approved worker plan")
+
+    response = s3.get_object(Bucket=bucket, Key=f"attempts/{job}/{attempt}/{reference}/closure.export")
+    archive = workspace / "closure.export"
+    with response["Body"] as body, archive.open("xb") as output:
+        if response["ContentLength"] != size or copy_and_hash(body, output, size) != (size, sha256):
+            raise PublicationRejected("Staged closure disagrees with the accepted receipt")
+    return publish_trusted_closure(plan, archive, size, cache, signing_key, public_key)
+
+
 def publish_candidate(candidate, s3, secrets, config):
-    """Stage, sign and deliver one bounded fixture, then return a publication receipt."""
+    """Stage, sign and deliver a verified worker result."""
     with tempfile.TemporaryDirectory(prefix="worker-publisher-") as directory:
         workspace = Path(directory)
         secret = workspace / "signing-key"
@@ -74,17 +117,25 @@ def publish_candidate(candidate, s3, secrets, config):
             secret.write_text(value)
             return secret
 
-        root = publish_s3_fixture(
-            candidate, s3, config["STAGING_BUCKET"], cache, signing_key,
-            config["PUBLISHER_PUBLIC_KEY"],
-        )
+        receipt = {"job": candidate["job"], "attempt": candidate["attempt"], "result_ref": candidate["result_ref"]}
+        bucket = config["STAGING_BUCKET"]
+        public = config["PUBLISHER_PUBLIC_KEY"]
+        if "result_sha256" in candidate:
+            root = _publish_closure(candidate, s3, bucket, workspace, cache, signing_key, public)
+            receipt["result_sha256"] = candidate["result_sha256"]
+        else:
+            root = publish_s3_fixture(candidate, s3, bucket, cache, signing_key, public)
         _publish_cache(s3, config["PROJECT_CACHE_BUCKET"], cache, root,
                        config["PROJECT_CACHE_URL"], config["PROJECT_CACHE_KEYS"])
-    return {"job": candidate["job"], "attempt": candidate["attempt"],
-            "result_ref": candidate["result_ref"], "store_path": root}
+    return receipt | {"store_path": root}
 
 
 def lambda_handler(event, context):
+    if event.get("action") == "probe_closure_cache":
+        root = event["store_path"]
+        if has_verified_closure(os.environ["PROJECT_CACHE_URL"], root, os.environ["PROJECT_CACHE_KEYS"]):
+            return {"state": "published", "attempt": 0, "store_path": root}
+        return {"state": "unverified", "attempt": 0}
     import boto3
 
     return publish_candidate(event, boto3.client("s3"), boto3.client("secretsmanager"), os.environ)

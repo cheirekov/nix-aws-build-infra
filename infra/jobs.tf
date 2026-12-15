@@ -257,6 +257,8 @@ resource "aws_sfn_state_machine" "build" {
           { Variable = "$.execution_policy", StringEquals = "aws-spot", Next = "SourceChoice" },
           ], var.enable_shared_worker_fixture ? [
           { Variable = "$.execution_policy", StringEquals = "shared-worker", Next = "SharedEnqueue" },
+          ] : [], local.github_closure_enabled ? [
+          { Variable = "$.execution_policy", StringEquals = "shared-closure", Next = "SharedProbeClosureCache" },
         ] : [])
         Default = "UnsupportedExecutionPolicy"
       }
@@ -466,7 +468,7 @@ resource "aws_sfn_state_machine" "build" {
         Error = "BuildFailed"
         Cause = "remote Nix build failed, was interrupted, or timed out (see the jobs table and SSM status parameter for the build error)"
       }
-      }, local.shared_worker_states, local.shared_publication_states, { for name, state in {
+      }, local.shared_worker_states, local.shared_publication_states, local.shared_closure_cache_states, { for name, state in {
         ReportGitHubContext = {
           Type       = "Pass"
           Parameters = { "execution_arn.$" = "$$.Execution.Id" }

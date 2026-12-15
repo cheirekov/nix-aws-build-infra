@@ -9,6 +9,7 @@ from io import BytesIO
 from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -93,6 +94,33 @@ def test_trusted_result_reuse_requires_the_whole_signed_closure(fixture, tmp_pat
     dependency, = manifest["paths"][root]["references"]
     (cache / (dependency.split("/")[-1].split("-", 1)[0] + ".narinfo")).unlink()
     assert not worker_publish.has_verified_closure(cache.as_uri(), root, public)
+
+
+def test_closure_publisher_binds_the_result_to_the_trusted_attempt(fixture, tmp_path):
+    _, manifest, _, cache, secret, public = fixture
+    plan = {"protocol": "offline-closure-v1", "commit": "a" * 40, "attribute": "packages.x86_64-linux.fixture",
+            "system": "x86_64-linux", "store_path": manifest["root"], "input_bytes": 64, "input_sha256": "a" * 64,
+            "drv_path": f"/nix/store/{'a' * 32}-fixture.drv", "source_nar_hash": "sha256-" + "a" * 43 + "="}
+    raw = json.dumps(plan).encode()
+    archive = subprocess.check_output([
+        "nix-store", "--store", f"local?root={tmp_path / 'trusted-store'}", "--export", *manifest["paths"],
+    ])
+    candidate = {"state": "staged", "job": "a" * 64, "attempt": 1, "worker_host": "trusted",
+                 "system": "x86_64-linux", "target": f".#{plan['attribute']}", "result_ref": "b" * 48,
+                 "result_bytes": len(archive), "result_sha256": hashlib.sha256(archive).hexdigest(),
+                 "worker_plan": plan | {"expression_sha256": hashlib.sha256(raw).hexdigest(), "trusted_hosts": ["trusted"]}}
+    s3 = Mock()
+    key = Mock(return_value=secret)
+    with pytest.raises(PublicationRejected, match="trusted worker"):
+        worker_publisher_lambda._publish_closure(candidate | {"worker_host": "other"}, s3, "stage", tmp_path, cache, key, public)
+    s3.get_object.side_effect = [{"Body": BytesIO(raw)}, {"Body": BytesIO(b"x" * len(archive)), "ContentLength": len(archive)}]
+    with pytest.raises(PublicationRejected, match="accepted receipt"):
+        worker_publisher_lambda._publish_closure(candidate, s3, "stage", tmp_path, cache, key, public)
+    key.assert_not_called()
+    (tmp_path / "closure.export").unlink()
+    s3.get_object.side_effect = [{"Body": BytesIO(raw)}, {"Body": BytesIO(archive), "ContentLength": len(archive)}]
+    assert worker_publisher_lambda._publish_closure(candidate, s3, "stage", tmp_path, cache, key, public) == manifest["root"]
+    assert worker_publish.has_verified_closure(cache.as_uri(), manifest["root"], public)
 
 
 def test_publish_and_restore_signed_closure_with_retry(fixture, tmp_path, monkeypatch):

@@ -2,6 +2,7 @@ locals {
   shared_worker_routes = toset(concat(
     var.enable_shared_worker_fixture ? ["enroll", "claim", "renew", "release"] : [],
     local.shared_worker_staging ? ["upload"] : [],
+    local.github_closure_enabled ? ["closure-inputs", "closure-result"] : [],
   ))
 }
 

@@ -1983,6 +1983,14 @@ def parser() -> argparse.ArgumentParser:
     prepare_offline.add_argument("--max-input-bytes", type=int, default=512 * 2**20)
     prepare_offline.add_argument("--cache")
     prepare_offline.add_argument("--cache-public-key", type=pathlib.Path)
+    stage_offline = worker_commands.add_parser("stage-offline", help="approve an evaluated offline closure in private S3")
+    stage_offline.add_argument("--bundle", type=pathlib.Path, required=True)
+    stage_offline.add_argument("--repository-id", required=True)
+    stage_offline.add_argument("--profile", choices=("standard", "large"), default="standard")
+    stage_offline.add_argument("--workload", choices=("throughput", "memory-heavy"), default="throughput")
+    stage_offline.add_argument("--bucket", required=True)
+    stage_offline.add_argument("--account", required=True)
+    stage_offline.add_argument("--aws-region", required=True)
     contained_lease = worker_commands.add_parser("serve-contained-lease",
                                                help="hold and stage one contained build lease")
     contained_lease.add_argument("--credential", required=True, type=pathlib.Path)
@@ -2072,6 +2080,13 @@ def run(args: argparse.Namespace) -> int:
         print(json.dumps(plan_snapshot(args.worker_snapshot, args.system), indent=2))
         return 0
     if args.command == "worker":
+        if args.worker_command == "stage-offline":
+            from .worker_bundle import stage_approved_inputs
+
+            key = stage_approved_inputs(args.bundle, args.repository_id, args.profile, args.workload,
+                                        args.bucket, args.account, args.aws_region)
+            print(json.dumps({"approval_key": key}))
+            return 0
         if args.worker_command == "prepare-offline":
             from .worker_bundle import prepare_inputs
 

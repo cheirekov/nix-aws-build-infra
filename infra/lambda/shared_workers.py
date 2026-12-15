@@ -83,6 +83,28 @@ class DynamoQueue:
 
 
 _NAR_ID = r"[0123456789abcdfghijklmnpqrsvwxyz]{32}"
+_STORE_PATH = rf"/nix/store/{_NAR_ID}-[A-Za-z0-9+._?=-]{{1,211}}"
+_CLOSURE_PROTOCOL = "offline-closure-v1"
+_CLOSURE_RESULT_LIMIT = 128 * 1024**2
+
+
+def closure_plan(job):
+    plan = job["worker_plan"]
+    attribute = plan["attribute"]
+    hosts = plan["trusted_hosts"]
+    if (set(plan) != {"protocol", "commit", "attribute", "store_path", "expression_sha256",
+                     "input_sha256", "input_bytes", "trusted_hosts"}
+            or plan["protocol"] != _CLOSURE_PROTOCOL or job["system"] != "x86_64-linux"
+            or not re.fullmatch(r"[a-f0-9]{40}", plan["commit"])
+            or job.get("commit") != plan["commit"] or job.get("target") != f".#{attribute}"
+            or len(attribute) > 160 or not re.fullmatch(r"[A-Za-z0-9_+-]+(?:\.[A-Za-z0-9_+-]+)*", attribute)
+            or not re.fullmatch(_STORE_PATH, plan["store_path"])
+            or any(not re.fullmatch(r"[a-f0-9]{64}", plan[key]) for key in ("expression_sha256", "input_sha256"))
+            or type(plan["input_bytes"]) is not int or not 1 <= plan["input_bytes"] <= 512 * 1024**2
+            or not isinstance(hosts, list) or not 1 <= len(hosts) <= 16
+            or len({identifier(host) for host in hosts}) != len(hosts)):
+        raise Rejected("Invalid approved worker closure plan")
+    return plan
 
 
 class S3Staging:
@@ -118,10 +140,17 @@ class S3Staging:
                 or store_hash not in by_hash):
             raise Rejected("Staging NAR is outside the authorized fixture")
         size, checksum = by_hash[store_hash]
+        key = f"attempts/{candidate['job']}/{candidate['attempt']}/{candidate['result_ref']}/{store_hash}.nar"
+        return self._put_grant(key, size, checksum, candidate["result_ref"], expires_at)
+
+    def _expires_in(self, expires_at):
         expires_in = min(45, int(expires_at - self.clock()) - 1)
         if expires_in < 1:
-            raise Rejected("Lease expired while preparing upload")
-        key = f"attempts/{candidate['job']}/{candidate['attempt']}/{candidate['result_ref']}/{store_hash}.nar"
+            raise Rejected("Lease expired while preparing artifact transfer")
+        return expires_in
+
+    def _put_grant(self, key, size, checksum, result_ref, expires_at):
+        expires_in = self._expires_in(expires_at)
         url = self.client.generate_presigned_url(
             "put_object",
             Params={"Bucket": self.bucket, "Key": key, "ContentLength": size,
@@ -129,9 +158,46 @@ class S3Staging:
             ExpiresIn=expires_in,
             HttpMethod="PUT",
         )
-        return {"url": url, "result_ref": candidate["result_ref"], "headers": {
+        return {"url": url, "result_ref": result_ref, "headers": {
             "Content-Length": str(size), "x-amz-checksum-sha256": checksum, "If-None-Match": "*",
         }}
+
+    def closure_inputs(self, plan, expires_at):
+        result = {}
+        for field, key in (
+            ("inputs", f"closure-inputs/{plan['input_sha256']}.export"),
+            ("plan", f"closure-inputs/{plan['expression_sha256']}.json"),
+        ):
+            expires_in = self._expires_in(expires_at)
+            result[field] = self.client.generate_presigned_url(
+                "get_object", Params={"Bucket": self.bucket, "Key": key},
+                ExpiresIn=expires_in, HttpMethod="GET",
+            )
+        return result
+
+    @staticmethod
+    def _closure_checksum(size, sha256):
+        if (type(size) is not int or not 1 <= size <= _CLOSURE_RESULT_LIMIT
+                or not isinstance(sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", sha256)):
+            raise Rejected("Invalid worker closure size or digest")
+        return base64.b64encode(bytes.fromhex(sha256)).decode()
+
+    def closure_grant(self, job, attempt, lease, size, sha256, expires_at):
+        checksum = self._closure_checksum(size, sha256)
+        return self._put_grant(f"attempts/{job}/{attempt}/{lease}/closure.export", size, checksum, lease, expires_at)
+
+    def confirm_closure(self, job, attempt, lease, size, sha256):
+        checksum = self._closure_checksum(size, sha256)
+        try:
+            meta = self.client.head_object(
+                Bucket=self.bucket, Key=f"attempts/{job}/{attempt}/{lease}/closure.export", ChecksumMode="ENABLED",
+            )
+        except self.client.exceptions.ClientError as error:
+            if error.response["Error"]["Code"] not in ("NoSuchKey", "NotFound", "404"):
+                raise
+            raise Rejected("The approved closure object does not exist") from None
+        if meta.get("ContentLength") != size or meta.get("ChecksumSHA256") != checksum:
+            raise Rejected("Uploaded closure disagrees with the accepted size or digest")
 
 
 class Coordinator:
@@ -145,10 +211,15 @@ class Coordinator:
         ttl = job["ttl_seconds"]
         manifest_digest = job.get("staging_manifest_sha256")
         worker_plan = job.get("worker_plan")
+        is_closure = job.get("execution_policy") == "shared-closure"
+        if is_closure:
+            closure_plan(job)
+            if manifest_digest is not None:
+                raise Rejected("Closure jobs cannot supply a fixture manifest")
         if manifest_digest is not None and (not isinstance(manifest_digest, str)
                                             or not re.fullmatch(r"[a-f0-9]{64}", manifest_digest)):
             raise Rejected("Invalid staging manifest digest")
-        if worker_plan is not None and (
+        if not is_closure and worker_plan is not None and (
             not isinstance(worker_plan, dict)
             or set(worker_plan) != {"commit", "attribute", "expression_sha256", "store_path"}
             or any(not isinstance(value, str) for value in worker_plan.values())
@@ -160,15 +231,16 @@ class Coordinator:
             or not manifest_digest
         ):
             raise Rejected("Invalid pinned worker plan")
-        if (system not in ("x86_64-linux", "aarch64-linux") or job.get("target") != ".#fixture"
-                or type(ttl) is not int or not 1 <= ttl <= 900):
-            raise Rejected("Shared execution accepts bounded fixture jobs")
+        target = job.get("target")
+        if (system not in ("x86_64-linux", "aarch64-linux") or (not is_closure and target != ".#fixture")
+                or type(ttl) is not int or not 1 <= ttl <= (1800 if is_closure else 900)):
+            raise Rejected("Shared execution accepts bounded fixture or closure jobs")
         deadline = int(datetime.fromisoformat(start).timestamp()) + ttl
         scope = f"{project}/{system}"
         version, row = self.store.get(key)
         if not version:
             self.store.write((key, version, {
-                "scope": scope, "target": ".#fixture", "deadline": deadline,
+                "scope": scope, "target": target, "deadline": deadline,
                 "state": "queued", "attempt": 0, "staging_manifest_sha256": manifest_digest,
             } | ({"worker_plan": worker_plan} if worker_plan is not None else {})))
         elif (row["scope"], row["deadline"], row.get("staging_manifest_sha256"), row.get("worker_plan")) != (
@@ -191,22 +263,28 @@ class Coordinator:
         if row.get("state") != "staged":
             raise Rejected("Execution has no eligible staged result")
         project, system = row["scope"].split("/")
-        return {
+        candidate = {
             "state": "staged", "job": key.removeprefix("job#"), "project": project,
             "system": system, "target": row["target"], "attempt": row["attempt"],
             "result_ref": row["result_ref"],
         } | ({"staging_manifest_sha256": row["staging_manifest_sha256"]}
              if row.get("staging_manifest_sha256") else {})
+        if row.get("result_sha256"):
+            candidate.update({field: row[field] for field in ("worker_plan", "worker_host", "result_sha256", "result_bytes")})
+        return candidate
 
     def mark_published(self, key, receipt):
         version, row = self.store.get(key)
         path = receipt.get("store_path")
-        if (row.get("state") not in ("staged", "published") or not row.get("staging_manifest_sha256")
+        if (row.get("state") not in ("staged", "published")
+                or not (row.get("staging_manifest_sha256") or row.get("result_sha256"))
                 or receipt.get("job") != key.removeprefix("job#")
                 or type(receipt.get("attempt")) is not int or receipt["attempt"] != row["attempt"]
                 or receipt.get("result_ref") != row["result_ref"]
                 or not isinstance(path, str)
-                or not re.fullmatch(rf"/nix/store/{_NAR_ID}-[A-Za-z0-9+._?=-]{{1,211}}", path)):
+                or not re.fullmatch(_STORE_PATH, path)
+                or (row.get("result_sha256") and (path != row["worker_plan"]["store_path"]
+                    or receipt.get("result_sha256") != row["result_sha256"]))):
             raise Rejected("Publication receipt does not match the accepted attempt")
         if row["state"] == "published":
             if row["published_store_path"] != path:
@@ -267,29 +345,35 @@ class Coordinator:
                     {"worker_plan": row["worker_plan"]} if "worker_plan" in row else {}
                 )
 
-    def claim(self, host, token, session, ready):
+    def claim(self, host, token, session, ready, protocol=None, job=None):
         host_key, host_version, worker = self._worker(host, token)
         identifier(session)
         if type(ready) is not bool:
             raise Rejected("Readiness must be boolean")
+        if protocol not in (None, _CLOSURE_PROTOCOL) or (job is not None and not re.fullmatch(r"[a-f0-9]{64}", job)):
+            raise Rejected("Invalid requested job or worker protocol")
         now = int(self.clock())
         if key := worker.get("job"):
             _, row = self.store.get(key)
             if row.get("lease") != worker["lease"]:
                 raise QueueConflict("Worker changed while reading its active assignment")
-            if (row["session"] == session and row["expires"] > now and ready
+            if (row.get("worker_plan", {}).get("protocol") == protocol
+                    and (job is None or key == f"job#{job}") and row["session"] == session and row["expires"] > now and ready
                     and worker["mode"] in ("enabled", "draining")):
                 return self._assignment(key, row)
             return {"state": "cleanup_required", "lease": worker["lease"]}
         if worker["mode"] != "enabled" or not ready:
             return {"state": "idle"}
-        for key in self.store.candidates(worker["scope"], now):
+        candidates = [f"job#{job}"] if job is not None else self.store.candidates(worker["scope"], now)
+        for key in candidates:
             version, row = self.store.get(key)
+            plan = row.get("worker_plan", {})
             if (row.get("state") != "queued" or row["scope"] != worker["scope"]
-                    or row["deadline"] <= now):
+                    or row["deadline"] <= now or plan.get("protocol") != protocol
+                    or (protocol == _CLOSURE_PROTOCOL and host not in plan["trusted_hosts"])):
                 continue
             row.update(state="assigned", session=session, lease=secrets.token_hex(24),
-                       expires=min(row["deadline"], now + 60), attempt=row["attempt"] + 1)
+                       expires=min(row["deadline"], now + 60), attempt=row["attempt"] + 1, worker_host=host)
             worker.update(job=key, lease=row["lease"])
             self.store.write((host_key, host_version, worker), (key, version, row))
             return self._assignment(key, row)
@@ -329,7 +413,20 @@ class Coordinator:
             "staging_manifest_sha256": row["staging_manifest_sha256"],
         }, store_hash, row["expires"])
 
-    def release(self, host, token, lease, session, stopped, result_ref=None):
+    def closure_transfer(self, host, token, lease, session, staging, result=None):
+        _, _, worker = self._worker(host, token)
+        key, _, row = self._active(worker, lease)
+        plan = row.get("worker_plan", {})
+        if (row["session"] != session or row["expires"] - self.clock() < 2
+                or worker["mode"] not in ("enabled", "draining") or plan.get("protocol") != _CLOSURE_PROTOCOL
+                or row.get("worker_host") != host or host not in plan["trusted_hosts"]):
+            raise Rejected("Lease cannot transfer this closure")
+        if result is None:
+            return staging.closure_inputs(plan, row["expires"])
+        return staging.closure_grant(key.removeprefix("job#"), row["attempt"], lease,
+                                     result["size"], result["sha256"], row["expires"])
+
+    def release(self, host, token, lease, session, stopped, result_ref=None, result=None, staging=None):
         host_key, host_version, worker = self._worker(host, token)
         identifier(lease)
         if stopped is not True:
@@ -343,8 +440,18 @@ class Coordinator:
             raise Rejected("Only the owning session can release a live lease")
         state = "failed"
         if live and result_ref is not None:
-            if row.get("staging_manifest_sha256") and result_ref != lease:
+            plan = row.get("worker_plan", {})
+            is_closure = plan.get("protocol") == _CLOSURE_PROTOCOL
+            if (is_closure or row.get("staging_manifest_sha256")) and result_ref != lease:
                 raise Rejected("Result must point to this attempt's staging prefix")
+            if is_closure:
+                if staging is None or not isinstance(result, dict) or row.get("worker_host") != host:
+                    raise Rejected("Closure result requires a staged receipt from the worker")
+                staging.confirm_closure(key.removeprefix("job#"), row["attempt"], lease,
+                                        result["size"], result["sha256"])
+                if row["expires"] <= self.clock():
+                    raise Rejected("Lease expired while confirming the closure")
+                row.update(result_bytes=result["size"], result_sha256=result["sha256"])
             row["result_ref"] = identifier(result_ref)
             state = "staged"
         elif row["deadline"] <= now:
@@ -403,7 +510,8 @@ def worker_http(coordinator, event, staging=None):
     """API Gateway HTTP API v2 adapter. The route and credential source are fixed."""
     route = event.get("routeKey")
     routes = ("POST /enroll", "POST /claim", "POST /renew", "POST /release")
-    if route not in routes and not (route == "POST /upload" and staging is not None):
+    staging_routes = ("POST /upload", "POST /closure-inputs", "POST /closure-result")
+    if route not in routes and not (route in staging_routes and staging is not None):
         return _response(404, {"error": "unknown_route"})
     headers = event.get("headers") or {}
     if headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
@@ -427,17 +535,23 @@ def worker_http(coordinator, event, staging=None):
                 return _response(401, {"error": "worker_credential_required"})
             session = identifier(request["session"])
             if route == "POST /claim":
-                reply = coordinator.claim(host, token, session, ready=request["ready"])
+                reply = coordinator.claim(host, token, session, ready=request["ready"],
+                                          protocol=request.get("protocol"), job=request.get("job"))
             elif route == "POST /renew":
                 reply = coordinator.renew(host, token, identifier(request["lease"]), session)
             elif route == "POST /upload":
                 reply = coordinator.upload_grant(
                     host, token, identifier(request["lease"]), session, request["store_hash"], staging,
                 )
+            elif route in ("POST /closure-inputs", "POST /closure-result"):
+                result = request["result"] if route == "POST /closure-result" else None
+                if route == "POST /closure-result" and not isinstance(result, dict):
+                    raise Rejected("A result receipt is required")
+                reply = coordinator.closure_transfer(host, token, identifier(request["lease"]), session, staging, result)
             else:
                 reply = coordinator.release(host, token, identifier(request["lease"]), session,
                                             stopped=request["stopped"],
-                                            result_ref=request.get("result_ref"))
+                                            result_ref=request.get("result_ref"), result=request.get("result"), staging=staging)
     except Unauthorized:
         return _response(403, {"error": "worker_authentication_failed"})
     except Rejected:

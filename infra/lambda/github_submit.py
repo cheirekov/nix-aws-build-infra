@@ -93,11 +93,50 @@ def stage_hybrid_manifest(execution_arn, recipe, system):
     return hashlib.sha256(manifest).hexdigest()
 
 
+def approved_closure(event, repository_id, workload):
+    policy = json.loads(os.environ.get("HYBRID_CLOSURE_POLICY", "null"))
+    bucket = os.environ.get("HYBRID_STAGING_BUCKET")
+    if not policy or not bucket or event["system"] != "x86_64-linux" or event.get("verification"):
+        raise ValueError("This repository or request has no approved offline closure route")
+    identity = {key: event[key] for key in ("commit", "system", "profile", "attribute")}
+    identity.update(repository_id=repository_id, workload=workload)
+    key = "prepared/{repository_id}/{commit}/{system}/{profile}/{workload}/{attribute}.json".format(**identity)
+    s3 = boto3.client("s3")
+    try:
+        response = s3.get_object(Bucket=bucket, Key=key)
+    except s3.exceptions.ClientError as error:
+        if error.response["Error"]["Code"] not in ("NoSuchKey", "NotFound", "404", "AccessDenied"):
+            raise
+        raise ValueError("No readable evaluator approval for this exact commit and target") from None
+    with response["Body"] as body:
+        data = body.read(8193)
+    if len(data) > 8192:
+        raise ValueError("Evaluator approval exceeds the size limit")
+    approval = json.loads(data)
+    if any(approval.get(key) != value for key, value in identity.items()):
+        raise ValueError("Evaluator approval does not match the request")
+    values = approval["worker_plan"]
+    if (values.get("protocol") != "offline-closure-v1"
+            or identity["commit"] != values.get("commit") or identity["attribute"] != values.get("attribute")
+            or not re.fullmatch(STORE_PATH, values.get("store_path", ""))
+            or any(not re.fullmatch(r"[a-f0-9]{64}", values.get(field, ""))
+                   for field in ("expression_sha256", "input_sha256"))
+            or type(values.get("input_bytes")) is not int or not 1 <= values["input_bytes"] <= 512 * 1024**2):
+        raise ValueError("Invalid evaluator closure plan")
+    fields = ("protocol", "commit", "attribute", "store_path", "expression_sha256", "input_sha256", "input_bytes")
+    return {
+        "target": f".#{identity['attribute']}", "project": policy["project"], "ttl_seconds": policy["ttl_seconds"],
+        "worker_plan": {field: values[field] for field in fields} | {"trusted_hosts": policy["trusted_hosts"]},
+    }
+
+
 def record_submission(table, execution_arn, job):
     database = boto3.client("dynamodb")
     immutable = {
         key: job[key] for key in ("github", "system", "profile", "workload", "execution_policy")
     }
+    if job["execution_policy"] == "shared-closure":
+        immutable["result_path"] = job["worker_plan"]["store_path"]
     key = {"execution_arn": {"S": execution_arn}}
     data = {"S": json.dumps(immutable, sort_keys=True)}
     try:
@@ -123,7 +162,7 @@ def handler(event, _context):
     profile = event["profile"]
     workload = event.get("workload", "throughput")
     policy = event.get("execution_policy", "aws-spot")
-    if policy not in {"aws-spot", "shared-worker"}:
+    if policy not in {"aws-spot", "shared-worker", "shared-closure"}:
         raise ValueError("Unsupported GitHub execution policy")
     run_id = event["run_id"]
     run_attempt = event["run_attempt"]
@@ -147,11 +186,14 @@ def handler(event, _context):
         raise ValueError("invalid GitHub run identity")
 
     recipe = hybrid_plan(event, workload) if policy == "shared-worker" else None
-    if recipe is not None:
+    if policy != "aws-spot":
         verify_hybrid_identity(event, repository, repository_id)
+    closure = approved_closure(event, repository_id, workload) if policy == "shared-closure" else None
     identity = [repository_id, commit, attribute, verification, system, profile, workload]
     if recipe is not None:
         identity += [policy, recipe]
+    elif closure is not None:
+        identity += [policy, closure]
     job_id = "ci-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:40]
     # Include the target so matrix jobs in the same GitHub run stay independent.
     name = f"{job_id}-{run_id}-{run_attempt}"
@@ -182,6 +224,8 @@ def handler(event, _context):
             worker_plan={key: recipe[key] for key in ("commit", "attribute", "expression_sha256", "store_path")},
             staging_manifest_sha256=stage_hybrid_manifest(execution_arn, recipe, system),
         )
+    elif closure is not None:
+        job.update(closure)
     record_submission(os.environ["SUBMISSIONS_TABLE"], execution_arn, job)
     try:
         states.start_execution(stateMachineArn=machine, name=name, input=json.dumps(job))

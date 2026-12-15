@@ -170,7 +170,7 @@ def _publish_verified_store(source, root, paths, cache, secret_key, public_key):
         _verify_cache(cache, paths, public_key, root)
 
 
-def publish_trusted_closure(plan, archive: Path, max_bytes: int, cache: Path, secret_key: Path,
+def publish_trusted_closure(plan, archive: Path, max_bytes: int, cache: Path, secret_key: Path | Callable[[], Path],
                             public_key: str) -> str:
     """Publish a result delivered by an explicitly trusted local executor.
 

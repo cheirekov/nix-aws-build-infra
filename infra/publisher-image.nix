@@ -10,6 +10,7 @@ let
   '';
   app = pkgs.runCommand "nix-worker-publisher-code" { } ''
     mkdir -p "$out/nix_aws"
+    cp ${../nix_aws/worker_bundle.py} "$out/nix_aws/worker_bundle.py"
     cp ${../nix_aws/worker_publish.py} "$out/nix_aws/worker_publish.py"
     cp ${../nix_aws/worker_publisher_lambda.py} "$out/nix_aws/worker_publisher_lambda.py"
   '';

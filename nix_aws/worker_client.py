@@ -48,7 +48,7 @@ class WorkerClient:
         return self.token
 
     def request(self, route: str, **data) -> dict:
-        if route not in ("/enroll", "/claim", "/renew", "/release", "/upload"):
+        if route not in ("/enroll", "/claim", "/renew", "/release", "/upload", "/closure-inputs", "/closure-result"):
             raise ValueError("Unknown worker route")
         headers = {"Content-Type": "application/json"}
         if route != "/enroll":
@@ -80,28 +80,75 @@ class WorkerClient:
         if not re.fullmatch(r"[0123456789abcdfghijklmnpqrsvwxyz]{32}\.nar", nar.name):
             raise ValueError("Staging NAR must be named after its Nix store hash")
         grant = self.request("/upload", lease=lease, store_hash=nar.stem)
-        headers = grant["headers"]
-        url = urlsplit(grant["url"])
-        if (url.scheme != "https" or not url.hostname or url.username is not None
-                or url.fragment or not url.hostname.endswith((".amazonaws.com", ".amazonaws.com.cn"))):
-            raise CoordinatorRefused("Coordinator did not return an S3 HTTPS endpoint")
-        target = url.path + (f"?{url.query}" if url.query else "")
         with nar.open("rb") as source:
-            checksum = base64.b64encode(hashlib.file_digest(source, "sha256").digest()).decode()
+            self._put_artifact(grant, source)
+        return grant["result_ref"]
+
+    def upload_closure(self, lease: str, archive: Path) -> dict:
+        with archive.open("rb") as source:
+            result = {"size": os.fstat(source.fileno()).st_size,
+                      "sha256": hashlib.file_digest(source, "sha256").hexdigest()}
+            grant = self.request("/closure-result", lease=lease, result=result)
+            self._put_artifact(grant, source, result["sha256"])
+        return {"result_ref": grant["result_ref"], "result": result}
+
+    def _put_artifact(self, grant, source, sha256=None):
+        headers = grant["headers"]
+        connection, target = self._s3_connection(grant["url"])
+        try:
+            digest = bytes.fromhex(sha256) if sha256 else hashlib.file_digest(source, "sha256").digest()
+            checksum = base64.b64encode(digest).decode()
             if (checksum != headers["x-amz-checksum-sha256"]
                     or os.fstat(source.fileno()).st_size != int(headers["Content-Length"])
                     or headers["If-None-Match"] != "*"):
-                raise CoordinatorRefused("Local NAR does not match the upload grant")
+                raise CoordinatorRefused("Local result does not match the upload grant")
             source.seek(0)
-            connection = http.client.HTTPSConnection(url.hostname, url.port, context=self.context, timeout=10)
+            connection.request("PUT", target, body=source, headers=headers)
+            with connection.getresponse() as reply:
+                if reply.status not in (200, 412):
+                    raise OSError(f"Staging upload returned HTTP {reply.status}")
+        finally:
+            connection.close()
+
+    def _s3_connection(self, grant_url):
+        url = urlsplit(grant_url)
+        if (url.scheme != "https" or not url.hostname or url.username is not None
+                or url.port not in (None, 443) or url.fragment
+                or not url.hostname.endswith((".amazonaws.com", ".amazonaws.com.cn"))):
+            raise CoordinatorRefused("Coordinator did not return an S3 HTTPS endpoint")
+        target = url.path + (f"?{url.query}" if url.query else "")
+        return http.client.HTTPSConnection(url.hostname, context=self.context, timeout=10), target
+
+    def download_closure_inputs(self, lease, plan, control, heartbeat):
+        for field, filename, sha256, limit, exact in (
+            ("plan", "plan.json", plan["expression_sha256"], 8192, False),
+            ("inputs", "inputs.export", plan["input_sha256"], plan["input_bytes"], True),
+        ):
+            heartbeat()
+            grant = self.request("/closure-inputs", lease=lease)
+            connection, target = self._s3_connection(grant[field])
             try:
-                connection.request("PUT", target, body=source, headers=headers)
-                with connection.getresponse() as reply:
-                    if reply.status not in (200, 412):
-                        raise OSError(f"Staging upload returned HTTP {reply.status}")
+                connection.request("GET", target)
+                with connection.getresponse() as reply, tempfile.NamedTemporaryFile(dir=control) as file:
+                    length = int(reply.getheader("Content-Length", "0"))
+                    if reply.status != 200 or not 1 <= length <= limit or (exact and length != limit):
+                        raise CoordinatorRefused("Input transfer disagrees with the approved length")
+                    digest = hashlib.sha256()
+                    remaining = length
+                    while remaining:
+                        heartbeat()
+                        chunk = reply.read(min(remaining, 2**20))
+                        if not chunk:
+                            raise OSError("Input transfer ended early")
+                        digest.update(chunk)
+                        file.write(chunk)
+                        remaining -= len(chunk)
+                    if digest.hexdigest() != sha256:
+                        raise CoordinatorRefused("Input transfer disagrees with the approved digest")
+                    file.flush()
+                    os.link(file.name, control / filename)
             finally:
                 connection.close()
-        return grant["result_ref"]
 
 
 def enroll_worker(endpoint: str, host: str, credential: Path, invitation: str) -> dict:
@@ -129,19 +176,22 @@ def enroll_worker(endpoint: str, host: str, credential: Path, invitation: str) -
 def run_contained_lease(client: WorkerClient, job: str, control: Path, nar: Path,
                         *, wait_seconds: float, worker_plan: dict | None = None) -> dict:
     """Keep the coordinator connection outside the network-isolated build container."""
-    if not re.fullmatch(r"[a-f0-9]{64}", job) or not 1 <= wait_seconds <= 900:
+    protocol = (worker_plan or {}).get("protocol")
+    is_closure = protocol == "offline-closure-v1"
+    if not re.fullmatch(r"[a-f0-9]{64}", job) or not 1 <= wait_seconds <= (1800 if is_closure else 900):
         raise ValueError("Invalid job identity or wait time")
     expiry = control / "lease-deadline"
     completed = control / "completed"
     stop_at = time.monotonic() + wait_seconds
     with (control / ".worker.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if any(os.path.lexists(path) for path in (expiry, completed, nar)):
+        if any(os.path.lexists(path) for path in (expiry, completed, nar, control / "plan.json", control / "inputs.export")):
             raise ValueError("The contained worker needs a fresh attempt workspace")
         while time.monotonic() < stop_at:
             started = time.monotonic()
             try:
-                grant = client.request("/claim", ready=True)
+                request = {"protocol": protocol, "job": job} if is_closure else {}
+                grant = client.request("/claim", ready=True, **request)
             except (OSError, http.client.HTTPException):
                 time.sleep(2)
                 continue
@@ -164,17 +214,35 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
         _confirm_stop(client, release)
         raise CoordinatorRefused("The coordinator assigned a different worker plan")
 
+    is_closure = (worker_plan or {}).get("protocol") == "offline-closure-v1"
+    ready = False
+
     def renew_time(reply, request_started):
         ttl = reply["valid_for_seconds"]
         if type(ttl) is not int or not 1 < ttl <= 60:
             raise CoordinatorRefused("Invalid contained worker lease window")
         until = min(stop_at, request_started + ttl - 1)
-        _write_deadline(expiry, until)
+        if ready:
+            _write_deadline(expiry, until)
         return until, request_started + (ttl - 1) / 2
+
+    def heartbeat():
+        nonlocal until, renew_at
+        began = time.monotonic()
+        if began >= until:
+            raise CoordinatorRefused("Contained worker lease expired")
+        if began >= renew_at:
+            until, renew_at = renew_time(client.request("/renew", lease=lease), began)
 
     try:
         until, renew_at = renew_time(grant, started)
-    except (OSError, CoordinatorRefused):
+        if is_closure:
+            client.download_closure_inputs(lease, worker_plan, expiry.parent, heartbeat)
+            heartbeat()
+        _write_deadline(expiry, until)
+        ready = True
+    except (OSError, ValueError, KeyError, http.client.HTTPException):
+        # The supervisor starts only after this broker writes lease-deadline.
         _confirm_stop(client, release)
         raise
     # Keep the lease current until the supervisor has stopped the build
@@ -202,10 +270,20 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
         until = 0
     try:
         if completed.read_text().strip() == "success" and time.monotonic() < until:
-            release["result_ref"] = client.upload_nar(lease, nar)
+            if is_closure:
+                heartbeat()
+                release.update(client.upload_closure(lease, nar))
+            else:
+                release["result_ref"] = client.upload_nar(lease, nar)
     finally:
         _write_deadline(expiry, 0)
-        released = _confirm_stop(client, release)
+        try:
+            released = _confirm_stop(client, release)
+        except CoordinatorRefused:
+            if is_closure and "result" in release:
+                # Cleanup is already confirmed. A rejected upload may not pin the worker slot.
+                _confirm_stop(client, {"lease": lease, "stopped": True})
+            raise
     return {"job": job, "state": released["state"]}
 
 

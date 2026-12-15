@@ -76,7 +76,7 @@ resource "aws_s3_bucket_policy" "shared_worker_staging" {
         Effect    = "Deny"
         Principal = "*"
         Action    = "s3:PutObject"
-        Resource  = "${aws_s3_bucket.shared_worker_staging[0].arn}/attempts/*"
+        Resource  = [for prefix in ["attempts", "prepared", "closure-inputs"] : "${aws_s3_bucket.shared_worker_staging[0].arn}/${prefix}/*"]
         Condition = { StringNotEquals = { "s3:if-none-match" = "*" } }
       },
     ]
@@ -90,7 +90,7 @@ resource "aws_iam_role_policy" "shared_worker_staging" {
   role  = aws_iam_role.shared_workers[0].id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    Statement = concat([
       {
         Effect   = "Allow"
         Action   = ["s3:GetObject"]
@@ -101,7 +101,14 @@ resource "aws_iam_role_policy" "shared_worker_staging" {
         Action   = ["s3:PutObject"]
         Resource = "${aws_s3_bucket.shared_worker_staging[0].arn}/attempts/*"
       },
-    ]
+      ], local.github_closure_enabled ? [{
+        Effect = "Allow"
+        Action = ["s3:GetObject"]
+        Resource = [
+          "${aws_s3_bucket.shared_worker_staging[0].arn}/closure-inputs/*",
+          "${aws_s3_bucket.shared_worker_staging[0].arn}/attempts/*/closure.export",
+        ]
+    }] : [])
   })
 }
 

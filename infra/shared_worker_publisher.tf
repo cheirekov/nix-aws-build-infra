@@ -45,10 +45,10 @@ resource "aws_iam_role_policy" "shared_worker_publisher" {
       {
         Effect = "Allow"
         Action = ["s3:GetObject"]
-        Resource = [
+        Resource = concat([
           "${aws_s3_bucket.shared_worker_staging[0].arn}/manifests/*",
           "${aws_s3_bucket.shared_worker_staging[0].arn}/attempts/*",
-        ]
+        ], local.github_closure_enabled ? ["${aws_s3_bucket.shared_worker_staging[0].arn}/closure-inputs/*.json"] : [])
       },
       {
         Effect = "Allow"
@@ -84,6 +84,13 @@ resource "aws_lambda_function" "shared_worker_publisher" {
   memory_size   = 1024
   timeout       = 120
 
+  dynamic "ephemeral_storage" {
+    for_each = local.github_closure_enabled ? [1] : []
+    content {
+      size = 2048
+    }
+  }
+
   environment {
     variables = {
       STAGING_BUCKET       = aws_s3_bucket.shared_worker_staging[0].bucket
@@ -110,6 +117,32 @@ resource "aws_lambda_function" "shared_worker_publisher" {
 
 locals {
   shared_published_next = local.github_jobs_enabled ? "SharedPublishedChoice" : "SharedPublished"
+  shared_closure_cache_states = { for name, state in {
+    SharedProbeClosureCache = {
+      Type     = "Task"
+      Resource = one(aws_lambda_function.shared_worker_publisher[*].arn)
+      Parameters = {
+        action         = "probe_closure_cache"
+        "store_path.$" = "$.worker_plan.store_path"
+      }
+      ResultPath = "$.shared_worker"
+      Retry      = local.job_task_retry
+      Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.shared_cache_error", Next = "SharedEnqueue" }]
+      Next       = "SharedClosureCacheChoice"
+    }
+    SharedClosureCacheChoice = {
+      Type = "Choice"
+      Choices = [{
+        And = [
+          { Variable = "$.shared_worker.state", StringEquals = "published" },
+          { Variable = "$.shared_worker.store_path", IsPresent = true },
+          { Variable = "$.shared_worker.store_path", StringEqualsPath = "$.worker_plan.store_path" },
+        ]
+        Next = "SharedPublishedChoice"
+      }]
+      Default = "SharedEnqueue"
+    }
+  } : name => state if local.github_closure_enabled }
   shared_publication_states = { for name, state in {
     SharedCandidate = {
       Type     = "Task"
@@ -165,14 +198,15 @@ locals {
       Type     = "Task"
       Resource = one(aws_lambda_function.github_report[*].arn)
       Parameters = {
-        "github.$"       = "$.github"
-        "system.$"       = "$.system"
-        "profile.$"      = "$.profile"
-        "workload.$"     = "$.workload"
-        "result_path.$"  = "$.shared_worker.store_path"
-        state            = "completed"
-        deduplicated     = false
-        execution_policy = "shared-worker"
+        "github.$"           = "$.github"
+        "system.$"           = "$.system"
+        "profile.$"          = "$.profile"
+        "workload.$"         = "$.workload"
+        "result_path.$"      = "$.shared_worker.store_path"
+        "shared_attempt.$"   = "$.shared_worker.attempt"
+        state                = "completed"
+        deduplicated         = false
+        "execution_policy.$" = "$.execution_policy"
         github_authorization = {
           "execution_arn.$" = "$$.Execution.Id"
         }

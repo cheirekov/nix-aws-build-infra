@@ -1,5 +1,6 @@
 """Prepare immutable input closures for the offline worker."""
 
+import base64
 import hashlib
 import json
 import os
@@ -131,3 +132,61 @@ def prepare_input_disk(plan: dict, archive: Path, disk: Path) -> None:
             if (size, digest) != (plan["input_bytes"], plan["input_sha256"]):
                 raise ValueError("Input archive disagrees with the approved digest or length")
             out.write(bytes(-size % 512))
+
+
+def stage_approved_inputs(bundle: Path, repository_id: str, profile: str, workload: str,
+                          bucket: str, account: str, region: str) -> str:
+    """Publish the evaluator's immutable approval after both input objects are present."""
+    if (not re.fullmatch(r"[1-9][0-9]{0,19}", repository_id) or not re.fullmatch(r"[0-9]{12}", account)
+            or profile not in ("standard", "large") or workload not in ("throughput", "memory-heavy")
+            or (workload == "memory-heavy" and profile != "large") or not bucket):
+        raise ValueError("Invalid approval authority, repository, or worker profile")
+    aws = ("aws", "--region", region, "--no-cli-pager", "--output", "json")
+    identity = json.loads("\n".join(nix_lines(*aws, "sts", "get-caller-identity")))
+    if identity["Account"] != account:
+        raise ValueError("Evaluator credentials do not belong to the approved AWS account")
+
+    plan_file = bundle / "plan.json"
+    with plan_file.open("rb") as file:
+        raw = file.read(8193)
+    if not 1 <= len(raw) <= 8192:
+        raise ValueError("Offline closure plan exceeds the staging limit")
+    plan = json.loads(raw)
+    validate_plan(plan)
+    if plan["system"] != "x86_64-linux" or plan["input_bytes"] > 512 * 1024**2:
+        raise ValueError("The staged route requires an x86_64 plan with at most 512 MiB of inputs")
+    expression = hashlib.sha256(raw).hexdigest()
+    fields = ("protocol", "commit", "attribute", "store_path", "input_sha256", "input_bytes")
+    approval = {field: plan[field] for field in ("commit", "system", "attribute")}
+    approval.update(repository_id=repository_id, profile=profile, workload=workload,
+                    worker_plan={field: plan[field] for field in fields} | {"expression_sha256": expression})
+    key = "prepared/{repository_id}/{commit}/{system}/{profile}/{workload}/{attribute}.json".format(**approval)
+
+    def put(path, object_key, size, digest):
+        checksum = base64.b64encode(bytes.fromhex(digest)).decode()
+        target = ("--bucket", bucket, "--expected-bucket-owner", account, "--key", object_key)
+        request = subprocess.run(
+            [*aws, "s3api", "put-object", *target, "--body", str(path), "--content-length", str(size),
+             "--checksum-sha256", checksum, "--if-none-match", "*"],
+            capture_output=True, text=True, timeout=600, check=False,
+        )
+        if request.returncode:
+            # A replay is valid only when S3 confirms that the immutable bytes match.
+            head = subprocess.run([*aws, "s3api", "head-object", *target, "--checksum-mode", "ENABLED"],
+                                  capture_output=True, text=True, timeout=30, check=False)
+            if head.returncode:
+                raise ValueError(f"Evaluator staging failed for {object_key}: {request.stderr.strip()}")
+            observed = json.loads(head.stdout)
+            if observed.get("ChecksumSHA256") != checksum or observed.get("ContentLength") != size:
+                raise ValueError(f"Evaluator staging conflicts with existing bytes at {object_key}")
+
+    with tempfile.TemporaryDirectory(prefix="nix-evaluator-approval-") as temporary:
+        plan_snapshot = Path(temporary) / "plan.json"
+        plan_snapshot.write_bytes(raw)
+        approval_file = Path(temporary) / "approval.json"
+        data = (json.dumps(approval, sort_keys=True) + "\n").encode()
+        approval_file.write_bytes(data)
+        put(bundle / "inputs.export", f"closure-inputs/{plan['input_sha256']}.export", plan["input_bytes"], plan["input_sha256"])
+        put(plan_snapshot, f"closure-inputs/{expression}.json", len(raw), expression)
+        put(approval_file, key, len(data), hashlib.sha256(data).hexdigest())
+    return key

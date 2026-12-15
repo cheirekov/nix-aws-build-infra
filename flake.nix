@@ -125,6 +125,7 @@
         in {
           fixture = pkgs.callPackage ./tests/fixture/package.nix { };
           hybrid-fixture = hybridFixture.package;
+          hybrid-closure = hybridFixture.closure;
           hybrid-fixture-request = hybridFixture.request;
           cli-unit = self.packages.${system}.nix-aws;
         });

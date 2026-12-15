@@ -185,3 +185,30 @@ run "shared_result_can_report_to_github_without_entering_spot_path" {
     error_message = "The shared-worker branch must report verified results and failure status while keeping the original GitHub context."
   }
 }
+
+run "offline_closure_checks_cache_before_queueing" {
+  command = plan
+  variables {
+    enable_shared_worker_fixture  = true
+    enable_shared_worker_staging  = true
+    local_cache_public_key        = "publisher:AAAA"
+    shared_worker_publisher_image = "123456789012.dkr.ecr.eu-central-1.amazonaws.com/nix-publisher@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    github_checks_app_id          = "12345"
+    github_checks_key_secret_arn  = "arn:aws:secretsmanager:eu-central-1:123456789012:secret:fixture"
+    github_closure_projects = {
+      nix-aws-build-infra = { project = "fixture", trusted_hosts = ["worker-a"], ttl_seconds = 900 }
+    }
+  }
+  assert {
+    condition = (
+      one([for choice in jsondecode(aws_sfn_state_machine.build.definition).States.ExecutionPolicy.Choices : choice.Next if try(choice.StringEquals, "") == "shared-closure"]) == "SharedProbeClosureCache" &&
+      local.shared_closure_cache_states.SharedClosureCacheChoice.Choices[0].Next == "SharedPublishedChoice" &&
+      local.shared_closure_cache_states.SharedClosureCacheChoice.Default == "SharedEnqueue" &&
+      local.shared_publication_states.SharedReportPublished.Parameters["execution_policy.$"] == "$.execution_policy" &&
+      aws_apigatewayv2_route.shared_workers["closure-inputs"].route_key == "POST /closure-inputs" &&
+      aws_apigatewayv2_route.shared_workers["closure-result"].route_key == "POST /closure-result" &&
+      aws_lambda_function.shared_worker_publisher[0].ephemeral_storage[0].size == 2048
+    )
+    error_message = "An approved closure must verify the cache before queueing, report on GitHub, and have bounded transfer and publisher resources."
+  }
+}

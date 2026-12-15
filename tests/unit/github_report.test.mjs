@@ -18,6 +18,9 @@ test("shared result must match the authenticated submission", () => {
   assert.throws(() => checkSubmission(job, undefined), /authenticated GitHub submission/);
   assert.throws(() => checkSubmission({ ...job, execution_policy: "aws-spot" }, saved));
   assert.throws(() => checkSubmission({ ...job, github: { ...job.github, commit: "b".repeat(40) } }, saved));
+  const closure = { ...job, execution_policy: "shared-closure", state: "completed", result_path: "/nix/store/result" };
+  assert.doesNotThrow(() => checkSubmission(closure, JSON.stringify(closure)));
+  assert.throws(() => checkSubmission({ ...closure, result_path: "/nix/store/another" }, JSON.stringify(closure)), /evaluator approval/);
 });
 
 test("reports the exact SHA and updates the same Check on delivery retry", async (t) => {
@@ -56,4 +59,7 @@ test("reports the exact SHA and updates the same Check on delivery retry", async
   assert.ok(!JSON.stringify(writes).includes("private log"));
   assert.equal(writes[1].method, "PATCH");
   assert.ok(writes[1].url.endsWith("/13"));
+  await publish({ github, execution_policy: "shared-closure", state: "completed",
+    shared_attempt: 0, result_path: "/nix/store/result" }, "42", privateKey);
+  assert.equal(writes[2].payload.output.summary, "Reused signed result /nix/store/result");
 });

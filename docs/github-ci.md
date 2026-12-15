@@ -121,9 +121,47 @@ verify that the Check reports the signed store path and that a fresh store can
 substitute it. Existing Spot fixture inputs retain their behavior.
 
 The pinned pilot handles one small result with no runtime references. The
-worker runs without guest networking. Source and dependency staging for
-arbitrary closures, verification scripts on the hybrid route and automatic
-reuse before worker admission remain separate implementation work.
+worker runs without guest networking.
+
+### Evaluator-approved offline closures
+
+The optional `shared-closure` policy accepts a prepared public Git repository
+target. In `github_closure_projects`, configure the caller's project, trusted
+worker IDs and bounded job lifetime. The worker must be enrolled in the same
+project and architecture. The initial limits are x86_64, one static `out`,
+512 MiB of staged inputs, 128 MiB of exported result, and at most 30 minutes.
+Hybrid jobs run offline. This policy accepts an empty `verification_script`.
+
+The trusted evaluator uses `nix-aws worker prepare-offline` for the exact commit
+and flake attribute. With authorized AWS credentials, `nix-aws worker
+stage-offline` writes to the private staging bucket. It verifies the AWS account
+and uses conditional, checksum-bound writes. The evaluator's credentials need
+`s3:PutObject` and `s3:GetObject` on `closure-inputs/*` and its own
+`prepared/REPOSITORY_ID/*` prefix. The GitHub execution role needs no direct S3
+access. It submits only the commit, target, resource profile and OIDC proof.
+The submission Lambda reads the approval from the repository's configured
+prefix and selects trusted hosts from the deployment configuration.
+
+```bash
+nix-aws worker prepare-offline --repository "$REPO_CHECKOUT" --commit "$SHA" \
+  --attribute "$ATTRIBUTE" --system x86_64-linux --destination "$BUNDLE"
+nix-aws worker stage-offline --bundle "$BUNDLE" --repository-id "$REPOSITORY_ID" \
+  --bucket "$PRIVATE_STAGING_BUCKET" --account "$AWS_ACCOUNT" --aws-region eu-central-1
+```
+
+The reusable workflow submits with `execution_policy: shared-closure`. Step
+Functions checks the signed cache before it can enqueue a worker. A verified
+hit reports **Signed closure verified in cache**. An unverified cache response
+may proceed to the approved worker route. The route has no transition to EC2.
+Only the trusted worker holding the active lease receives transfer grants. The
+publisher signs after rechecking the accepted attempt and staged bytes, then
+verifies delivery from the project cache before reporting success.
+
+Deploy the updated publisher image and the infrastructure plan together. This
+path remains opt-in. The initial worker validation uses a supervised contained
+lease on the enrolled host. Automated worker pickup, source inputs unavailable
+in the evaluator's store, large results and hybrid verification scripts require
+separate implementation or validation before workloads depend on them.
 
 The reusable workflow supports GitHub.com public flake repositories, trusted
 `workflow_dispatch` and `push` events, and single-result targets. Private source

@@ -1,5 +1,6 @@
 """Exercise the coordinator against a local transactional DynamoDB double."""
 
+import base64
 import hashlib
 import json
 import shutil
@@ -13,6 +14,7 @@ from importlib import import_module
 from io import BytesIO
 from threading import Barrier, Lock, Thread
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -107,6 +109,54 @@ def enroll(coordinator, host="host-a", project="demo", system="x86_64-linux"):
     token = coordinator.enroll(host, invite)["token"]
     coordinator.set_mode(host, "enabled", project)
     return token
+
+
+def test_closure_only_authorizes_the_right_worker_attempt_and_immutable_result(queue):
+    _, clock, coordinator = queue
+    plan = {"protocol": "offline-closure-v1", "commit": "a" * 40, "attribute": "packages.x86_64-linux.report",
+            "expression_sha256": "b" * 64, "input_sha256": "c" * 64, "input_bytes": 159,
+            "store_path": f"/nix/store/{'a' * 32}-report", "trusted_hosts": ["host-a"]}
+    job = shared_workers.digest("execution-1")
+    launch(coordinator, clock[0], execution_policy="shared-closure", worker_plan=plan,
+           target=f".#{plan['attribute']}", commit=plan["commit"])
+    worker = enroll(coordinator)
+    other = enroll(coordinator, "other-host")
+    assert coordinator.claim("host-a", worker, "fixture-session", True) == {"state": "idle"}
+    assert coordinator.claim("other-host", other, "outside", True, plan["protocol"], job) == {"state": "idle"}
+    grant = coordinator.claim("host-a", worker, "session", True, plan["protocol"], job)
+    lease = grant["lease"]
+    s3 = Mock()
+    s3.generate_presigned_url.return_value = "https://stage.s3.eu-central-1.amazonaws.com/token"
+    staging = shared_workers.S3Staging(s3, "stage", clock=lambda: clock[0])
+    with pytest.raises(Rejected, match="cannot transfer"):
+        coordinator.closure_transfer("host-a", worker, lease, "another-session", staging)
+    coordinator.closure_transfer("host-a", worker, lease, "session", staging)
+    assert [call.kwargs["Params"]["Key"] for call in s3.generate_presigned_url.call_args_list] == [
+        f"closure-inputs/{plan['input_sha256']}.export", f"closure-inputs/{plan['expression_sha256']}.json",
+    ]
+    result = {"size": 312, "sha256": "d" * 64}
+    checksum = base64.b64encode(bytes.fromhex(result["sha256"])).decode()
+    upload = coordinator.closure_transfer("host-a", worker, lease, "session", staging, result)
+    key = f"attempts/{job}/1/{lease}/closure.export"
+    assert upload["result_ref"] == lease
+    assert s3.generate_presigned_url.call_args.kwargs["Params"] == {
+        "Bucket": "stage", "Key": key, "ChecksumSHA256": checksum, "ContentLength": 312, "IfNoneMatch": "*",
+    }
+    s3.head_object.return_value = {"ContentLength": 311, "ChecksumSHA256": checksum}
+    with pytest.raises(Rejected, match="disagrees"):
+        coordinator.release("host-a", worker, lease, "session", True, lease, result, staging)
+    assert status(coordinator)["state"] == "assigned"
+    s3.head_object.return_value["ContentLength"] = 312
+    assert coordinator.release("host-a", worker, lease, "session", True, lease, result, staging) == {"state": "staged"}
+    assert coordinator.release("host-a", worker, lease, "session", True, lease, result, staging) == {"state": "staged"}
+    candidate = coordinator.publication_candidate(f"job#{job}")
+    assert candidate["worker_host"] == "host-a" and candidate["worker_plan"] == plan
+    receipt = {"job": job, "attempt": 1, "result_ref": lease, "store_path": plan["store_path"],
+               "result_sha256": result["sha256"]}
+    with pytest.raises(Rejected, match="accepted attempt"):
+        coordinator.mark_published(f"job#{job}", receipt | {"result_sha256": "e" * 64})
+    assert coordinator.mark_published(f"job#{job}", receipt)["state"] == "published"
+    assert coordinator.store.get("host#host-a")[1].get("lease") is None
 
 
 def test_staging_and_execution_identity(queue):

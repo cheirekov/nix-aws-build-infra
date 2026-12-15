@@ -1,9 +1,10 @@
+import hashlib
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
-from nix_aws.worker_client import CoordinatorRefused, run_contained_lease
+from nix_aws.worker_client import CoordinatorRefused, WorkerClient, run_contained_lease
 
 
 def test_contained_worker_renews_until_vm_exit_and_uploads(tmp_path, monkeypatch):
@@ -73,3 +74,46 @@ def test_wrong_recipe_cannot_create_a_local_lease(tmp_path):
     assert not (tmp_path / "lease-deadline").exists()
     client.request.assert_called_with("/release", lease="lease-1", stopped=True)
     client.upload_nar.assert_not_called()
+
+
+def test_closure_download_verification_precedes_guest_start_and_releases_on_failure(tmp_path):
+    client = Mock()
+    job = "a" * 64
+    plan = {"protocol": "offline-closure-v1"}
+    client.request.side_effect = [
+        {"state": "assigned", "job": job, "lease": "lease-1", "valid_for_seconds": 60, "worker_plan": plan},
+        {"state": "queued"},
+    ]
+
+    def reject_corrupt_input(*args):
+        assert not (tmp_path / "lease-deadline").exists()
+        raise CoordinatorRefused("Approved input digest differs")
+
+    client.download_closure_inputs.side_effect = reject_corrupt_input
+    with pytest.raises(CoordinatorRefused, match="digest differs"):
+        run_contained_lease(client, job, tmp_path, tmp_path / "closure.export", wait_seconds=5, worker_plan=plan)
+    assert client.request.call_args_list == [
+        call("/claim", ready=True, protocol="offline-closure-v1", job=job),
+        call("/release", lease="lease-1", stopped=True),
+    ]
+    assert not (tmp_path / "lease-deadline").exists()
+
+
+def test_worker_download_checks_plan_and_archive_digests(tmp_path, monkeypatch):
+    client = WorkerClient("test-worker", None, 443, None)
+    plan = b"{}\n"
+    inputs = b"packed inputs"
+    approved = {"expression_sha256": hashlib.sha256(plan).hexdigest(), "input_bytes": len(inputs),
+                "input_sha256": hashlib.sha256(inputs).hexdigest()}
+    reply = Mock(status=200)
+    reply.getheader.side_effect = [str(len(plan)), str(len(inputs))]
+    reply.read.side_effect = [plan, b"other archive"]
+    connection = MagicMock()
+    connection.getresponse.return_value.__enter__.return_value = reply
+    monkeypatch.setattr(client, "_s3_connection", Mock(return_value=(connection, "/file")))
+    monkeypatch.setattr(client, "request", Mock(return_value={"plan": "plan-url", "inputs": "inputs-url"}))
+    with pytest.raises(CoordinatorRefused, match="approved digest"):
+        client.download_closure_inputs("lease", approved, tmp_path, Mock())
+    assert (tmp_path / "plan.json").read_bytes() == plan
+    assert not (tmp_path / "inputs.export").exists()
+    assert not (tmp_path / "lease-deadline").exists()

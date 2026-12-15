@@ -28,10 +28,30 @@ variable "github_hybrid_recipes" {
   default = {}
 }
 
+variable "github_closure_projects" {
+  description = "Repositories allowed to submit an evaluator-approved offline closure to explicitly trusted workers."
+  type = map(object({
+    project       = string
+    trusted_hosts = set(string)
+    ttl_seconds   = optional(number, 900)
+  }))
+  default = {}
+  validation {
+    condition = alltrue([for policy in values(var.github_closure_projects) :
+      can(regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$", policy.project)) &&
+      length(policy.trusted_hosts) >= 1 && length(policy.trusted_hosts) <= 16 &&
+      alltrue([for host in policy.trusted_hosts : can(regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$", host))]) &&
+      policy.ttl_seconds == floor(policy.ttl_seconds) && policy.ttl_seconds >= 1 && policy.ttl_seconds <= 1800
+    ])
+    error_message = "An offline closure project needs explicit trusted hosts and a deadline of at most 1800 seconds."
+  }
+}
+
 locals {
-  github_jobs_enabled   = var.github_checks_app_id != "" && var.github_checks_key_secret_arn != ""
-  github_job_repos      = local.github_jobs_enabled ? var.allowed_repositories : {}
-  github_hybrid_enabled = local.github_jobs_enabled && local.shared_worker_publish && length(var.github_hybrid_recipes) > 0
+  github_jobs_enabled    = var.github_checks_app_id != "" && var.github_checks_key_secret_arn != ""
+  github_job_repos       = local.github_jobs_enabled ? var.allowed_repositories : {}
+  github_hybrid_enabled  = local.github_jobs_enabled && local.shared_worker_publish && length(var.github_hybrid_recipes) > 0
+  github_closure_enabled = local.github_jobs_enabled && local.shared_worker_publish && length(var.github_closure_projects) > 0
   github_job_artifacts = local.github_jobs_enabled ? {
     submit = "github_submit.py"
     report = "github_report.mjs"
@@ -96,6 +116,10 @@ resource "aws_iam_role_policy" "github_jobs" {
       Effect   = "Allow"
       Action   = ["s3:PutObject"]
       Resource = "${one(aws_s3_bucket.shared_worker_staging[*].arn)}/manifests/*"
+      }] : [], each.key == "submit" && local.github_closure_enabled ? [{
+      Effect   = "Allow"
+      Action   = ["s3:GetObject"]
+      Resource = "${one(aws_s3_bucket.shared_worker_staging[*].arn)}/prepared/*"
     }] : [])
   })
 }
@@ -117,7 +141,8 @@ resource "aws_lambda_function" "github_submit" {
       BUILD_STATE_MACHINE_ARN = aws_sfn_state_machine.build.arn
       SUBMISSIONS_TABLE       = aws_dynamodb_table.github_submissions[0].name
       HYBRID_RECIPE           = jsonencode(try(var.github_hybrid_recipes[each.key], null))
-      HYBRID_STAGING_BUCKET   = local.github_hybrid_enabled ? aws_s3_bucket.shared_worker_staging[0].bucket : ""
+      HYBRID_CLOSURE_POLICY   = jsonencode(try(var.github_closure_projects[each.key], null))
+      HYBRID_STAGING_BUCKET   = local.github_hybrid_enabled || local.github_closure_enabled ? aws_s3_bucket.shared_worker_staging[0].bucket : ""
       GITHUB_PROOF_ROLE_ARN   = aws_iam_role.github_submit[each.key].arn
     }
   }
@@ -125,6 +150,10 @@ resource "aws_lambda_function" "github_submit" {
     precondition {
       condition     = length(var.github_hybrid_recipes) == 0 || (local.github_hybrid_enabled && alltrue([for repo in keys(var.github_hybrid_recipes) : contains(keys(local.github_job_repos), repo)]))
       error_message = "Hybrid GitHub recipes require the signed shared-worker route and repositories on the GitHub allowlist."
+    }
+    precondition {
+      condition     = length(var.github_closure_projects) == 0 || (local.github_closure_enabled && alltrue([for repo in keys(var.github_closure_projects) : contains(keys(local.github_job_repos), repo)]))
+      error_message = "GitHub offline closure projects require the signed publisher and repositories on the GitHub allowlist."
     }
   }
 }

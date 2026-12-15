@@ -4,6 +4,7 @@ import importlib.util
 import json
 import sys
 import types
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -110,6 +111,41 @@ def test_hybrid_submits_only_pinned_recipe_and_exact_manifest(submit, monkeypatc
     assert payload["worker_plan"]["expression_sha256"] == recipe["expression_sha256"]
     assert "github_proof" not in payload
     assert client.assume_role_with_web_identity.call_args.kwargs["WebIdentityToken"] == expected["github_proof"]
+
+
+def test_closure_submission_accepts_only_the_evaluators_plan_and_deployment_hosts(submit, monkeypatch):
+    handler, client = submit
+    identity = {"commit": "a" * 40, "system": "x86_64-linux", "profile": "standard",
+                "attribute": "packages.x86_64-linux.report", "repository_id": "123", "workload": "throughput"}
+    plan = {"protocol": "offline-closure-v1", "commit": identity["commit"], "attribute": identity["attribute"],
+            "input_bytes": 503, "input_sha256": "b" * 64, "expression_sha256": "c" * 64,
+            "store_path": f"/nix/store/{'a' * 32}-report", "trusted_hosts": ["outside-policy"]}
+    approval = identity | {"worker_plan": plan}
+    claims = {"iss": "https://token.actions.githubusercontent.com", "aud": "sts.amazonaws.com",
+              "repository": "owner/allowed", "repository_id": "123", "sha": identity["commit"],
+              "run_id": "456", "run_attempt": "1", "event_name": "workflow_dispatch", "sub": "protected"}
+    proof = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    request = _request(**identity, verification="", execution_policy="shared-closure", github_proof=f"a.{proof}.b",
+                       worker_plan={"store_path": "/tmp/forged"})
+    monkeypatch.setenv("HYBRID_CLOSURE_POLICY", json.dumps({"project": "trusted", "trusted_hosts": ["worker-a"],
+                                                        "ttl_seconds": 900}))
+    monkeypatch.setenv("HYBRID_STAGING_BUCKET", "stage")
+    monkeypatch.setenv("GITHUB_PROOF_ROLE_ARN", "test-role")
+    client.assume_role_with_web_identity.return_value = {"SubjectFromWebIdentityToken": "protected"}
+    client.get_object.side_effect = lambda **_: {"Body": BytesIO(json.dumps(approval).encode())}
+
+    with pytest.raises(ValueError, match="does not match"):
+        handler(request | {"attribute": "different"}, None)
+    client.start_execution.assert_not_called()
+    handler(request, None)
+    client.get_object.assert_called_with(
+        Bucket="stage", Key=f"prepared/123/{identity['commit']}/x86_64-linux/standard/throughput/{identity['attribute']}.json",
+    )
+    job = json.loads(client.start_execution.call_args.kwargs["input"])
+    assert job["worker_plan"] == plan | {"trusted_hosts": ["worker-a"]}
+    assert job["project"] == "trusted" and job["execution_policy"] == "shared-closure"
+    assert "github_proof" not in job
+    client.put_object.assert_not_called()
 
 
 @pytest.mark.parametrize(
