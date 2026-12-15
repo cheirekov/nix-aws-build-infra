@@ -212,7 +212,7 @@ The public Git route accepts a static x86_64 output and a closure export up to
 512 MiB. The worker's individual profile may impose a tighter limit. The
 publisher verifies the attempt, archive digest and result closure, then
 publishes NARs before their narinfo records. The signed cache check runs before
-queueing a new worker. The original offline route keeps its previous caps.
+queueing a new worker.
 
 The reusable workflow supports GitHub.com public flake repositories, trusted
 `workflow_dispatch` and `push` events, and single-result targets. Private source
