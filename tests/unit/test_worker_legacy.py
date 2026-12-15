@@ -1,10 +1,39 @@
+import hashlib
+import json
 import subprocess
 from unittest.mock import Mock
 
 import pytest
 
 from nix_aws import worker_legacy
+from nix_aws.cli import main
 from nix_aws.worker_legacy import verify_v1_limits
+
+
+def test_build_contained_takes_compiler_cache_policy_from_operator(tmp_path, monkeypatch):
+    plan = tmp_path / "plan.json"
+    store_path = "/nix/store/" + "0" * 32 + "-target"
+    plan.write_text(json.dumps({"store_path": store_path}))
+    digest = hashlib.sha256(plan.read_bytes()).hexdigest()
+    request = tmp_path / "request.json"
+    # A requester-supplied policy path cannot opt in or override the operator's path.
+    request.write_text(json.dumps({
+        "expression": str(plan), "expression_sha256": digest, "image": str(tmp_path / "image.raw"),
+        "image_sha256": "a" * 64, "workspace": str(tmp_path), "guest_memory_mib": 1024,
+        "minimum_available_mib": 2048, "device": "253:0", "compiler_cache_policy": "/job/chosen.json",
+        "output": {"nar": str(tmp_path / "result"), "max_bytes": 4096, "store_path": store_path},
+        "limits": {"cpus": 1, "memory_mib": 2048, "disk_bytes": 8 * 2**30, "io_bytes_per_second": 2**20,
+                   "max_tasks": 64, "timeout_seconds": 180, "reserve_disk_bytes": 2**30},
+    }))
+    run = Mock(return_value={})
+    monkeypatch.setattr(worker_legacy, "run_contained_offline", run)
+    args = ["worker", "build-contained", "--request", str(request), "--worker-plan", str(plan),
+            "--closure-inputs", str(tmp_path / "inputs.export"), "--lease-file", str(tmp_path / "deadline")]
+    assert main(args) == 0
+    assert run.call_args.kwargs["compiler_cache_policy"] is None
+    operator_policy = tmp_path / "operator.json"
+    assert main([*args, "--compiler-cache-policy", str(operator_policy)]) == 0
+    assert run.call_args.kwargs["compiler_cache_policy"] == operator_policy
 
 
 def test_memory_guard_distinguishes_qemu_exit_from_unlock(monkeypatch):

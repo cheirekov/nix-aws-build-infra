@@ -1974,6 +1974,8 @@ def parser() -> argparse.ArgumentParser:
     legacy_build.add_argument("--lease-file", type=pathlib.Path)
     legacy_build.add_argument("--worker-plan", type=pathlib.Path)
     legacy_build.add_argument("--closure-inputs", type=pathlib.Path)
+    legacy_build.add_argument("--compiler-cache-policy", type=pathlib.Path,
+                              help="private operator policy for a preallocated compiler cache volume")
     prepare_offline = worker_commands.add_parser("prepare-offline", help="export a pinned Git target's offline inputs")
     prepare_offline.add_argument("--repository", required=True, type=pathlib.Path)
     prepare_offline.add_argument("--commit", required=True)
@@ -2146,7 +2148,7 @@ def run(args: argparse.Namespace) -> int:
                 pathlib.Path(request["image"]), request["image_sha256"],
                 pathlib.Path(request["workspace"]), VmLimits(**request["limits"]), request["device"],
                 request["guest_memory_mib"], request["minimum_available_mib"], build,
-                lease_file=args.lease_file,
+                lease_file=args.lease_file, compiler_cache_policy=args.compiler_cache_policy,
             )
             print(json.dumps(report, indent=2))
             return 0

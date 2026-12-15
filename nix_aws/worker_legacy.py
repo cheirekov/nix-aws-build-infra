@@ -9,8 +9,10 @@ import socket
 import subprocess
 import tempfile
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
+from .compiler_cache import cache_volume_devices, open_cache_volume
 from .worker_capabilities import V1_CONTROLLERS, legacy_groups, memberships
 from .worker_health import HealthThresholds, ProcHostHealth
 from .worker_vm import OfflineBuild, VmLimits, _read_deadline
@@ -133,7 +135,8 @@ def _resume_guest(path: Path) -> None:
 
 def run_contained_offline(image: Path, image_digest: str, workspace: Path, limits: VmLimits,
                           device: str, memory_mib: int, minimum_available_mib: int,
-                          build: OfflineBuild, *, lease_file: Path | None = None) -> dict:
+                          build: OfflineBuild, *, lease_file: Path | None = None,
+                          compiler_cache_policy: Path | None = None) -> dict:
     """Run a pinned offline job in a container whose effective v1 limits we verify."""
     status = _process_status("self")
     if (int(status["CapEff"], 16) != 0 or int(status["NoNewPrivs"]) != 1
@@ -175,7 +178,12 @@ def run_contained_offline(image: Path, image_digest: str, workspace: Path, limit
 
     require_time()
     check_health()
-    with tempfile.TemporaryDirectory(prefix="guest-", dir=workspace) as directory:
+    cache = nullcontext(())
+    if compiler_cache_policy is not None:
+        if build.inputs is None or lease_file is None:
+            raise ValueError("Compiler cache requires a pinned offline closure and coordinator lease")
+        cache = open_cache_volume(compiler_cache_policy, workspace, build.digest, image_digest)
+    with cache as cache_fds, tempfile.TemporaryDirectory(prefix="guest-", dir=workspace) as directory:
         temp = Path(directory)
         if not os.statvfs(image).f_flag & os.ST_RDONLY:
             raise ValueError("The pinned base image must be mounted read-only")
@@ -207,9 +215,13 @@ def run_contained_offline(image: Path, image_digest: str, workspace: Path, limit
         input_bytes = input_disk.stat().st_size if build.inputs is not None else 0
         overlay_ceiling = limits.disk_bytes - input_bytes - 2 * build.result_limit - 3 * 2**20
         soft = min(overlay_ceiling, file_limits[0]) if file_limits[0] != resource.RLIM_INFINITY else overlay_ceiling
+        if cache_fds:
+            if os.fstat(cache_fds[0]).st_size > soft:
+                raise ValueError("Compiler cache volume exceeds the VM's file size limit")
+            command += cache_volume_devices(*cache_fds)
         try:
             resource.setrlimit(resource.RLIMIT_FSIZE, (soft, file_limits[1]))
-            guest = subprocess.Popen(command, stdout=subprocess.DEVNULL)
+            guest = subprocess.Popen(command, stdout=subprocess.DEVNULL, pass_fds=cache_fds)
         finally:
             resource.setrlimit(resource.RLIMIT_FSIZE, file_limits)
         with guest:
@@ -250,5 +262,8 @@ def run_contained_offline(image: Path, image_digest: str, workspace: Path, limit
             finally:
                 if guest.poll() is None:
                     guest.kill()
-    return readback | {"memory_lock": "verified_before_boot", "locked_kib": locked,
-                       "store_path": build.expected_output}
+    report = readback | {"memory_lock": "verified_before_boot", "locked_kib": locked,
+                         "store_path": build.expected_output}
+    if compiler_cache_policy is not None:
+        report["compiler_cache"] = "host_volume"
+    return report

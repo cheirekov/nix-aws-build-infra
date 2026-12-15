@@ -21,10 +21,14 @@
       set -eu
       mountpoint -q /var/lib/nix-aws/compiler-cache
       test "$(ls /sys/class/net)" = lo
-      mode=$(cat /sys/firmware/qemu_fw_cfg/by_name/opt/nix-aws/compiler-phase/raw)
+      phase=/sys/firmware/qemu_fw_cfg/by_name/opt/nix-aws/compiler-phase/raw
+      mode=run
+      if [ -f "$phase" ]; then mode=$(cat "$phase"); fi
       case "$mode" in run|pause) ;; *) exit 1;; esac
       printf '%s\n' "$mode" > /run/nix-aws-compiler-control/phase
-      install -d -m 2770 -g nixbld /var/lib/nix-aws/compiler-cache/objects
+      objects=/var/lib/nix-aws/compiler-cache/objects
+      test ! -L "$objects"
+      install -d -m 2770 -g nixbld "$objects"
     '';
   };
 
@@ -32,4 +36,5 @@
     "/compiler-cache=/var/lib/nix-aws/compiler-cache/objects"
     "/compiler-control=/run/nix-aws-compiler-control"
   ];
+  nix.settings.sandbox-fallback = false;
 }

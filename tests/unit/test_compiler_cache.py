@@ -1,4 +1,6 @@
+import fcntl
 import hashlib
+import json
 import os
 import shutil
 import signal
@@ -9,7 +11,62 @@ from pathlib import Path
 
 import pytest
 
-from nix_aws.compiler_cache import ccache_environment
+from nix_aws.compiler_cache import ccache_environment, open_cache_volume
+
+
+@pytest.fixture
+def cache_policy(tmp_path):
+    scope = "project/trusted"
+    root = tmp_path / "volumes"
+    size = 16 * 2**20
+    root.mkdir(mode=0o700)
+    volume = root / (hashlib.sha256(scope.encode()).hexdigest() + ".raw")
+    with volume.open("xb") as disk:
+        os.fchmod(disk.fileno(), 0o600)
+        os.posix_fallocate(disk.fileno(), 0, size)
+    policy = root / "policy.json"
+    policy.write_text(json.dumps({
+        "scope": scope, "volume_bytes": size, "plan_sha256": "a" * 64, "image_sha256": "b" * 64,
+    }))
+    policy.chmod(0o600)
+    return policy, volume
+
+
+def test_cache_holds_one_validated_inode_until_guest_exit(tmp_path, cache_policy):
+    policy, volume = cache_policy
+    with open_cache_volume(policy, tmp_path, "a" * 64, "b" * 64) as fds:
+        assert all(os.fstat(fd).st_ino == volume.stat().st_ino for fd in fds)
+        writable, probe = (fcntl.fcntl(fd, fcntl.F_GETFL) for fd in fds)
+        assert writable & os.O_ACCMODE == os.O_RDWR
+        assert writable & os.O_DIRECT
+        assert probe & os.O_ACCMODE == os.O_RDONLY
+        with pytest.raises(ValueError, match="active writer"), open_cache_volume(policy, tmp_path, "a" * 64, "b" * 64):
+            pytest.fail("another guest acquired the active volume")
+    with open_cache_volume(policy, tmp_path, "a" * 64, "b" * 64):
+        pass
+
+
+@pytest.mark.parametrize("plan,image", [("c", "b"), ("a", "c")])
+def test_cache_rejects_another_plan_or_image(tmp_path, cache_policy, plan, image):
+    policy, _ = cache_policy
+    with (pytest.raises(ValueError, match="does not authorize"),
+          open_cache_volume(policy, tmp_path, plan * 64, image * 64)):
+        pytest.fail("the scope was attached to an unapproved guest")
+
+
+def test_cache_rejects_unreserved_or_aliased_volume(tmp_path, cache_policy):
+    policy, volume = cache_policy
+    alias = volume.with_suffix(".alias")
+    os.link(volume, alias)
+    with (pytest.raises(ValueError, match="preallocated, private"),
+          open_cache_volume(policy, tmp_path, "a" * 64, "b" * 64)):
+        pytest.fail("aliased disk accepted")
+    alias.unlink()
+    with volume.open("wb") as disk:
+        disk.truncate(16 * 2**20)
+    with (pytest.raises(ValueError, match="preallocated, private"),
+          open_cache_volume(policy, tmp_path, "a" * 64, "b" * 64)):
+        pytest.fail("sparse disk accepted")
 
 
 @pytest.mark.parametrize("frontend", ["ninja", "make"])
