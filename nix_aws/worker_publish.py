@@ -1,0 +1,219 @@
+"""Publish a verified shared-worker fixture to a trusted local binary cache."""
+
+import argparse
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import tempfile
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from urllib.parse import quote
+
+_STORE_PATH = re.compile(r"/nix/store/[0123456789abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+._?=-]{1,211}")
+_IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
+_MAX_NAR_BYTES = 64 * 1024**2
+_MAX_PATHS = 64
+
+
+class PublicationRejected(ValueError):
+    """The candidate or cache is incompatible with the trusted fixture manifest."""
+
+
+def _expect_identity(candidate, manifest):
+    job = candidate.get("job")
+    project = candidate.get("project")
+    result_ref = candidate.get("result_ref")
+    if (candidate.get("state") != "staged" or candidate.get("target") != ".#fixture"
+            or any(candidate.get(key) != manifest.get(key) for key in ("job", "project", "system"))
+            or not isinstance(job, str) or not re.fullmatch(r"[a-f0-9]{64}", job)
+            or not isinstance(result_ref, str) or not _IDENTIFIER.fullmatch(result_ref)
+            or type(candidate.get("attempt")) is not int or candidate["attempt"] not in (1, 2)
+            or candidate.get("system") not in ("x86_64-linux", "aarch64-linux")
+            or not isinstance(project, str) or not _IDENTIFIER.fullmatch(project)):
+        raise PublicationRejected("Candidate does not match the authorized fixture")
+
+
+def _closure(manifest):
+    paths = manifest["paths"]
+    root = manifest["root"]
+    if not isinstance(paths, dict) or root not in paths or not 1 <= len(paths) <= _MAX_PATHS:
+        raise PublicationRejected("Invalid fixture closure")
+    sizes = 0
+    for path, meta in paths.items():
+        if (not _STORE_PATH.fullmatch(path) or not isinstance(meta.get("narHash"), str)
+                or not re.fullmatch(r"sha256-[a-zA-Z0-9+/]{43}=", meta["narHash"])
+                or type(meta.get("narSize")) is not int or not 0 < meta["narSize"] <= _MAX_NAR_BYTES
+                or not isinstance(meta.get("references"), list)
+                or len(set(meta["references"])) != len(meta["references"])
+                or any(ref not in paths for ref in meta["references"])):
+            raise PublicationRejected("Invalid trusted NAR metadata")
+        sizes += meta["narSize"]
+    if sizes > _MAX_NAR_BYTES:
+        raise PublicationRejected("Fixture exceeds the NAR size limit")
+    visited = set()
+    todo = [root]
+    while todo:
+        path = todo.pop()
+        if path not in visited:
+            visited.add(path)
+            todo.extend(paths[path]["references"])
+    if visited != paths.keys():
+        raise PublicationRejected("Manifest includes paths outside the fixture closure")
+    return root, paths
+
+
+@contextmanager
+def _stage_dir(root, candidate):
+    # The uploader controls the attempt directory and file contents, never the trusted roots.
+    with ExitStack() as stack:
+        parent = None
+        for part in (root, candidate["job"], str(candidate["attempt"]), candidate["result_ref"]):
+            parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, parent)
+        yield parent
+
+
+def _copy_verified_nar(directory, filename, target, metadata):
+    descriptor = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(descriptor, "rb") as source:
+        status = os.fstat(source.fileno())
+        expected_size = metadata["narSize"]
+        if not stat.S_ISREG(status.st_mode) or status.st_size != expected_size:
+            raise PublicationRejected("Staged NAR size or type mismatch")
+        with target.open("xb") as out:
+            remaining = expected_size
+            digest = hashlib.sha256()
+            while remaining and (chunk := source.read(min(remaining, 1024**2))):
+                out.write(chunk)
+                digest.update(chunk)
+                remaining -= len(chunk)
+            expected_hash = base64.b64decode(metadata["narHash"].removeprefix("sha256-"), validate=True)
+            if remaining or source.read(1) or digest.digest() != expected_hash:
+                raise PublicationRejected("Staged NAR hash mismatch")
+
+
+def _nix(*args, stdin=None):
+    return subprocess.run(
+        ["nix", "--extra-experimental-features", "nix-command", "--option", "substituters", "", *args],
+        stdin=stdin, text=True, capture_output=True, check=True,
+    ).stdout.strip()
+
+
+def _make_unsigned_cache(directory, paths, cache):
+    (cache / "nix-cache-info").write_text("StoreDir: /nix/store\nWantMassQuery: 1\n")
+    for path, meta in paths.items():
+        name = Path(path).name.split("-", 1)[0]
+        nar = f"{name}.nar"
+        _copy_verified_nar(directory, nar, cache / nar, meta)
+        nar_hash = _nix("hash", "convert", "--hash-algo", "sha256", "--to", "nix32", meta["narHash"])
+        references = " ".join(Path(ref).name for ref in sorted(meta["references"]))
+        (cache / f"{name}.narinfo").write_text(
+            f"StorePath: {path}\nURL: {nar}\nCompression: none\n"
+            f"NarHash: sha256:{nar_hash}\nNarSize: {meta['narSize']}\nReferences: {references}\n"
+        )
+
+
+def _verify_cache(cache, paths, public_key, root=None):
+    if not paths:
+        return
+    url = cache.as_uri()
+    actual = json.loads(_nix("--store", url, "path-info", "--json", *paths))
+    key_name = public_key.split(":", 1)[0] + ":"
+    for path, expected in paths.items():
+        entry = actual.get(path) or {}
+        if (entry.get("narHash") != expected["narHash"] or entry.get("narSize") != expected["narSize"]
+                or sorted(entry.get("references", [])) != sorted(expected["references"])
+                or entry.get("ca") or not any(
+                    sig.startswith(key_name) for sig in entry.get("signatures", [])
+                )):
+            raise PublicationRejected("Destination has incompatible or unsigned NAR metadata")
+    # Give Nix only this publisher's key. Nix verifies the signature and actual NAR contents.
+    args = ("--recursive", root) if root else tuple(paths)
+    _nix("--store", url, "--option", "trusted-public-keys", public_key,
+         "--option", "extra-trusted-public-keys", "", "store", "verify", "--sigs-needed", "1", *args)
+
+
+def publish_fixture(candidate, manifest, staging: Path, cache: Path, secret_key: Path | Callable[[], Path],
+                    public_key: str) -> str:
+    """Verify an authorized staged candidate and publish its complete fixture closure."""
+    _expect_identity(candidate, manifest)
+    root, paths = _closure(manifest)
+    cache.mkdir(parents=True, exist_ok=True)
+    cache = cache.resolve()
+    with tempfile.TemporaryDirectory(prefix="nix-worker-verified-") as directory:
+        unsigned = Path(directory)
+        with _stage_dir(staging, candidate) as result:
+            _make_unsigned_cache(result, paths, unsigned)
+        key_path = secret_key() if callable(secret_key) else secret_key
+        with key_path.open("rb") as private:
+            if _nix("key", "convert-secret-to-public", stdin=private) != public_key:
+                raise PublicationRejected("Signing key does not match the authorized public key")
+        with (cache / ".publisher.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            existing = {path: meta for path, meta in paths.items()
+                        if (cache / f"{Path(path).name.split('-', 1)[0]}.narinfo").is_file()}
+            if len(existing) == len(paths):
+                _verify_cache(cache, existing, public_key, root)
+                return root
+            _verify_cache(cache, existing, public_key)
+            destination = f"{cache.as_uri()}?secret-key={quote(str(key_path.resolve()), safe='/')}"
+            _nix("copy", "--from", unsigned.as_uri(), "--to", destination, "--no-check-sigs", root)
+            _verify_cache(cache, paths, public_key, root)
+    return root
+
+
+def publish_s3_fixture(candidate, s3, bucket: str, cache: Path, secret_key: Path | Callable[[], Path],
+                       public_key: str) -> str:
+    """Read an immutable, scoped S3 candidate and run the local publisher on its NARs."""
+    job = candidate.get("job")
+    expected = candidate.get("staging_manifest_sha256")
+    if (not isinstance(job, str) or not re.fullmatch(r"[a-f0-9]{64}", job)
+            or not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected)):
+        raise PublicationRejected("Missing trusted S3 manifest pin")
+    response = s3.get_object(Bucket=bucket, Key=f"manifests/{job}.json")
+    with response["Body"] as body:
+        data = body.read(65537)
+    if len(data) > 65536 or hashlib.sha256(data).hexdigest() != expected:
+        raise PublicationRejected("Staging manifest does not match the accepted job")
+    manifest = json.loads(data)
+    _expect_identity(candidate, manifest)
+    _, paths = _closure(manifest)
+    with tempfile.TemporaryDirectory(prefix="nix-worker-staging-") as directory:
+        staging = Path(directory)
+        relative = f"{job}/{candidate['attempt']}/{candidate['result_ref']}"
+        target = staging / relative
+        target.mkdir(parents=True)
+        for path, meta in paths.items():
+            name = Path(path).name.split("-", 1)[0] + ".nar"
+            response = s3.get_object(Bucket=bucket, Key=f"attempts/{relative}/{name}")
+            with response["Body"] as body:
+                if response["ContentLength"] != meta["narSize"]:
+                    raise PublicationRejected("Staged S3 object size mismatch")
+                with (target / name).open("xb") as out:
+                    remaining = meta["narSize"]
+                    while remaining and (chunk := body.read(min(remaining, 1024**2))):
+                        out.write(chunk)
+                        remaining -= len(chunk)
+                    if remaining or body.read(1):
+                        raise PublicationRejected("Staged S3 object was truncated or oversized")
+        return publish_fixture(candidate, manifest, staging, cache, secret_key, public_key)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("candidate", "manifest", "staging", "cache", "secret-key", "public-key"):
+        parser.add_argument(f"--{name}", type=Path, required=True)
+    args = parser.parse_args()
+    root = publish_fixture(json.loads(args.candidate.read_text()), json.loads(args.manifest.read_text()),
+                           args.staging, args.cache, args.secret_key, args.public_key.read_text().strip())
+    print(root)
+
+
+if __name__ == "__main__":
+    main()

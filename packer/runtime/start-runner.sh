@@ -268,6 +268,7 @@ if [[ "${run_mode}" == "build-job" ]]; then
     cd "${src}"
   fi
   set +e
+  log "job ${job_id} phase=nix_build"
   PATH="${runner_path}" nix build "${nix_flags[@]}" "${installable}" --out-link "${job_dir}/result" </dev/null 2>&1 | tee "${build_log}"
   build_status=${PIPESTATUS[0]}
   set -e
@@ -299,6 +300,7 @@ if [[ "${run_mode}" == "build-job" ]]; then
     fi
     if ((build_status == 0)); then
       kind=cache
+      log "job ${job_id} phase=cache_publish"
       # The post-build hook is best effort. Require the complete closure here,
       # even when nix build reused an already substituted output.
       (
@@ -307,6 +309,9 @@ if [[ "${run_mode}" == "build-job" ]]; then
           aws_retry timeout 15s "${nix_bin_dir}/nix" store verify --store "${cache_url}" \
             --no-contents --sigs-needed 1 --option narinfo-cache-negative-ttl 0 "${result_path}"
       ) 2>&1 | tee -a "${build_log}" || build_status=1
+      if ((build_status == 0)); then
+        log "job ${job_id} phase=cache_verified result=${result_path}"
+      fi
     fi
   fi
   if ((build_status == 0)); then

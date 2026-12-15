@@ -4,6 +4,7 @@ import argparse
 import base64
 import contextlib
 import datetime as dt
+import hashlib
 import json
 import os
 import pathlib
@@ -61,6 +62,13 @@ class BuildProfile:
     max_jobs: int = 2
     cores: int = 4
     job_spot_hourly_cap: float = 0.35
+
+
+# Keep these in sync with the orchestrator's memory-heavy Spot pools.
+MEMORY_HEAVY_INSTANCE_TYPES = {
+    "x86_64-linux": ("m7i.8xlarge", "m6i.8xlarge", "r6i.4xlarge", "r7i.4xlarge"),
+    "aarch64-linux": ("m7g.8xlarge", "m6g.8xlarge"),
+}
 
 
 PROFILES: dict[tuple[str, str], BuildProfile] = {
@@ -710,6 +718,10 @@ class App:
             confidence = "medium"
         else:
             confidence = "low"
+        unknown_time = dry.returncode != 0 or bool(
+            to_build and (matched + heavy_matched == 0
+                          or workload == "memory-heavy" and matched < len(to_build))
+        )
         threshold_min = float(
             os.environ.get("NIX_AWS_LOCAL_THRESHOLD_MIN", DEFAULT_LOCAL_THRESHOLD_MIN)
         )
@@ -731,6 +743,9 @@ class App:
             confidence = "unknown"
         elif not to_build:
             recommendation = "substitute"
+        elif unknown_time:
+            recommendation = "ask-remote"
+            confidence = "unknown"
         elif estimated <= threshold_min * 60:
             recommendation = "local"
         else:
@@ -741,9 +756,9 @@ class App:
             "profile": profile_name,
             "derivations_to_build": len(to_build),
             "paths_to_fetch": len(to_fetch),
-            "cache_coverage_pct": coverage,
-            "estimated_build_seconds": round(estimated, 1),
-            "estimated_build_minutes": round(estimated / 60, 1),
+            "cache_coverage_pct": coverage if dry.returncode == 0 else None,
+            "estimated_build_seconds": None if unknown_time else round(estimated, 1),
+            "estimated_build_minutes": None if unknown_time else round(estimated / 60, 1),
             "history_matched": matched,
             "confidence": confidence,
             "remote_cost": cost,
@@ -772,6 +787,8 @@ class App:
                 "coverage reflects this machine's dry-run; project-cache hits are unknown "
                 "if the policy is unavailable or access differs from the AWS worker"
             )
+            if unknown_time:
+                result["estimate_note"] = "insufficient history for a build-time estimate"
         return result
 
     def state_save(self, state: SessionState) -> None:
@@ -856,9 +873,7 @@ class App:
         if self.job_workload(profile_name) == "memory-heavy":
             profile = replace(
                 profile, memory_gib=128,
-                instance_types=tuple(
-                    instance for instance in profile.instance_types if instance.startswith("m")
-                ),
+                instance_types=MEMORY_HEAVY_INSTANCE_TYPES[system],
             )
         prices = self.spot_prices(profile)
         if not prices:
@@ -1584,7 +1599,7 @@ class App:
                 "job_id": job_id, "state": "completed", "cached": True,
                 "result_path": marker["result_path"], "deduplicated": True,
             }
-        if marker_state in ("running", "building", "provisioning"):
+        if marker_state in ("running", "building", "provisioning", "waiting_for_capacity"):
             return {"job_id": job_id, "state": marker_state, "deduplicated": True}
         return None
 
@@ -1637,6 +1652,7 @@ class App:
             "profile": profile_name, "out_path": out_path, "drv_path": drv_path,
             "source_kind": source_kind, "source_ref": source_ref, "attempts": 0,
             "workload": workload,
+            "execution_policy": "aws-spot", "trust_domain": "local-operator",
         }
         execution = self.aws_json(
             "stepfunctions", "start-execution",
@@ -1719,6 +1735,13 @@ class App:
         cache_url = str(config["cache_url"])
         if self.path_in_store(cache_url, out_path):
             return self.job_record_cached(job_id, system, profile_name, installable, out_path)
+        if orchestrated:
+            legacy = self.job_existing(job_id)
+            if legacy and legacy.get("state") in {"running", "building", "provisioning", "waiting_for_capacity"}:
+                raise NixAwsError(f"Unscoped job {job_id} is still active. Check its status before resubmitting.")
+            identity = [job_id, system, profile_name, self.job_workload(profile_name),
+                        "aws-spot", "local-operator"]
+            job_id = "op-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:40]
         existing = self.job_existing(job_id)
         if existing is not None:
             print(json.dumps(existing, indent=2))
@@ -1930,6 +1953,42 @@ def parser() -> argparse.ArgumentParser:
     )
     plan_cmd.add_argument("--profile", choices=("standard", "large"), default="standard")
     plan_cmd.add_argument("--workload", choices=("throughput", "memory-heavy"), default="throughput")
+    plan_cmd.add_argument("--worker-snapshot", type=pathlib.Path,
+                          help="simulate placement using only this local JSON snapshot")
+
+    worker = commands.add_parser("worker", help="check the local host before onboarding")
+    worker_commands = worker.add_subparsers(dest="worker_command", required=True)
+    diagnose = worker_commands.add_parser("diagnose", help="report host capabilities as JSON")
+    diagnose.add_argument("--workspace", type=pathlib.Path, default=pathlib.Path.cwd())
+    diagnose.add_argument("--min-free-gib", type=int, default=0)
+    diagnose.add_argument("--endpoint", action="append", default=[], metavar="HTTPS_URL")
+    legacy = worker_commands.add_parser("verify-legacy", help="measure limits inside a cgroup v1 worker")
+    legacy.add_argument("--cpus", required=True, type=int)
+    legacy.add_argument("--memory-mib", required=True, type=int)
+    legacy.add_argument("--tasks", required=True, type=int)
+    legacy.add_argument("--device", required=True)
+    legacy.add_argument("--io-bps", required=True, type=int)
+    legacy.add_argument("--paused-guest-mib", type=int)
+    legacy_build = worker_commands.add_parser("build-contained", help="run a pinned offline job in a v1 container")
+    legacy_build.add_argument("--request", required=True, type=pathlib.Path)
+    legacy_build.add_argument("--lease-file", type=pathlib.Path)
+    legacy_build.add_argument("--worker-plan", type=pathlib.Path)
+    contained_lease = worker_commands.add_parser("serve-contained-lease",
+                                               help="hold and stage one contained build lease")
+    contained_lease.add_argument("--credential", required=True, type=pathlib.Path)
+    contained_lease.add_argument("--job", required=True)
+    contained_lease.add_argument("--control", required=True, type=pathlib.Path)
+    contained_lease.add_argument("--nar", required=True, type=pathlib.Path)
+    contained_lease.add_argument("--wait", required=True, type=float)
+    contained_lease.add_argument("--worker-plan", type=pathlib.Path)
+    enroll = worker_commands.add_parser("enroll", help="redeem a central invitation from stdin")
+    enroll.add_argument("--endpoint", required=True)
+    enroll.add_argument("--host", required=True)
+    enroll.add_argument("--credential", required=True, type=pathlib.Path)
+    for action in ("invite-local", "redeem-local"):
+        invitation = worker_commands.add_parser(action, help="exercise the local onboarding ledger")
+        invitation.add_argument("--ledger", type=pathlib.Path, required=True)
+        invitation.add_argument("--host", required=True, metavar="HOST_ID")
 
     job = commands.add_parser("job", help="autonomous remote build job decoupled from the SSH tunnel")
     job_commands = job.add_subparsers(dest="job_command", required=True)
@@ -1997,6 +2056,75 @@ def latest_log(app: App) -> pathlib.Path:
 
 
 def run(args: argparse.Namespace) -> int:
+    if args.command == "plan" and getattr(args, "worker_snapshot", None) is not None:
+        from .worker_plan import plan_snapshot
+
+        print(json.dumps(plan_snapshot(args.worker_snapshot, args.system), indent=2))
+        return 0
+    if args.command == "worker":
+        if args.worker_command == "serve-contained-lease":
+            from .worker_client import WorkerClient, run_contained_lease
+
+            credential = json.loads(args.credential.read_text())
+            client = WorkerClient.from_endpoint(credential["endpoint"], credential["host"], credential["token"])
+            plan = json.loads(args.worker_plan.read_text()) if args.worker_plan else None
+            result = run_contained_lease(client, args.job, args.control, args.nar,
+                                         wait_seconds=args.wait, worker_plan=plan)
+            print(json.dumps(result, indent=2))
+            return 0 if result["state"] == "staged" else 1
+        if args.worker_command == "enroll":
+            from .worker_client import enroll_worker
+
+            print(json.dumps(enroll_worker(args.endpoint, args.host, args.credential,
+                                          sys.stdin.readline(128).strip())))
+            return 0
+        if args.worker_command == "build-contained":
+            from .worker_legacy import run_contained_offline
+            from .worker_vm import OfflineBuild, VmLimits
+
+            request = json.loads(args.request.read_text())
+            output = request["output"]
+            if args.worker_plan is not None:
+                plan = json.loads(args.worker_plan.read_text())
+                if (args.lease_file is None or request["expression_sha256"] != plan["expression_sha256"]
+                        or output["store_path"] != plan["store_path"]):
+                    raise NixAwsError("The offline request does not match the approved worker plan")
+            build = OfflineBuild(pathlib.Path(request["expression"]), request["expression_sha256"],
+                                 pathlib.Path(output["nar"]), output["max_bytes"], output["store_path"])
+            report = run_contained_offline(
+                pathlib.Path(request["image"]), request["image_sha256"],
+                pathlib.Path(request["workspace"]), VmLimits(**request["limits"]), request["device"],
+                request["guest_memory_mib"], request["minimum_available_mib"], build,
+                lease_file=args.lease_file,
+            )
+            print(json.dumps(report, indent=2))
+            return 0
+        if args.worker_command == "verify-legacy":
+            from .worker_legacy import probe_locked_kvm, verify_v1_limits
+
+            report = verify_v1_limits(cpus=args.cpus, memory_bytes=args.memory_mib * 2**20,
+                                      tasks=args.tasks, device=args.device, io_bps=args.io_bps)
+            if args.paused_guest_mib is not None:
+                report.update(probe_locked_kvm(args.paused_guest_mib, report["memory_bytes"]))
+            print(json.dumps(report, indent=2))
+            return 0
+        from .worker_onboarding import create_invitation, diagnose, redeem_invitation
+
+        if args.worker_command == "invite-local":
+            if not args.host.strip():
+                raise NixAwsError("--host must be non-empty")
+            print(json.dumps({"ticket": create_invitation(args.ledger, args.host)}))
+            return 0
+        if args.worker_command == "redeem-local":
+            accepted = redeem_invitation(args.ledger, args.host, sys.stdin.readline().strip())
+            print(json.dumps({"accepted": accepted, "mode": "observe"}))
+            return 0 if accepted else 1
+
+        if args.min_free_gib < 0:
+            raise NixAwsError("--min-free-gib must be non-negative")
+        print(json.dumps(diagnose(args.workspace, args.endpoint, min_free_gib=args.min_free_gib),
+                         indent=2))
+        return 0
     app = App(args)
     if args.command == "build":
         if args.remote and args.push:
@@ -2154,7 +2282,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 128 + exc.signum
-    except (LeaseError, NixAwsError, subprocess.CalledProcessError, KeyError, ValueError) as exc:
+    except (LeaseError, NixAwsError, subprocess.CalledProcessError, KeyError, ValueError, OSError) as exc:
         print(f"nix-aws: {exc}", file=sys.stderr)
         return 1
     finally:

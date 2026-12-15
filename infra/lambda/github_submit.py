@@ -1,13 +1,115 @@
 """Submit an immutable commit from the repository bound to this Lambda."""
 
+import base64
 import hashlib
 import json
 import os
 import re
+import time
 
 import boto3
 
 states = boto3.client("stepfunctions")
+STORE_PATH = r"/nix/store/[0123456789abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+._?=-]{1,211}"
+
+
+def hybrid_plan(event, workload):
+    recipe = json.loads(os.environ.get("HYBRID_RECIPE", "null"))
+    if not recipe or not os.environ.get("HYBRID_STAGING_BUCKET"):
+        raise ValueError("This repository has no approved hybrid recipe")
+    expected = {key: event[key] for key in ("commit", "attribute", "system", "profile")}
+    if any(recipe.get(key) != value for key, value in (expected | {"workload": workload}).items()):
+        raise ValueError("Requested commit, target or profile does not match the hybrid recipe")
+    if event.get("verification"):
+        raise ValueError("Pinned offline hybrid recipes verify the exact NAR instead of running a verifier")
+    if (
+        not re.fullmatch(STORE_PATH, recipe.get("store_path", ""))
+        or not re.fullmatch(r"[a-f0-9]{64}", recipe.get("expression_sha256", ""))
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", recipe.get("project", ""))
+        or not re.fullmatch(r"sha256-[A-Za-z0-9+/]{43}=", recipe.get("nar_hash", ""))
+        or type(recipe.get("nar_size")) is not int
+        or not 1 <= recipe["nar_size"] <= 64 * 1024**2
+        or type(recipe.get("ttl_seconds")) is not int
+        or not 1 <= recipe["ttl_seconds"] <= 900
+    ):
+        raise ValueError("Invalid hybrid recipe")
+    return recipe
+
+
+def verify_hybrid_identity(event, repository, repository_id):
+    token = event.get("github_proof", "")
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", token):
+        raise ValueError("A signed GitHub job identity is required for a hybrid submission")
+    if len(token) > 20000:
+        raise ValueError("GitHub identity token is too large")
+    payload = token.split(".")[1]
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except (UnicodeError, ValueError):
+        raise ValueError("Invalid GitHub job identity") from None
+    expected = {
+        "iss": "https://token.actions.githubusercontent.com", "aud": "sts.amazonaws.com",
+        "repository_id": repository_id, "repository": repository, "sha": event["commit"],
+        "run_id": event["run_id"], "run_attempt": event["run_attempt"],
+    }
+    if not isinstance(claims, dict) or any(claims.get(key) != value for key, value in expected.items()):
+        raise ValueError("GitHub request does not match the OIDC job identity")
+    if claims.get("event_name") not in {"workflow_dispatch", "push"}:
+        raise ValueError("Unapproved GitHub event for hybrid submissions")
+    sts = boto3.client("sts")
+    try:
+        proof = sts.assume_role_with_web_identity(
+            RoleArn=os.environ["GITHUB_PROOF_ROLE_ARN"],
+            RoleSessionName=f"hybrid-proof-{event['run_id']}",
+            WebIdentityToken=token, DurationSeconds=900,
+            Policy=json.dumps({"Version": "2012-10-17", "Statement": [
+                {"Effect": "Deny", "Action": "*", "Resource": "*"},
+            ]}),
+        )
+    except sts.exceptions.ClientError:
+        raise ValueError("AWS rejected the GitHub job identity") from None
+    if not isinstance(claims.get("sub"), str) or proof.get("SubjectFromWebIdentity") != claims["sub"]:
+        raise ValueError("AWS did not confirm the GitHub subject")
+
+
+def stage_hybrid_manifest(execution_arn, recipe, system):
+    job = hashlib.sha256(execution_arn.encode()).hexdigest()
+    root = recipe["store_path"]
+    manifest = json.dumps({
+        "job": job, "project": recipe["project"], "system": system, "root": root,
+        "paths": {root: {"narHash": recipe["nar_hash"], "narSize": recipe["nar_size"], "references": []}},
+    }, sort_keys=True).encode()
+    storage = boto3.client("s3")
+    try:
+        storage.put_object(
+            Bucket=os.environ["HYBRID_STAGING_BUCKET"], Key=f"manifests/{job}.json",
+            Body=manifest, ContentType="application/json", IfNoneMatch="*",
+        )
+    except storage.exceptions.ClientError as error:
+        if error.response["Error"]["Code"] != "PreconditionFailed":
+            raise
+        # A replay has the same execution key and digest. The coordinator and
+        # publisher independently check that the stored bytes match this digest.
+    return hashlib.sha256(manifest).hexdigest()
+
+
+def record_submission(table, execution_arn, job):
+    database = boto3.client("dynamodb")
+    immutable = {
+        key: job[key] for key in ("github", "system", "profile", "workload", "execution_policy")
+    }
+    key = {"execution_arn": {"S": execution_arn}}
+    data = {"S": json.dumps(immutable, sort_keys=True)}
+    try:
+        database.put_item(
+            TableName=table,
+            Item=key | {"job": data, "expires_at": {"N": str(int(time.time()) + 7 * 86400)}},
+            ConditionExpression="attribute_not_exists(execution_arn)",
+        )
+    except database.exceptions.ConditionalCheckFailedException:
+        existing = database.get_item(TableName=table, Key=key, ConsistentRead=True)
+        if existing.get("Item", {}).get("job") != data:
+            raise ValueError("GitHub execution was already bound to different submission data")
 
 
 def handler(event, _context):
@@ -20,6 +122,9 @@ def handler(event, _context):
     system = event["system"]
     profile = event["profile"]
     workload = event.get("workload", "throughput")
+    policy = event.get("execution_policy", "aws-spot")
+    if policy not in {"aws-spot", "shared-worker"}:
+        raise ValueError("Unsupported GitHub execution policy")
     run_id = event["run_id"]
     run_attempt = event["run_attempt"]
     if not re.fullmatch(r"[a-f0-9]{40}", commit):
@@ -41,7 +146,12 @@ def handler(event, _context):
     if not re.fullmatch(r"[1-9][0-9]{0,19}", run_id) or not re.fullmatch(r"[1-9][0-9]{0,5}", run_attempt):
         raise ValueError("invalid GitHub run identity")
 
+    recipe = hybrid_plan(event, workload) if policy == "shared-worker" else None
+    if recipe is not None:
+        verify_hybrid_identity(event, repository, repository_id)
     identity = [repository_id, commit, attribute, verification, system, profile, workload]
+    if recipe is not None:
+        identity += [policy, recipe]
     job_id = "ci-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:40]
     # Include the target so matrix jobs in the same GitHub run stay independent.
     name = f"{job_id}-{run_id}-{run_attempt}"
@@ -51,6 +161,8 @@ def handler(event, _context):
         "system": system,
         "profile": profile,
         "workload": workload,
+        "execution_policy": policy,
+        "trust_domain": f"github:{repository_id}",
         "installable": f".#{attribute}",
         "source_kind": "github",
         "source_ref": f"https://github.com/{repository}.git",
@@ -62,6 +174,15 @@ def handler(event, _context):
             "execution": name,
         },
     }
+    if recipe is not None:
+        job.update(
+            project=recipe["project"],
+            target=".#fixture",  # Internal bounded publication protocol.
+            ttl_seconds=recipe["ttl_seconds"],
+            worker_plan={key: recipe[key] for key in ("commit", "attribute", "expression_sha256", "store_path")},
+            staging_manifest_sha256=stage_hybrid_manifest(execution_arn, recipe, system),
+        )
+    record_submission(os.environ["SUBMISSIONS_TABLE"], execution_arn, job)
     try:
         states.start_execution(stateMachineArn=machine, name=name, input=json.dumps(job))
     except states.exceptions.ExecutionAlreadyExists:

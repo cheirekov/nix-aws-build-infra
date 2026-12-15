@@ -1,0 +1,190 @@
+variable "shared_worker_publisher_image" {
+  description = "Optional digest-pinned x86_64 Lambda image in this region's private ECR registry."
+  type        = string
+  default     = null
+  nullable    = true
+  validation {
+    condition = var.shared_worker_publisher_image == null || can(regex(
+      "^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com(\\.cn)?/[a-z0-9][a-z0-9._/-]*@sha256:[a-f0-9]{64}$",
+      var.shared_worker_publisher_image
+    ))
+    error_message = "Use an ECR repository URI pinned by a SHA-256 image digest."
+  }
+}
+
+locals {
+  shared_worker_publish = local.shared_worker_staging && var.shared_worker_publisher_image != null
+}
+
+resource "aws_cloudwatch_log_group" "shared_worker_publisher" {
+  count             = local.shared_worker_publish ? 1 : 0
+  name              = "/aws/lambda/${var.project_name}-publisher"
+  retention_in_days = 14
+}
+
+resource "aws_iam_role" "shared_worker_publisher" {
+  count = local.shared_worker_publish ? 1 : 0
+  name  = "${var.project_name}-publisher"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "lambda.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "shared_worker_publisher" {
+  count = local.shared_worker_publish ? 1 : 0
+  name  = "${var.project_name}-publisher"
+  role  = aws_iam_role.shared_worker_publisher[0].id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = ["s3:GetObject"]
+        Resource = [
+          "${aws_s3_bucket.shared_worker_staging[0].arn}/manifests/*",
+          "${aws_s3_bucket.shared_worker_staging[0].arn}/attempts/*",
+        ]
+      },
+      {
+        Effect = "Allow"
+        Action = ["s3:PutObject"]
+        Resource = [
+          "${aws_s3_bucket.cache.arn}/nix-cache-info",
+          "${aws_s3_bucket.cache.arn}/nar/*",
+          "${aws_s3_bucket.cache.arn}/????????????????????????????????.narinfo",
+        ]
+        Condition = { StringEquals = { "s3:if-none-match" = "*" } }
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["secretsmanager:GetSecretValue"]
+        Resource = aws_secretsmanager_secret.cache_local_signing_key.arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+        Resource = "${aws_cloudwatch_log_group.shared_worker_publisher[0].arn}:log-stream:*"
+      },
+    ]
+  })
+}
+
+resource "aws_lambda_function" "shared_worker_publisher" {
+  count         = local.shared_worker_publish ? 1 : 0
+  function_name = "${var.project_name}-publisher"
+  package_type  = "Image"
+  image_uri     = var.shared_worker_publisher_image
+  architectures = ["x86_64"]
+  role          = aws_iam_role.shared_worker_publisher[0].arn
+  memory_size   = 1024
+  timeout       = 120
+
+  environment {
+    variables = {
+      STAGING_BUCKET       = aws_s3_bucket.shared_worker_staging[0].bucket
+      PROJECT_CACHE_BUCKET = aws_s3_bucket.cache.bucket
+      PROJECT_CACHE_URL    = "https://${aws_cloudfront_distribution.cache.domain_name}"
+      PROJECT_CACHE_KEYS   = join(" ", [var.cache_public_key, var.local_cache_public_key])
+      PUBLISHER_PUBLIC_KEY = var.local_cache_public_key
+      PUBLISHER_SECRET_ARN = aws_secretsmanager_secret.cache_local_signing_key.arn
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition     = var.local_cache_public_key != ""
+      error_message = "The shared-worker publisher requires the existing isolated local signing key's public half."
+    }
+    precondition {
+      condition     = strcontains(var.shared_worker_publisher_image, ".dkr.ecr.${var.aws_region}.amazonaws.com")
+      error_message = "AWS Lambda requires the publisher image in the deployment region."
+    }
+  }
+  depends_on = [aws_iam_role_policy.shared_worker_publisher]
+}
+
+locals {
+  shared_published_next = local.github_jobs_enabled ? "SharedPublishedChoice" : "SharedPublished"
+  shared_publication_states = { for name, state in {
+    SharedCandidate = {
+      Type     = "Task"
+      Resource = one(aws_lambda_function.shared_workers[*].arn)
+      Parameters = {
+        action           = "publication_candidate"
+        "execution_id.$" = "$$.Execution.Id"
+      }
+      ResultPath = "$.shared_candidate"
+      Retry      = local.shared_worker_retry
+      Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.shared_worker_error", Next = "SharedInfrastructureFailed" }]
+      Next       = "SharedPublish"
+    }
+    SharedPublish = {
+      Type       = "Task"
+      Resource   = one(aws_lambda_function.shared_worker_publisher[*].arn)
+      InputPath  = "$.shared_candidate"
+      ResultPath = "$.shared_receipt"
+      Retry = concat(local.job_task_retry, [{
+        ErrorEquals     = ["CacheUnavailable"]
+        IntervalSeconds = 5
+        MaxAttempts     = 2
+        BackoffRate     = 2
+      }])
+      Catch = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.shared_publish_error", Next = "SharedPublishFailed" }]
+      Next  = "SharedRecordPublication"
+    }
+    SharedRecordPublication = {
+      Type     = "Task"
+      Resource = one(aws_lambda_function.shared_workers[*].arn)
+      Parameters = {
+        action           = "mark_published"
+        "execution_id.$" = "$$.Execution.Id"
+        "receipt.$"      = "$.shared_receipt"
+      }
+      ResultPath = "$.shared_worker"
+      Retry      = local.shared_worker_retry
+      Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.shared_worker_error", Next = "SharedInfrastructureFailed" }]
+      Next       = local.shared_published_next
+    }
+    SharedPublishFailed = {
+      Type       = "Pass"
+      Result     = { state = "cache_failed" }
+      ResultPath = "$.shared_worker"
+      Next       = local.shared_failure_next
+    }
+    SharedPublishedChoice = {
+      Type    = "Choice"
+      Choices = [{ Variable = "$.github", IsPresent = true, Next = "SharedReportPublished" }]
+      Default = "SharedPublished"
+    }
+    SharedReportPublished = {
+      Type     = "Task"
+      Resource = one(aws_lambda_function.github_report[*].arn)
+      Parameters = {
+        "github.$"       = "$.github"
+        "system.$"       = "$.system"
+        "profile.$"      = "$.profile"
+        "workload.$"     = "$.workload"
+        "result_path.$"  = "$.shared_worker.store_path"
+        state            = "completed"
+        deduplicated     = false
+        execution_policy = "shared-worker"
+        github_authorization = {
+          "execution_arn.$" = "$$.Execution.Id"
+        }
+      }
+      ResultPath = null
+      Retry      = local.github_report_retry
+      Next       = "SharedPublished"
+    }
+    SharedPublished = {
+      Type       = "Succeed"
+      OutputPath = "$.shared_worker"
+    }
+    } : name => state if local.shared_worker_publish &&
+  (!contains(["SharedPublishedChoice", "SharedReportPublished"], name) || local.github_jobs_enabled) }
+}

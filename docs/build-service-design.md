@@ -329,6 +329,16 @@ heartbeat can go through CleanupRetry and PrepareAttempt once. The replacement
 requires confirmed termination of the first instance. A cleanup error ends the
 execution as failed and surfaces `cleanup_pending` in DynamoDB.
 
+When EC2 confirms temporary Spot capacity exhaustion in `Provision`, the
+orchestrator cleans up before entering `WaitForCapacity`. The job status shows
+`waiting_for_capacity`, the EC2 error, the retry count and the next retry time.
+The three delays are 60, 120 and 240 seconds, each with up to 15 seconds of
+jitter. Each retry uses a fresh EC2 request token under the original job,
+Spot cap and deadline. At least nine minutes must remain after the wait.
+The capacity retry budget is separate from build attempts after OOM or a
+lost heartbeat. A cleanup failure bypasses the wait and finalizes the job
+with `cleanup_pending`.
+
 The standard Spot pool has at least 32 GiB of RAM on both architectures. Its
 first attempt uses `max-jobs = 2` and `cores = 4`, followed by `1 / 2` when
 the retry is eligible. The large profile starts at `4 / 4` and retries at

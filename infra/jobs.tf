@@ -95,6 +95,7 @@ data "aws_iam_policy_document" "orchestrator" {
       "ec2:DescribeImages",
       "ec2:DescribeInstances",
       "ec2:DescribeLaunchTemplates",
+      "ec2:DescribeSpotInstanceRequests",
       "ec2:RunInstances",
     ]
     resources = ["*"]
@@ -181,6 +182,7 @@ resource "aws_lambda_function" "orchestrator" {
       INSTANCE_PROFILE   = aws_iam_instance_profile.local_runner.name
       SECURITY_GROUP_ID  = aws_security_group.runner.id
       SUBNET_IDS         = jsonencode(aws_subnet.builder[*].id)
+      SUBNET_ZONES       = jsonencode({ for subnet in aws_subnet.builder : subnet.id => subnet.availability_zone })
       NOTIFY_TOPIC_ARN   = aws_sns_topic.build_notifications.arn
       MONTHLY_BUDGET_USD = tostring(var.monthly_budget_usd)
     }
@@ -196,6 +198,12 @@ resource "aws_iam_role" "states" {
       Effect    = "Allow"
       Principal = { Service = "states.amazonaws.com" }
       Action    = "sts:AssumeRole"
+      Condition = {
+        StringEquals = { "aws:SourceAccount" = data.aws_caller_identity.current.account_id }
+        ArnEquals = {
+          "aws:SourceArn" = "arn:${data.aws_partition.current.partition}:states:${var.aws_region}:${data.aws_caller_identity.current.account_id}:stateMachine:${var.project_name}-build"
+        }
+      }
     }]
   })
 }
@@ -208,12 +216,18 @@ resource "aws_iam_role_policy" "states" {
     Statement = [{
       Effect   = "Allow"
       Action   = ["lambda:InvokeFunction"]
-      Resource = concat([aws_lambda_function.orchestrator.arn], aws_lambda_function.github_report[*].arn)
+      Resource = concat([aws_lambda_function.orchestrator.arn], aws_lambda_function.github_report[*].arn, aws_lambda_function.shared_workers[*].arn, aws_lambda_function.shared_worker_publisher[*].arn)
     }]
   })
 }
 
 locals {
+  github_report_retry = [{
+    ErrorEquals     = ["States.ALL"]
+    IntervalSeconds = 15
+    BackoffRate     = 2
+    MaxAttempts     = 5
+  }]
   job_task_retry = [{
     ErrorEquals     = ["Lambda.ServiceException", "Lambda.TooManyRequestsException", "States.Timeout", "ClientError"]
     IntervalSeconds = 3
@@ -234,8 +248,23 @@ resource "aws_sfn_state_machine" "build" {
 
   definition = jsonencode({
     Comment = "Agent-oriented Nix build orchestration"
-    StartAt = "SourceChoice"
+    StartAt = "ExecutionPolicy"
     States = merge({
+      ExecutionPolicy = {
+        Type = "Choice"
+        Choices = concat([
+          { Variable = "$.execution_policy", IsPresent = false, Next = "SourceChoice" },
+          { Variable = "$.execution_policy", StringEquals = "aws-spot", Next = "SourceChoice" },
+          ], var.enable_shared_worker_fixture ? [
+          { Variable = "$.execution_policy", StringEquals = "shared-worker", Next = "SharedEnqueue" },
+        ] : [])
+        Default = "UnsupportedExecutionPolicy"
+      }
+      UnsupportedExecutionPolicy = {
+        Type  = "Fail"
+        Error = "UnsupportedExecutionPolicy"
+        Cause = "The requested execution policy is unavailable"
+      }
       SourceChoice = {
         Type    = "Choice"
         Choices = [{ Variable = "$.github", IsPresent = true, Next = "Reserve" }]
@@ -313,7 +342,15 @@ resource "aws_sfn_state_machine" "build" {
         ResultPath = "$"
         Retry      = local.job_task_retry
         Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "Cleanup" }]
-        Next       = "WaitBuild"
+        Next       = "ProvisionChoice"
+      }
+      ProvisionChoice = {
+        Type = "Choice"
+        Choices = [{ And = [
+          { Variable = "$.build_state", IsPresent = true },
+          { Variable = "$.build_state", StringEquals = "failed" },
+        ], Next = "Cleanup" }]
+        Default = "WaitBuild"
       }
       WaitBuild = {
         Type    = "Wait"
@@ -367,7 +404,34 @@ resource "aws_sfn_state_machine" "build" {
         ResultPath = "$"
         Retry      = local.job_cleanup_retry
         Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.cleanup_error", Next = "Finalize" }]
-        Next       = "Finalize"
+        Next       = "CleanupChoice"
+      }
+      CleanupChoice = {
+        Type = "Choice"
+        Choices = [{ And = [
+          { Variable = "$.capacity_unavailable", IsPresent = true },
+          { Variable = "$.capacity_unavailable", BooleanEquals = true },
+        ], Next = "CapacityRetryDecision" }]
+        Default = "Finalize"
+      }
+      CapacityRetryDecision = {
+        Type       = "Task"
+        Resource   = aws_lambda_function.orchestrator.arn
+        Parameters = { action = "capacity_retry_decision", "job.$" = "$" }
+        ResultPath = "$"
+        Retry      = local.job_task_retry
+        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "Finalize" }]
+        Next       = "CapacityRetryChoice"
+      }
+      CapacityRetryChoice = {
+        Type    = "Choice"
+        Choices = [{ Variable = "$.capacity_wait_seconds", IsPresent = true, Next = "WaitForCapacity" }]
+        Default = "Finalize"
+      }
+      WaitForCapacity = {
+        Type        = "Wait"
+        SecondsPath = "$.capacity_wait_seconds"
+        Next        = "PrepareAttempt"
       }
       Finalize = {
         Type       = "Task"
@@ -381,7 +445,7 @@ resource "aws_sfn_state_machine" "build" {
       ReportChoice = {
         Type = "Choice"
         Choices = local.github_jobs_enabled ? [
-          { Variable = "$.github", IsPresent = true, Next = "ReportGitHub" }
+          { Variable = "$.github", IsPresent = true, Next = "ReportGitHubContext" }
         ] : [{ Variable = "$.github", IsPresent = true, Next = "Failed" }]
         Default = "DoneChoice"
       }
@@ -402,19 +466,20 @@ resource "aws_sfn_state_machine" "build" {
         Error = "BuildFailed"
         Cause = "remote Nix build failed, was interrupted, or timed out (see the jobs table and SSM status parameter for the build error)"
       }
-      }, local.github_jobs_enabled ? {
-      ReportGitHub = {
-        Type       = "Task"
-        Resource   = aws_lambda_function.github_report[0].arn
-        ResultPath = null
-        Retry = [{
-          ErrorEquals     = ["States.ALL"]
-          IntervalSeconds = 15
-          BackoffRate     = 2
-          MaxAttempts     = 5
-        }]
-        Next = "DoneChoice"
-      }
-    } : {})
+      }, local.shared_worker_states, local.shared_publication_states, { for name, state in {
+        ReportGitHubContext = {
+          Type       = "Pass"
+          Parameters = { "execution_arn.$" = "$$.Execution.Id" }
+          ResultPath = "$.github_authorization"
+          Next       = "ReportGitHub"
+        }
+        ReportGitHub = {
+          Type       = "Task"
+          Resource   = one(aws_lambda_function.github_report[*].arn)
+          ResultPath = null
+          Retry      = local.github_report_retry
+          Next       = "DoneChoice"
+        }
+    } : name => state if local.github_jobs_enabled })
   })
 }

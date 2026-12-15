@@ -15,6 +15,10 @@ on:
       profile:
         type: string
         default: standard
+      execution_policy:
+        description: aws-spot or an operator-approved shared-worker recipe
+        type: string
+        default: aws-spot
       workload:
         type: string
         default: throughput
@@ -71,15 +75,27 @@ jobs:
           SYSTEM: ${{ inputs.system }}
           PROFILE: ${{ inputs.profile }}
           WORKLOAD: ${{ inputs.workload }}
+          EXECUTION_POLICY: ${{ inputs.execution_policy }}
           VERIFICATION: ${{ inputs.verification_script }}
         run: |
           set -euo pipefail
+          proof=""
+          if [[ "$EXECUTION_POLICY" == "shared-worker" ]]; then
+            oidc_response="$(curl --fail --silent --show-error --max-time 10 \
+              -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com")"
+            proof="$(jq -er '.value | strings' <<<"$oidc_response")"
+            printf '::add-mask::%s\n' "$proof"
+          fi
           # shellcheck disable=SC2016
           payload=$(jq -cn --arg commit "$GITHUB_SHA" --arg attribute "$ATTRIBUTE" \
             --arg system "$SYSTEM" --arg profile "$PROFILE" --arg workload "$WORKLOAD" \
+            --arg execution_policy "$EXECUTION_POLICY" \
+            --arg github_proof "$proof" \
             --arg verification "$VERIFICATION" --arg run_id "$GITHUB_RUN_ID" \
             --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
-            '{$commit,$attribute,$system,$profile,$workload,$verification,$run_id,$run_attempt}')
+            '{$commit,$attribute,$system,$profile,$workload,$execution_policy,$verification,$run_id,$run_attempt}
+               + (if $github_proof == "" then {} else {$github_proof} end)')
           response="$RUNNER_TEMP/nix-job-response.json"
           invoke=$(aws lambda invoke --function-name "$FUNCTION" --cli-binary-format raw-in-base64-out \
             --payload "$payload" "$response")

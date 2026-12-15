@@ -12,6 +12,8 @@ contains optional, public, read-only references; generic code does not default
 to any reference deployment.
 
 For GitHub CI/CD, see the [orchestrated GitHub Actions workflow](docs/github-ci.md).
+See the [roadmap](docs/roadmap.md) for planned reliability, monitoring, estimation,
+and commercial pilot work.
 
 ## What it provides
 

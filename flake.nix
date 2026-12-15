@@ -25,6 +25,20 @@
         inherit system;
         config.allowUnfree = true;
       };
+      workerImage = pkgs: modules:
+        let
+          guest = nixpkgs.lib.nixosSystem {
+            system = "x86_64-linux";
+            modules = [ ./tests/worker-vm/guest.nix ./tests/worker-vm/offline-build.nix ] ++ modules;
+          };
+        in import (nixpkgs + "/nixos/lib/make-disk-image.nix") {
+          inherit pkgs;
+          inherit (guest) config lib;
+          name = "nix-build-worker-image";
+          format = "raw";
+          diskSize = "auto";
+          additionalSpace = "1024M";
+        };
     in {
       lib = {
         deployments = deploymentReferences;
@@ -33,6 +47,11 @@
       packages = forAllSystems (system:
         let
           pkgs = packagesFor system;
+          portable = import ./tests/worker-vm/portable.nix {
+            inherit pkgs;
+            source = ./nix_aws;
+            guestImage = workerImage pkgs [ ];
+          };
           nix-aws = pkgs.python3Packages.buildPythonApplication {
             pname = "nix-aws-build";
             version = "0.1.0";
@@ -64,6 +83,16 @@
         in {
           inherit nix-aws;
           default = nix-aws;
+        } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          worker-vm-image = workerImage pkgs [ ];
+          worker-publisher-image = import ./infra/publisher-image.nix { inherit pkgs; };
+          worker-runtime = portable.runtime;
+          worker-artifacts = portable.artifacts;
+        } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          worker-vm-limits = import ./tests/worker-vm/limits.nix {
+            inherit pkgs;
+            image = workerImage pkgs [ ./tests/worker-vm/fixture.nix ];
+          };
         });
 
       devShells = forAllSystems (system:
@@ -90,9 +119,13 @@
         });
 
       checks = forAllSystems (system:
-        let pkgs = nixpkgs.legacyPackages.${system};
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          hybridFixture = import ./tests/fixture/hybrid.nix { inherit pkgs; };
         in {
           fixture = pkgs.callPackage ./tests/fixture/package.nix { };
+          hybrid-fixture = hybridFixture.package;
+          hybrid-fixture-request = hybridFixture.request;
           cli-unit = self.packages.${system}.nix-aws;
         });
     };

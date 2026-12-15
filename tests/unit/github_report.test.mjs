@@ -2,7 +2,23 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { test } from "node:test";
 
-import { publish } from "../../infra/lambda/github_report.mjs";
+import { checkSubmission, publish } from "../../infra/lambda/github_report.mjs";
+
+test("shared result must match the authenticated submission", () => {
+  const job = {
+    github: {
+      repository: "owner/repository", repository_id: "123", commit: "a".repeat(40),
+      attribute: "target", run_id: "1", run_attempt: "2", execution: "the-execution",
+    },
+    system: "x86_64-linux", profile: "standard", workload: "throughput",
+    execution_policy: "shared-worker",
+  };
+  const saved = JSON.stringify(job);
+  assert.doesNotThrow(() => checkSubmission(job, saved));
+  assert.throws(() => checkSubmission(job, undefined), /authenticated GitHub submission/);
+  assert.throws(() => checkSubmission({ ...job, execution_policy: "aws-spot" }, saved));
+  assert.throws(() => checkSubmission({ ...job, github: { ...job.github, commit: "b".repeat(40) } }, saved));
+});
 
 test("reports the exact SHA and updates the same Check on delivery retry", async (t) => {
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });

@@ -1,0 +1,466 @@
+"""Central queue for the opt-in shared-worker fixture."""
+
+import base64
+import binascii
+import hashlib
+import json
+import os
+import re
+import secrets
+import time
+from datetime import datetime
+from hmac import compare_digest
+
+
+class Rejected(ValueError):
+    """Invalid request or state transition."""
+
+
+class Unauthorized(Rejected):
+    """Presented credentials do not authenticate the worker."""
+
+
+class QueueConflict(RuntimeError):
+    """Concurrent write prevented the operation."""
+
+
+def identifier(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", value):
+        raise Rejected("Invalid identifier")
+    return value
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+class DynamoQueue:
+    def __init__(self, client, table):
+        self.client = client
+        self.table = table
+
+    def get(self, key):
+        response = self.client.get_item(
+            TableName=self.table, Key={"id": {"S": key}}, ConsistentRead=True,
+        )
+        item = response.get("Item")
+        if item is None:
+            return 0, {}
+        return int(item["version"]["N"]), json.loads(item["record"]["S"])
+
+    def candidates(self, scope, now):
+        response = self.client.query(
+            TableName=self.table, IndexName="pending", Limit=16,
+            KeyConditionExpression="queue_scope = :scope AND queue_order > :now",
+            ExpressionAttributeValues={":scope": {"S": scope}, ":now": {"S": f"{now:012d}~"}},
+        )
+        return [item["id"]["S"] for item in response["Items"]]
+
+    def write(self, *changes):
+        requests = []
+        for key, version, record in changes:
+            item = {"id": {"S": key}, "version": {"N": str(version + 1)},
+                    "record": {"S": json.dumps(record)}}
+            if record.get("state") == "queued":
+                item["queue_scope"] = {"S": record["scope"]}
+                item["queue_order"] = {"S": f"{record['deadline']:012d}#{key}"}
+            put = {"TableName": self.table, "Item": item}
+            if version:
+                put["ConditionExpression"] = "#version = :previous"
+                put["ExpressionAttributeNames"] = {"#version": "version"}
+                put["ExpressionAttributeValues"] = {":previous": {"N": str(version)}}
+            else:
+                put["ConditionExpression"] = "attribute_not_exists(#id)"
+                put["ExpressionAttributeNames"] = {"#id": "id"}
+            requests.append({"Put": put})
+        try:
+            self.client.transact_write_items(TransactItems=requests)
+        except self.client.exceptions.TransactionCanceledException as exc:
+            codes = {entry.get("Code") for entry in exc.response.get("CancellationReasons", [])}
+            if codes - {"None"} and codes <= {"None", "ConditionalCheckFailed", "TransactionConflict"}:
+                raise QueueConflict from exc
+            raise
+
+
+_NAR_ID = r"[0123456789abcdfghijklmnpqrsvwxyz]{32}"
+
+
+class S3Staging:
+    def __init__(self, client, bucket, clock=time.time):
+        self.client = client
+        self.bucket = bucket
+        self.clock = clock
+
+    def grant(self, candidate, store_hash, expires_at):
+        if not isinstance(store_hash, str) or not re.fullmatch(_NAR_ID, store_hash):
+            raise Rejected("Invalid store hash")
+        response = self.client.get_object(
+            Bucket=self.bucket, Key=f"manifests/{candidate['job']}.json",
+        )
+        with response["Body"] as body:
+            data = body.read(65537)
+        if len(data) > 65536 or hashlib.sha256(data).hexdigest() != candidate["staging_manifest_sha256"]:
+            raise Rejected("Staging manifest does not match the job")
+        manifest = json.loads(data)
+        if any(manifest.get(field) != candidate[field] for field in ("job", "project", "system")):
+            raise Rejected("Staging manifest belongs to a different job")
+        paths = manifest["paths"]
+        by_hash = {}
+        for path, meta in paths.items():
+            match = re.fullmatch(rf"/nix/store/({_NAR_ID})-[A-Za-z0-9+._?=-]{{1,211}}", path)
+            size = meta["narSize"]
+            nar_hash = meta["narHash"]
+            if (not match or match[1] in by_hash or type(size) is not int or size < 1
+                    or not re.fullmatch(r"sha256-[a-zA-Z0-9+/]{43}=", nar_hash)):
+                raise Rejected("Invalid staging NAR metadata")
+            by_hash[match[1]] = (size, nar_hash.removeprefix("sha256-"))
+        if (len(by_hash) > 64 or sum(size for size, _ in by_hash.values()) > 64 * 1024**2
+                or store_hash not in by_hash):
+            raise Rejected("Staging NAR is outside the authorized fixture")
+        size, checksum = by_hash[store_hash]
+        expires_in = min(45, int(expires_at - self.clock()) - 1)
+        if expires_in < 1:
+            raise Rejected("Lease expired while preparing upload")
+        key = f"attempts/{candidate['job']}/{candidate['attempt']}/{candidate['result_ref']}/{store_hash}.nar"
+        url = self.client.generate_presigned_url(
+            "put_object",
+            Params={"Bucket": self.bucket, "Key": key, "ContentLength": size,
+                    "ChecksumSHA256": checksum, "IfNoneMatch": "*"},
+            ExpiresIn=expires_in,
+            HttpMethod="PUT",
+        )
+        return {"url": url, "result_ref": candidate["result_ref"], "headers": {
+            "Content-Length": str(size), "x-amz-checksum-sha256": checksum, "If-None-Match": "*",
+        }}
+
+
+class Coordinator:
+    def __init__(self, store, clock=time.time):
+        self.store = store
+        self.clock = clock
+
+    def enqueue(self, key, job, start):
+        project = identifier(job["project"])
+        system = job["system"]
+        ttl = job["ttl_seconds"]
+        manifest_digest = job.get("staging_manifest_sha256")
+        worker_plan = job.get("worker_plan")
+        if manifest_digest is not None and (not isinstance(manifest_digest, str)
+                                            or not re.fullmatch(r"[a-f0-9]{64}", manifest_digest)):
+            raise Rejected("Invalid staging manifest digest")
+        if worker_plan is not None and (
+            not isinstance(worker_plan, dict)
+            or set(worker_plan) != {"commit", "attribute", "expression_sha256", "store_path"}
+            or any(not isinstance(value, str) for value in worker_plan.values())
+            or not re.fullmatch(r"[a-f0-9]{40}", worker_plan["commit"])
+            or not re.fullmatch(r"[a-f0-9]{64}", worker_plan["expression_sha256"])
+            or not re.fullmatch(rf"/nix/store/{_NAR_ID}-[A-Za-z0-9+._?=-]{{1,211}}", worker_plan["store_path"])
+            or len(worker_plan["attribute"]) > 160
+            or not re.fullmatch(r"[A-Za-z0-9_+-]+(?:\.[A-Za-z0-9_+-]+)*", worker_plan["attribute"])
+            or not manifest_digest
+        ):
+            raise Rejected("Invalid pinned worker plan")
+        if (system not in ("x86_64-linux", "aarch64-linux") or job.get("target") != ".#fixture"
+                or type(ttl) is not int or not 1 <= ttl <= 900):
+            raise Rejected("Shared execution accepts bounded fixture jobs")
+        deadline = int(datetime.fromisoformat(start).timestamp()) + ttl
+        scope = f"{project}/{system}"
+        version, row = self.store.get(key)
+        if not version:
+            self.store.write((key, version, {
+                "scope": scope, "target": ".#fixture", "deadline": deadline,
+                "state": "queued", "attempt": 0, "staging_manifest_sha256": manifest_digest,
+            } | ({"worker_plan": worker_plan} if worker_plan is not None else {})))
+        elif (row["scope"], row["deadline"], row.get("staging_manifest_sha256"), row.get("worker_plan")) != (
+                scope, deadline, manifest_digest, worker_plan):
+            raise Rejected("Execution already has different inputs")
+        return self.status(key)
+
+    def status(self, key):
+        _, row = self.store.get(key)
+        state = row["state"]
+        if self.clock() >= row["deadline"]:
+            state = {"queued": "expired", "assigned": "cleanup_pending"}.get(state, state)
+        status = {"state": state, "attempt": row["attempt"], "result_ref": row.get("result_ref")}
+        if state == "published":
+            status["store_path"] = row["published_store_path"]
+        return status
+
+    def publication_candidate(self, key):
+        _, row = self.store.get(key)
+        if row.get("state") != "staged":
+            raise Rejected("Execution has no eligible staged result")
+        project, system = row["scope"].split("/")
+        return {
+            "state": "staged", "job": key.removeprefix("job#"), "project": project,
+            "system": system, "target": row["target"], "attempt": row["attempt"],
+            "result_ref": row["result_ref"],
+        } | ({"staging_manifest_sha256": row["staging_manifest_sha256"]}
+             if row.get("staging_manifest_sha256") else {})
+
+    def mark_published(self, key, receipt):
+        version, row = self.store.get(key)
+        path = receipt.get("store_path")
+        if (row.get("state") not in ("staged", "published") or not row.get("staging_manifest_sha256")
+                or receipt.get("job") != key.removeprefix("job#")
+                or type(receipt.get("attempt")) is not int or receipt["attempt"] != row["attempt"]
+                or receipt.get("result_ref") != row["result_ref"]
+                or not isinstance(path, str)
+                or not re.fullmatch(rf"/nix/store/{_NAR_ID}-[A-Za-z0-9+._?=-]{{1,211}}", path)):
+            raise Rejected("Publication receipt does not match the accepted attempt")
+        if row["state"] == "published":
+            if row["published_store_path"] != path:
+                raise Rejected("Publication receipt disagrees with the verified output")
+        else:
+            row.update(state="published", published_store_path=path)
+            self.store.write((key, version, row))
+        return {"state": "published", "attempt": row["attempt"], "store_path": path}
+
+    def invite(self, host, project, system):
+        if system not in ("x86_64-linux", "aarch64-linux"):
+            raise Rejected("Unsupported system")
+        key = f"host#{identifier(host)}"
+        version, worker = self.store.get(key)
+        now = int(self.clock())
+        if version and worker.get("invitation_deadline", now + 1) > now:
+            raise Rejected("Host is already registered or has an active invitation")
+        token = secrets.token_hex(32)
+        self.store.write((key, version, {
+            "scope": f"{identifier(project)}/{system}", "invitation": digest(token),
+            "invitation_deadline": now + 600, "mode": "observe",
+        }))
+        return {"invitation": token}
+
+    def enroll(self, host, invitation):
+        key = f"host#{identifier(host)}"
+        version, worker = self.store.get(key)
+        if (not compare_digest(worker.get("invitation", ""), digest(identifier(invitation)))
+                or self.clock() >= worker["invitation_deadline"]):
+            raise Unauthorized("Invitation invalid or expired")
+        token = secrets.token_hex(32)
+        self.store.write((key, version, {
+            "scope": worker["scope"], "mode": "observe", "credential": digest(token),
+        }))
+        return {"token": token}
+
+    def set_mode(self, host, mode, project=None):
+        key = f"host#{identifier(host)}"
+        version, worker = self.store.get(key)
+        if (not worker.get("credential") or worker["mode"] == "revoked"
+                or mode not in ("enabled", "draining", "revoked")
+                or (mode == "enabled" and worker["scope"].split("/")[0] != project)):
+            raise Rejected("Worker mode change rejected")
+        worker["mode"] = "disabled" if mode == "draining" and not worker.get("job") else mode
+        self.store.write((key, version, worker))
+        return {"mode": worker["mode"]}
+
+    def _worker(self, host, token):
+        key = f"host#{identifier(host)}"
+        version, worker = self.store.get(key)
+        if not compare_digest(worker.get("credential", ""), digest(identifier(token))):
+            raise Unauthorized("Worker authentication failed")
+        return key, version, worker
+
+    def _assignment(self, key, row):
+        return {"state": "assigned", "lease": row["lease"], "job": key.removeprefix("job#"),
+                "target": row["target"], "valid_for_seconds": max(0, int(row["expires"] - self.clock()))} | (
+                    {"worker_plan": row["worker_plan"]} if "worker_plan" in row else {}
+                )
+
+    def claim(self, host, token, session, ready):
+        host_key, host_version, worker = self._worker(host, token)
+        identifier(session)
+        if type(ready) is not bool:
+            raise Rejected("Readiness must be boolean")
+        now = int(self.clock())
+        if key := worker.get("job"):
+            _, row = self.store.get(key)
+            if row.get("lease") != worker["lease"]:
+                raise QueueConflict("Worker changed while reading its active assignment")
+            if (row["session"] == session and row["expires"] > now and ready
+                    and worker["mode"] in ("enabled", "draining")):
+                return self._assignment(key, row)
+            return {"state": "cleanup_required", "lease": worker["lease"]}
+        if worker["mode"] != "enabled" or not ready:
+            return {"state": "idle"}
+        for key in self.store.candidates(worker["scope"], now):
+            version, row = self.store.get(key)
+            if (row.get("state") != "queued" or row["scope"] != worker["scope"]
+                    or row["deadline"] <= now):
+                continue
+            row.update(state="assigned", session=session, lease=secrets.token_hex(24),
+                       expires=min(row["deadline"], now + 60), attempt=row["attempt"] + 1)
+            worker.update(job=key, lease=row["lease"])
+            self.store.write((host_key, host_version, worker), (key, version, row))
+            return self._assignment(key, row)
+        return {"state": "idle"}
+
+    def _active(self, worker, lease):
+        if not worker.get("job") or worker["lease"] != lease:
+            raise Rejected("Lease does not belong to worker")
+        key = worker["job"]
+        version, row = self.store.get(key)
+        if row.get("lease") != lease or row["state"] != "assigned":
+            raise QueueConflict("Worker changed while reading its active assignment")
+        return key, version, row
+
+    def renew(self, host, token, lease, session):
+        host_key, host_version, worker = self._worker(host, token)
+        key, version, row = self._active(worker, lease)
+        now = int(self.clock())
+        if (row["session"] != session or row["expires"] <= now
+                or worker["mode"] not in ("enabled", "draining")):
+            raise Rejected("Lease cannot be renewed")
+        row["expires"] = min(row["deadline"], now + 60)
+        self.store.write((host_key, host_version, worker), (key, version, row))
+        return {"valid_for_seconds": max(0, int(row["expires"] - self.clock()))}
+
+    def upload_grant(self, host, token, lease, session, store_hash, staging):
+        _, _, worker = self._worker(host, token)
+        key, _, row = self._active(worker, lease)
+        if (row["session"] != session or row["expires"] - self.clock() < 2
+                or not row.get("staging_manifest_sha256")
+                or worker["mode"] not in ("enabled", "draining")):
+            raise Rejected("Lease cannot get an upload grant")
+        project, system = row["scope"].split("/")
+        return staging.grant({
+            "job": key.removeprefix("job#"), "project": project, "system": system,
+            "attempt": row["attempt"], "result_ref": lease,
+            "staging_manifest_sha256": row["staging_manifest_sha256"],
+        }, store_hash, row["expires"])
+
+    def release(self, host, token, lease, session, stopped, result_ref=None):
+        host_key, host_version, worker = self._worker(host, token)
+        identifier(lease)
+        if stopped is not True:
+            raise Rejected("Worker stop must be confirmed")
+        if worker.get("last_release") == lease:
+            return {"state": worker.get("last_release_state", "released")}
+        key, version, row = self._active(worker, lease)
+        now = int(self.clock())
+        live = row["expires"] > now and worker["mode"] in ("enabled", "draining")
+        if live and row["session"] != session:
+            raise Rejected("Only the owning session can release a live lease")
+        state = "failed"
+        if live and result_ref is not None:
+            if row.get("staging_manifest_sha256") and result_ref != lease:
+                raise Rejected("Result must point to this attempt's staging prefix")
+            row["result_ref"] = identifier(result_ref)
+            state = "staged"
+        elif row["deadline"] <= now:
+            state = "expired"
+        elif row["attempt"] < 2:
+            state = "queued"
+        row["state"] = state
+        for field in ("lease", "session", "expires"):
+            del row[field]
+        del worker["job"], worker["lease"]
+        worker["last_release"] = lease
+        worker["last_release_state"] = state
+        if worker["mode"] == "draining":
+            worker["mode"] = "disabled"
+        self.store.write((host_key, host_version, worker), (key, version, row))
+        return {"state": state}
+
+
+def dispatch(coordinator, event):
+    action = event["action"]
+    if action in ("enqueue", "status", "publication_candidate", "mark_published"):
+        key = f"job#{digest(event['execution_id'])}"
+        if action == "enqueue":
+            return coordinator.enqueue(key, event["job"], event["start"])
+        if action == "publication_candidate":
+            return coordinator.publication_candidate(key)
+        if action == "mark_published":
+            return coordinator.mark_published(key, event["receipt"])
+        return coordinator.status(key)
+    method = {
+        "invite": coordinator.invite, "enroll": coordinator.enroll,
+        "set_mode": coordinator.set_mode, "claim": coordinator.claim,
+        "renew": coordinator.renew, "release": coordinator.release,
+    }.get(action)
+    if method is None:
+        raise Rejected("Unsupported action")
+    return method(**event["request"])
+
+
+def _coordinator():
+    import boto3
+
+    return Coordinator(DynamoQueue(boto3.client("dynamodb"), os.environ["QUEUE_TABLE"]))
+
+
+def lambda_handler(event, context):
+    return dispatch(_coordinator(), event)
+
+
+def _response(status, payload):
+    return {"statusCode": status, "body": json.dumps(payload),
+            "headers": {"content-type": "application/json", "cache-control": "no-store"}}
+
+
+def worker_http(coordinator, event, staging=None):
+    """API Gateway HTTP API v2 adapter. The route and credential source are fixed."""
+    route = event.get("routeKey")
+    routes = ("POST /enroll", "POST /claim", "POST /renew", "POST /release")
+    if route not in routes and not (route == "POST /upload" and staging is not None):
+        return _response(404, {"error": "unknown_route"})
+    headers = event.get("headers") or {}
+    if headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        return _response(415, {"error": "json_required"})
+    raw = event.get("body")
+    try:
+        if not isinstance(raw, str) or not 0 < len(raw) <= 5500:
+            return _response(413, {"error": "invalid_body_size"})
+        body = base64.b64decode(raw, validate=True) if event.get("isBase64Encoded") else raw.encode()
+        if not 0 < len(body) <= 4096:
+            return _response(413, {"error": "invalid_body_size"})
+        request = json.loads(body)
+        if not isinstance(request, dict):
+            raise TypeError("Object required")
+        host = identifier(request["host"])
+        if route == "POST /enroll":
+            reply = coordinator.enroll(host, request["invitation"]) | {"mode": "observe"}
+        else:
+            scheme, _, token = headers.get("authorization", "").partition(" ")
+            if scheme.lower() != "bearer" or not re.fullmatch(r"[a-f0-9]{64}", token):
+                return _response(401, {"error": "worker_credential_required"})
+            session = identifier(request["session"])
+            if route == "POST /claim":
+                reply = coordinator.claim(host, token, session, ready=request["ready"])
+            elif route == "POST /renew":
+                reply = coordinator.renew(host, token, identifier(request["lease"]), session)
+            elif route == "POST /upload":
+                reply = coordinator.upload_grant(
+                    host, token, identifier(request["lease"]), session, request["store_hash"], staging,
+                )
+            else:
+                reply = coordinator.release(host, token, identifier(request["lease"]), session,
+                                            stopped=request["stopped"],
+                                            result_ref=request.get("result_ref"))
+    except Unauthorized:
+        return _response(403, {"error": "worker_authentication_failed"})
+    except Rejected:
+        return _response(409, {"error": "worker_request_rejected"})
+    except QueueConflict:
+        return _response(503, {"error": "queue_contention"})
+    except (binascii.Error, KeyError, TypeError, UnicodeError, ValueError):
+        return _response(400, {"error": "malformed_request"})
+    return _response(200, reply)
+
+
+def worker_http_handler(event, context):
+    staging = None
+    if bucket := os.environ.get("STAGING_BUCKET"):
+        import boto3
+        from botocore.config import Config
+
+        region = os.environ["AWS_REGION"]
+        dns_suffix = "amazonaws.com.cn" if region.startswith("cn-") else "amazonaws.com"
+        # Boto3 can select the global virtual-host endpoint when presigning an upload.
+        client = boto3.client(
+            "s3", region_name=region, endpoint_url=f"https://s3.{region}.{dns_suffix}",
+            config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}),
+        )
+        staging = S3Staging(client, bucket)
+    return worker_http(_coordinator(), event, staging)

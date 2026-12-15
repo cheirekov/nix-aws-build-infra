@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import importlib.util
 import json
 import sys
@@ -18,6 +20,7 @@ def submit(monkeypatch):
     monkeypatch.setenv("REPOSITORY", "owner/allowed")
     monkeypatch.setenv("REPOSITORY_ID", "123")
     monkeypatch.setenv("BUILD_STATE_MACHINE_ARN", "arn:aws:states:region:account:stateMachine:build")
+    monkeypatch.setenv("SUBMISSIONS_TABLE", "submission-table")
     path = Path(__file__).resolve().parents[2] / "infra/lambda/github_submit.py"
     spec = importlib.util.spec_from_file_location("github_submit_test", path)
     module = importlib.util.module_from_spec(spec)
@@ -42,7 +45,11 @@ def test_submission_binds_repository_and_commit_and_ignores_extra_fields(submit)
     assert payload["commit"] == "a" * 40
     assert payload["github"]["repository_id"] == "123"
     assert payload["verification"] == "scripts/verify.sh"
+    assert (payload["execution_policy"], payload["trust_domain"]) == ("aws-spot", "github:123")
     assert result["execution_arn"].endswith(sent["name"])
+    row = client.put_item.call_args.kwargs["Item"]
+    assert row["execution_arn"]["S"] == result["execution_arn"]
+    assert json.loads(row["job"]["S"])["github"] == payload["github"]
 
 
 def test_submission_replay_returns_same_execution(submit):
@@ -53,9 +60,58 @@ def test_submission_replay_returns_same_execution(submit):
     assert handler(_request(run_attempt="2"), None)["execution_arn"] != first["execution_arn"]
 
 
+def test_hybrid_submits_only_pinned_recipe_and_exact_manifest(submit, monkeypatch):
+    handler, client = submit
+    expected = _request(verification="", execution_policy="shared-worker")
+    recipe = {key: expected[key] for key in ("commit", "attribute", "profile", "system", "workload")} | {
+        "project": "trusted-project",
+        "store_path": f"/nix/store/{'a' * 32}-hybrid-result",
+        "expression_sha256": "b" * 64,
+        "nar_hash": "sha256-" + "c" * 43 + "=",
+        "nar_size": 168,
+        "ttl_seconds": 360,
+    }
+    monkeypatch.setenv("HYBRID_RECIPE", json.dumps(recipe))
+    monkeypatch.setenv("HYBRID_STAGING_BUCKET", "stage")
+    monkeypatch.setenv("GITHUB_PROOF_ROLE_ARN", "arn:aws:iam::123456789012:role/repository-submit")
+    claims = {
+        "iss": "https://token.actions.githubusercontent.com", "aud": "sts.amazonaws.com",
+        "repository_id": "123", "repository": "owner/allowed", "sha": expected["commit"],
+        "run_id": expected["run_id"], "run_attempt": expected["run_attempt"],
+        "event_name": "workflow_dispatch", "sub": "repo:owner/allowed:environment:aws-build",
+    }
+    encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    expected["github_proof"] = f"header.{encoded}.signature"
+    client.assume_role_with_web_identity.return_value = {"SubjectFromWebIdentity": claims["sub"]}
+    with pytest.raises(ValueError, match="does not match"):
+        handler(expected | {"commit": "d" * 40}, None)
+    with pytest.raises(ValueError, match="verifier"):
+        handler(expected | {"verification": "scripts/verify.sh"}, None)
+    with pytest.raises(ValueError, match="OIDC job identity"):
+        handler(expected | {"run_id": "987"}, None)
+    with pytest.raises(ValueError, match="signed GitHub job identity"):
+        handler(expected | {"github_proof": ""}, None)
+    client.start_execution.assert_not_called()
+    client.put_object.assert_not_called()
+
+    result = handler(expected, None)
+    payload = json.loads(client.start_execution.call_args.kwargs["input"])
+    job = hashlib.sha256(result["execution_arn"].encode()).hexdigest()
+    upload = client.put_object.call_args.kwargs
+    assert upload["IfNoneMatch"] == "*"
+    assert upload["Key"] == f"manifests/{job}.json"
+    assert hashlib.sha256(upload["Body"]).hexdigest() == payload["staging_manifest_sha256"]
+    assert json.loads(upload["Body"])["root"] == recipe["store_path"]
+    assert payload["execution_policy"] == "shared-worker"
+    assert payload["worker_plan"]["commit"] == expected["commit"]
+    assert payload["worker_plan"]["expression_sha256"] == recipe["expression_sha256"]
+    assert "github_proof" not in payload
+    assert client.assume_role_with_web_identity.call_args.kwargs["WebIdentityToken"] == expected["github_proof"]
+
+
 @pytest.mark.parametrize(
     "extra", [{"commit": "main"}, {"verification": "../evil.sh"}, {"profile": "standard"},
-              {"attribute": ".#br"}],
+              {"attribute": ".#br"}, {"execution_policy": "shared-worker"}],
 )
 def test_invalid_requests_never_start_aws_execution(submit, extra):
     handler, client = submit

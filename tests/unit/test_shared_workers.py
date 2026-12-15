@@ -1,0 +1,495 @@
+"""Exercise the coordinator against a local transactional DynamoDB double."""
+
+import hashlib
+import json
+import shutil
+import ssl
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import import_module
+from io import BytesIO
+from threading import Barrier, Lock, Thread
+from types import SimpleNamespace
+
+import pytest
+
+from nix_aws.worker_client import WorkerClient, run_worker_fixture
+from nix_aws.worker_vm import ProtectionSample, VmLimits
+
+shared_workers = import_module("infra.lambda.shared_workers")
+Coordinator = shared_workers.Coordinator
+DynamoQueue = shared_workers.DynamoQueue
+QueueConflict = shared_workers.QueueConflict
+Rejected = shared_workers.Rejected
+dispatch = shared_workers.dispatch
+
+
+class TransactionCanceled(Exception):
+    def __init__(self, code):
+        self.response = {"CancellationReasons": [{"Code": code}]}
+
+
+class FakeDynamo:
+    exceptions = SimpleNamespace(TransactionCanceledException=TransactionCanceled)
+
+    def __init__(self):
+        self.items = {}
+        self.lock = Lock()
+        self.before_write = None
+
+    def get_item(self, *, TableName, Key, ConsistentRead):
+        assert TableName == "test" and ConsistentRead
+        with self.lock:
+            item = self.items.get(Key["id"]["S"])
+            return {"Item": deepcopy(item)} if item else {}
+
+    def query(self, *, TableName, IndexName, Limit, KeyConditionExpression,
+              ExpressionAttributeValues):
+        assert TableName == "test" and IndexName == "pending"
+        assert KeyConditionExpression == "queue_scope = :scope AND queue_order > :now"
+        scope = ExpressionAttributeValues[":scope"]
+        cutoff = ExpressionAttributeValues[":now"]["S"]
+        with self.lock:
+            rows = sorted(
+                (i for i in self.items.values() if i.get("queue_scope") == scope
+                 and i["queue_order"]["S"] > cutoff),
+                key=lambda i: i["queue_order"]["S"],
+            )
+            return {"Items": [{"id": i["id"]} for i in rows[:Limit]]}
+
+    def transact_write_items(self, *, TransactItems):
+        if self.before_write:
+            self.before_write()
+        with self.lock:
+            for request in TransactItems:
+                put = request["Put"]
+                assert put["TableName"] == "test"
+                existing = self.items.get(put["Item"]["id"]["S"])
+                if put["ConditionExpression"] == "attribute_not_exists(#id)":
+                    assert put["ExpressionAttributeNames"] == {"#id": "id"}
+                    valid = existing is None
+                else:
+                    assert put["ConditionExpression"] == "#version = :previous"
+                    assert put["ExpressionAttributeNames"] == {"#version": "version"}
+                    valid = existing and existing["version"] == put["ExpressionAttributeValues"][":previous"]
+                if not valid:
+                    raise TransactionCanceled("ConditionalCheckFailed")
+            for request in TransactItems:
+                item = request["Put"]["Item"]
+                self.items[item["id"]["S"]] = deepcopy(item)
+
+
+@pytest.fixture
+def queue():
+    client = FakeDynamo()
+    clock = [1_800_000_000.0]
+    return client, clock, Coordinator(DynamoQueue(client, "test"), clock=lambda: clock[0])
+
+
+def launch(coordinator, now, execution="execution-1", **overrides):
+    return dispatch(coordinator, {
+        "action": "enqueue", "execution_id": execution,
+        "start": datetime.fromtimestamp(now, tz=UTC).isoformat(),
+        "job": {"project": "demo", "system": "x86_64-linux", "target": ".#fixture",
+                "ttl_seconds": 180, **overrides},
+    })
+
+
+def status(coordinator, execution="execution-1"):
+    return dispatch(coordinator, {"action": "status", "execution_id": execution})
+
+
+def enroll(coordinator, host="host-a", project="demo", system="x86_64-linux"):
+    invite = coordinator.invite(host, project, system)["invitation"]
+    token = coordinator.enroll(host, invite)["token"]
+    coordinator.set_mode(host, "enabled", project)
+    return token
+
+
+def test_staging_and_execution_identity(queue):
+    client, clock, coordinator = queue
+    assert launch(coordinator, clock[0])["state"] == "queued"
+    assert launch(coordinator, clock[0])["attempt"] == 0
+    with pytest.raises(Rejected, match="different inputs"):
+        launch(coordinator, clock[0], ttl_seconds=181)
+    for overrides in ({"target": ".#arbitrary"}, {"ttl_seconds": True}, {"ttl_seconds": 901}):
+        with pytest.raises(Rejected, match="bounded fixture"):
+            launch(coordinator, clock[0], **overrides)
+    token = enroll(coordinator)
+    lease = coordinator.claim("host-a", token, "session", True)["lease"]
+    result = coordinator.release("host-a", token, lease, "session", True, "fixture-output")
+    assert result == {"state": "staged"}
+    assert status(coordinator) == {"state": "staged", "attempt": 1, "result_ref": "fixture-output"}
+    assert coordinator.release("host-a", token, lease, "session", True) == {"state": "staged"}
+    assert token not in json.dumps(client.items)
+
+
+@pytest.mark.parametrize("same_host", [True, False])
+def test_two_claims_cannot_own_one_slot_or_job(queue, same_host):
+    client, clock, coordinator = queue
+    launch(coordinator, clock[0])
+    token_a = enroll(coordinator)
+    token_b = token_a if same_host else enroll(coordinator, "host-b")
+    other = Coordinator(DynamoQueue(client, "test"), clock=lambda: clock[0])
+    if same_host:
+        launch(coordinator, clock[0], execution="other")
+        candidates = other.store.candidates
+        other.store.candidates = lambda scope, now: list(reversed(candidates(scope, now)))
+    client.before_write = Barrier(2, timeout=5).wait
+
+    def claim(service, host, token, session):
+        try:
+            return service.claim(host, token, session, True)["state"]
+        except QueueConflict:
+            return "contended"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a = pool.submit(claim, coordinator, "host-a", token_a, "session-a")
+        b = pool.submit(claim, other, "host-a" if same_host else "host-b", token_b, "session-b")
+        assert sorted([a.result(), b.result()]) == ["assigned", "contended"]
+    assert sum(json.loads(i["record"]["S"]).get("state") == "assigned"
+               for i in client.items.values()) == 1
+
+
+def test_expired_lease_requires_stop_and_has_one_replacement(queue):
+    _, clock, coordinator = queue
+    launch(coordinator, clock[0])
+    token_a = enroll(coordinator)
+    token_b = enroll(coordinator, "host-b")
+    first = coordinator.claim("host-a", token_a, "initial", True)["lease"]
+    with pytest.raises(Rejected, match="owning session"):
+        coordinator.release("host-a", token_a, first, "replacement", True)
+    clock[0] += 61
+    assert coordinator.claim("host-a", token_a, "replacement", True) == {
+        "state": "cleanup_required", "lease": first,
+    }
+    assert coordinator.claim("host-b", token_b, "other", True) == {"state": "idle"}
+    with pytest.raises(Rejected, match="stop must be confirmed"):
+        coordinator.release("host-a", token_a, first, "replacement", False)
+    assert coordinator.release("host-a", token_a, first, "initial", True, "stale") == {"state": "queued"}
+    second = coordinator.claim("host-b", token_b, "other", True)["lease"]
+    assert coordinator.release("host-a", token_a, first, "initial", True, "stale") == {"state": "queued"}
+    assert coordinator.release("host-b", token_b, second, "other", True) == {"state": "failed"}
+    assert status(coordinator) == {"state": "failed", "attempt": 2, "result_ref": None}
+
+
+def test_scope_deadline_and_revocation(queue):
+    _, clock, coordinator = queue
+    launch(coordinator, clock[0], ttl_seconds=30)
+    for host, project, system in (("other", "other", "x86_64-linux"),
+                                  ("arm", "demo", "aarch64-linux")):
+        token = enroll(coordinator, host, project, system)
+        assert coordinator.claim(host, token, "session", True) == {"state": "idle"}
+    token = enroll(coordinator)
+    active = coordinator.claim("host-a", token, "session", True)
+    assert active["valid_for_seconds"] == 30
+    assert coordinator.renew("host-a", token, active["lease"], "session") == {"valid_for_seconds": 30}
+    coordinator.set_mode("host-a", "revoked")
+    with pytest.raises(Rejected, match="renewed"):
+        coordinator.renew("host-a", token, active["lease"], "session")
+    clock[0] += 30
+    assert status(coordinator)["state"] == "cleanup_pending"
+    assert coordinator.release("host-a", token, active["lease"], "session", True, "late") == {
+        "state": "expired",
+    }
+    assert status(coordinator)["state"] == "expired"
+
+
+def test_registration_cannot_skip_observe_or_reuse_invite(queue):
+    client, clock, coordinator = queue
+    invitation = coordinator.invite("host-a", "demo", "x86_64-linux")["invitation"]
+    with pytest.raises(Rejected, match="invalid or expired"):
+        coordinator.enroll("other", invitation)
+    token = coordinator.enroll("host-a", invitation)["token"]
+    with pytest.raises(Rejected, match="invalid or expired"):
+        coordinator.enroll("host-a", invitation)
+    assert invitation not in json.dumps(client.items)
+    launch(coordinator, clock[0])
+    assert coordinator.claim("host-a", token, "session", True) == {"state": "idle"}
+    with pytest.raises(Rejected, match="mode change"):
+        coordinator.set_mode("host-a", "enabled", "wrong")
+
+
+def test_expired_invitation_can_be_replaced_for_the_same_host(queue):
+    _, clock, coordinator = queue
+    old = coordinator.invite("host-a", "demo", "x86_64-linux")["invitation"]
+    with pytest.raises(Rejected, match="active invitation"):
+        coordinator.invite("host-a", "demo", "x86_64-linux")
+    clock[0] += 601
+    new = coordinator.invite("host-a", "demo", "x86_64-linux")["invitation"]
+    with pytest.raises(Rejected, match="invalid or expired"):
+        coordinator.enroll("host-a", old)
+    coordinator.enroll("host-a", new)
+    with pytest.raises(Rejected, match="already registered"):
+        coordinator.invite("host-a", "demo", "x86_64-linux")
+
+
+def api_event(route, request, token=None):
+    headers = {"content-type": "application/json"}
+    if token is not None:
+        headers["authorization"] = f"Bearer {token}"
+    return {"version": "2.0", "routeKey": f"POST {route}",
+            "headers": headers, "body": json.dumps(request)}
+
+
+def test_http_transport_only_accepts_worker_routes_and_header_credentials(queue):
+    client, clock, coordinator = queue
+    token = enroll(coordinator)
+    launch(coordinator, clock[0])
+    worker = {"host": "host-a", "session": "once", "ready": True,
+              "action": "set_mode", "token": token}
+    for path in ("/invite", "/status", "/enqueue", "/set_mode"):
+        assert shared_workers.worker_http(coordinator, api_event(path, worker, token))["statusCode"] == 404
+    assert shared_workers.worker_http(coordinator, api_event("/claim", worker))["statusCode"] == 401
+    assert shared_workers.worker_http(coordinator, api_event("/claim", worker, "a" * 64))["statusCode"] == 403
+    assert shared_workers.worker_http(coordinator, api_event("/claim", [], token))["statusCode"] == 400
+    assert shared_workers.worker_http(coordinator, api_event("/claim", {"blob": "a" * 4097}, token))["statusCode"] == 413
+    def collide():
+        raise TransactionCanceled("TransactionConflict")
+
+    client.before_write = collide
+    assert shared_workers.worker_http(coordinator, api_event("/claim", worker, token))["statusCode"] == 503
+    client.before_write = None
+    response = shared_workers.worker_http(coordinator, api_event("/claim", worker, token))
+    assert response["statusCode"] == 200 and token not in response["body"]
+    assert json.loads(response["body"])["state"] == "assigned"
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="OpenSSL needed for loopback TLS")
+def test_worker_client_through_tls_and_transactional_queue(queue, tmp_path, monkeypatch):
+    _, clock, coordinator = queue
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                    "-keyout", str(key), "-out", str(cert)], check=True, capture_output=True)
+    observed = []
+    commands = []
+    lost_release = True
+
+    class Gateway(BaseHTTPRequestHandler):
+        def do_POST(self):
+            nonlocal lost_release
+            event = {"version": "2.0", "routeKey": f"POST {self.path}",
+                     "headers": {key.lower(): value for key, value in self.headers.items()},
+                     "body": self.rfile.read(int(self.headers["Content-Length"])).decode()}
+            observed.append(self.path)
+            response = shared_workers.worker_http(coordinator, event)
+            # Simulate a committed release whose response did not reach the worker.
+            if self.path == "/release" and lost_release:
+                lost_release = False
+                response = {"statusCode": 503, "headers": {}, "body": ""}
+            self.send_response(response["statusCode"])
+            for name, value in response["headers"].items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(response["body"].encode())
+
+    image = tmp_path / "fixture.raw"
+    image.write_bytes(b"fixture")
+    limits = VmLimits(1, 256, 2**20, 2**20, 16, 20, 2**20)
+    ticks = [100.0]
+    observations = iter(["SubState=running\nExecMainStatus=0", "SubState=exited\nExecMainStatus=0"])
+
+    def systemd_run(args, **kwargs):
+        commands.append(args)
+
+    def systemd_state(*args, **kwargs):
+        ticks[0] += 32
+        clock[0] += 32
+        return next(observations)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as server:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            client = WorkerClient.from_endpoint(
+                f"https://localhost:{server.server_port}", "host-a", ca=cert,
+            )
+            client.enroll(coordinator.invite("host-a", "demo", "x86_64-linux")["invitation"])
+            launch(coordinator, clock[0])
+            assert client.request("/claim", ready=True) == {"state": "idle"}
+            coordinator.set_mode("host-a", "enabled", "demo")
+            assert client.request("/claim", ready=False) == {"state": "idle"}
+
+            import time
+            from types import SimpleNamespace
+            worker_time = SimpleNamespace(monotonic=lambda: ticks[0], sleep=lambda _: None)
+            monkeypatch.setattr("nix_aws.worker_client.time", worker_time)
+            monkeypatch.setattr(
+                "nix_aws.worker_vm.time", SimpleNamespace(sleep=lambda _: time.sleep(0)),
+            )
+            monkeypatch.setattr(
+                "nix_aws.worker_vm.subprocess",
+                SimpleNamespace(run=systemd_run, check_output=systemd_state),
+            )
+
+            def stage_result(grant):
+                assert commands[-1][:3] == ["systemctl", "--user", "stop"]
+                assert grant["target"] == ".#fixture"
+                return "fixture-result"
+
+            result = run_worker_fixture(
+                client, image, hashlib.sha256(b"fixture").hexdigest(), tmp_path, limits,
+                lambda: ProtectionSample(False, True), stage_result=stage_result,
+            )
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+    assert result["exit_code"] == 0
+    assert result["release"] == {"state": "staged"}
+    assert observed == [
+        "/enroll", "/claim", "/claim", "/claim", "/renew", "/renew", "/release", "/release",
+    ]
+    assert status(coordinator) == {"state": "staged", "attempt": 1, "result_ref": "fixture-result"}
+    assert not list(tmp_path.glob("nix-build-vm-*"))
+
+
+def test_publication_candidate_is_bound_to_coordinators_staged_attempt(queue):
+    _, clock, coordinator = queue
+    launch(coordinator, clock[0])
+    request = {"action": "publication_candidate", "execution_id": "execution-1"}
+    with pytest.raises(Rejected, match="eligible staged result"):
+        dispatch(coordinator, request)
+    token = enroll(coordinator)
+    first = coordinator.claim("host-a", token, "session", True)["lease"]
+    clock[0] += 61
+    coordinator.release("host-a", token, first, "session", True, "late")
+    with pytest.raises(Rejected, match="eligible staged result"):
+        dispatch(coordinator, request)
+    second = coordinator.claim("host-a", token, "session", True)["lease"]
+    coordinator.release("host-a", token, second, "session", True, "eligible")
+    assert dispatch(coordinator, request) == {
+        "state": "staged", "job": shared_workers.digest("execution-1"), "project": "demo",
+        "system": "x86_64-linux", "target": ".#fixture", "attempt": 2, "result_ref": "eligible",
+    }
+    api = api_event("/publication_candidate", {"execution_id": "execution-1"}, token)
+    assert shared_workers.worker_http(coordinator, api)["statusCode"] == 404
+
+
+def test_staging_upload_grant_only_for_live_attempt_and_pinned_nar(queue):
+    _, clock, coordinator = queue
+    job = shared_workers.digest("execution-1")
+    store_hash = "0" * 32
+    nar_hash = "A" * 43 + "="
+    payload = json.dumps({
+        "job": job, "project": "demo", "system": "x86_64-linux",
+        "paths": {f"/nix/store/{store_hash}-result": {"narSize": 128, "narHash": f"sha256-{nar_hash}"}},
+    }).encode()
+    calls = []
+
+    class StagingBucket:
+        def get_object(self, *, Bucket, Key):
+            assert Bucket == "bucket" and Key == f"manifests/{job}.json"
+            return {"Body": BytesIO(payload)}
+
+        def generate_presigned_url(self, action, **kwargs):
+            calls.append((action, kwargs))
+            return "https://bucket.s3.eu-central-1.amazonaws.com/result?signature=mock"
+
+    s3 = shared_workers.S3Staging(StagingBucket(), "bucket", clock=lambda: clock[0])
+    launch(coordinator, clock[0], staging_manifest_sha256=hashlib.sha256(payload).hexdigest())
+    token = enroll(coordinator)
+    lease = coordinator.claim("host-a", token, "owner", True)["lease"]
+
+    def upload(session="owner", selected_hash=store_hash, staging=s3):
+        event = api_event("/upload", {"host": "host-a", "session": session, "lease": lease,
+                                     "store_hash": selected_hash}, token)
+        return shared_workers.worker_http(coordinator, event, staging)
+
+    assert upload(staging=None)["statusCode"] == 404
+    assert upload(session="other")["statusCode"] == 409
+    assert upload(selected_hash="1" * 32)["statusCode"] == 409
+    with pytest.raises(Rejected, match="staging prefix"):
+        coordinator.release("host-a", token, lease, "owner", True, result_ref="other")
+    response = upload()
+    assert response["statusCode"] == 200 and token not in response["body"]
+    grant = json.loads(response["body"])
+    assert grant["result_ref"] == lease
+    assert grant["headers"] == {
+        "Content-Length": "128", "x-amz-checksum-sha256": nar_hash, "If-None-Match": "*",
+    }
+    assert calls == [("put_object", {
+        "Params": {"Bucket": "bucket", "Key": f"attempts/{job}/1/{lease}/{store_hash}.nar",
+                   "ContentLength": 128, "ChecksumSHA256": nar_hash, "IfNoneMatch": "*"},
+        "ExpiresIn": 45, "HttpMethod": "PUT",
+    })]
+    payload += b" "
+    assert upload()["statusCode"] == 409
+    payload = payload[:-1]
+    coordinator.release("host-a", token, lease, "owner", True, result_ref=lease)
+    assert upload()["statusCode"] == 409
+    assert coordinator.publication_candidate(f"job#{job}")["staging_manifest_sha256"] == (
+        hashlib.sha256(payload).hexdigest()
+    )
+
+
+def test_staging_signing_rechecks_expiry_after_manifest_fetch(queue):
+    _, clock, coordinator = queue
+    job = shared_workers.digest("execution-1")
+    store_hash = "0" * 32
+    payload = json.dumps({
+        "job": job, "project": "demo", "system": "x86_64-linux",
+        "paths": {f"/nix/store/{store_hash}-result": {"narSize": 1, "narHash": "sha256-" + "A" * 43 + "="}},
+    }).encode()
+
+    class SlowBucket:
+        def get_object(self, **kwargs):
+            clock[0] += 60
+            return {"Body": BytesIO(payload)}
+
+    stage = shared_workers.S3Staging(SlowBucket(), "bucket", clock=lambda: clock[0])
+    launch(coordinator, clock[0], staging_manifest_sha256=hashlib.sha256(payload).hexdigest())
+    token = enroll(coordinator)
+    lease = coordinator.claim("host-a", token, "owner", True)["lease"]
+    with pytest.raises(Rejected, match="expired while preparing"):
+        coordinator.upload_grant("host-a", token, lease, "owner", store_hash, stage)
+
+
+def test_publication_receipt_is_bound_to_attempt_and_idempotent(queue):
+    _, clock, coordinator = queue
+    launch(coordinator, clock[0], staging_manifest_sha256="b" * 64)
+    key = f"job#{shared_workers.digest('execution-1')}"
+    token = enroll(coordinator)
+    lease = coordinator.claim("host-a", token, "owner", True)["lease"]
+    root = f"/nix/store/{'a' * 32}-fixture"
+    receipt = {"job": key.removeprefix("job#"), "attempt": 1, "result_ref": lease, "store_path": root}
+    with pytest.raises(Rejected, match="accepted attempt"):
+        coordinator.mark_published(key, receipt)
+    coordinator.release("host-a", token, lease, "owner", True, result_ref=lease)
+    with pytest.raises(Rejected, match="accepted attempt"):
+        coordinator.mark_published(key, receipt | {"attempt": 2})
+    with pytest.raises(Rejected, match="accepted attempt"):
+        coordinator.mark_published(key, receipt | {"result_ref": "old-lease"})
+    worker_event = api_event("/mark_published", receipt, token)
+    assert shared_workers.worker_http(coordinator, worker_event)["statusCode"] == 404
+    request = {"action": "mark_published", "execution_id": "execution-1", "receipt": receipt}
+    expected = {"state": "published", "attempt": 1, "store_path": root}
+    assert dispatch(coordinator, request) == expected
+    assert dispatch(coordinator, request) == expected
+    assert status(coordinator) == expected | {"result_ref": lease}
+    assert coordinator.claim("host-a", token, "owner", True) == {"state": "idle"}
+
+
+def test_worker_handler_pins_the_s3_presign_endpoint_to_its_region(monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    s3 = Mock()
+    monkeypatch.setitem(sys.modules, "boto3", SimpleNamespace(client=s3))
+    monkeypatch.setitem(sys.modules, "botocore.config", SimpleNamespace(Config=dict))
+    monkeypatch.setenv("AWS_REGION", "eu-central-1")
+    monkeypatch.setenv("STAGING_BUCKET", "fixture-stage")
+    coordinator = object()
+    monkeypatch.setattr(shared_workers, "_coordinator", lambda: coordinator)
+    monkeypatch.setattr(shared_workers, "worker_http", lambda service, event, stage: stage.bucket)
+    assert shared_workers.worker_http_handler({}, None) == "fixture-stage"
+    s3.assert_called_once_with(
+        "s3", region_name="eu-central-1", endpoint_url="https://s3.eu-central-1.amazonaws.com",
+        config={"signature_version": "s3v4", "s3": {"addressing_style": "virtual"}},
+    )

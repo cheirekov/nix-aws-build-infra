@@ -1,0 +1,246 @@
+import functools
+import hashlib
+import json
+import shutil
+import subprocess
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
+from threading import Thread
+from types import SimpleNamespace
+
+import pytest
+
+from nix_aws import worker_publish, worker_publisher_lambda
+from nix_aws.worker_publish import PublicationRejected, publish_fixture
+
+pytestmark = pytest.mark.skipif(shutil.which("nix") is None, reason="Nix CLI required for signing fixture")
+
+
+@pytest.fixture
+def fixture(tmp_path):
+    trusted = tmp_path / "trusted-store"
+    trusted_store = f"local?root={trusted}"
+    root = worker_publish._nix(
+        "--store", trusted_store, "eval", "--impure", "--raw",
+        "--expr", 'builtins.toFile "fixture-root" ("ref " + builtins.toFile "dependency" "test")',
+    )
+    paths = json.loads(worker_publish._nix("--store", trusted_store, "path-info", "--json", "--recursive", root))
+    assert len(paths) == 2
+    identity = {"job": "a" * 64, "project": "trusted-project", "system": "x86_64-linux"}
+    manifest = identity | {"root": root, "paths": paths}
+    candidate = identity | {"target": ".#fixture", "state": "staged", "attempt": 2, "result_ref": "result"}
+    staging = tmp_path / "staging"
+    stage = staging / identity["job"] / "2" / candidate["result_ref"]
+    stage.mkdir(parents=True)
+    for path in paths:
+        name = path.split("/")[-1].split("-", 1)[0]
+        with (stage / f"{name}.nar").open("xb") as out:
+            subprocess.run(["nix", "--extra-experimental-features", "nix-command", "nar", "pack", str(trusted) + path],
+                           stdout=out, check=True)
+    secret = tmp_path / "secret-key"
+    secret.touch(mode=0o600)
+    secret.write_text(worker_publish._nix("key", "generate-secret", "--key-name", "fixture-key") + "\n")
+    with secret.open("rb") as source:
+        public = worker_publish._nix("key", "convert-secret-to-public", stdin=source)
+    return candidate, manifest, staging, tmp_path / "cache", secret, public
+
+
+def restore(root, cache, public, store):
+    worker_publish._nix("--option", "trusted-public-keys", public, "copy",
+                        "--from", cache.as_uri(), "--to", f"local?root={store}", root)
+
+
+def test_publish_and_restore_signed_closure_with_retry(fixture, tmp_path, monkeypatch):
+    candidate, manifest, staging, cache, _secret, public = fixture
+    real_nix = worker_publish._nix
+
+    dependency, = manifest["paths"][manifest["root"]]["references"]
+
+    def temporary_failure(*args, **kwargs):
+        if args[0] == "copy":
+            real_nix(*args[:-1], dependency, **kwargs)
+            raise subprocess.CalledProcessError(1, ["nix", "copy"])
+        return real_nix(*args, **kwargs)
+
+    monkeypatch.setattr(worker_publish, "_nix", temporary_failure)
+    with pytest.raises(subprocess.CalledProcessError):
+        publish_fixture(*fixture)
+    assert len(list(cache.glob("*.narinfo"))) == 1
+    monkeypatch.setattr(worker_publish, "_nix", real_nix)
+
+    root = publish_fixture(*fixture)
+    assert root == manifest["root"] and len(list(cache.glob("*.narinfo"))) == 2
+    before = {path: path.stat().st_mtime_ns for path in cache.glob("*.narinfo")}
+    assert publish_fixture(*fixture) == root
+    assert {path: path.stat().st_mtime_ns for path in cache.glob("*.narinfo")} == before
+
+    store = tmp_path / "empty-store"
+    restore(root, cache, public, store)
+    assert all((store / path.lstrip("/")).exists() for path in manifest["paths"])
+    worker_publish._nix(
+        "--store", f"local?root={store}", "--option", "trusted-public-keys", public,
+        "store", "verify", "--recursive", "--sigs-needed", "1", root,
+    )
+    with pytest.raises(subprocess.CalledProcessError):
+        worker_publish._nix(
+            "--store", cache.as_uri(), "--option", "trusted-public-keys", "",
+            "store", "verify", "--recursive", "--sigs-needed", "1", root,
+        )
+    assert (staging / candidate["job"] / "2" / "result").is_dir()
+
+
+def test_refuse_tampering_old_stage_and_cross_project(fixture):
+    candidate, manifest, staging, cache, secret, public = fixture
+    state = candidate | {"state": "assigned"}
+    with pytest.raises(PublicationRejected, match="authorized fixture"):
+        publish_fixture(state, manifest, staging, cache, secret, public)
+    with pytest.raises(PublicationRejected, match="authorized fixture"):
+        publish_fixture(candidate | {"project": "other"}, manifest, staging, cache, secret, public)
+    with pytest.raises(FileNotFoundError):
+        publish_fixture(candidate | {"attempt": 1}, manifest, staging, cache, secret, public)
+    stage = staging / candidate["job"] / "2" / candidate["result_ref"]
+    nar = next(stage.glob("*.nar"))
+    original = nar.read_bytes()
+    nar.write_bytes(b"X" + original[1:])
+    with pytest.raises(PublicationRejected, match="hash mismatch"):
+        publish_fixture(*fixture)
+    nar.unlink()
+    outside = staging / "outside.nar"
+    outside.write_bytes(original)
+    nar.symlink_to(outside)
+    with pytest.raises(OSError):
+        publish_fixture(*fixture)
+    assert not list(cache.glob("*.narinfo"))
+
+
+def test_reject_incomplete_manifest_and_wrong_cache_key(fixture):
+    candidate, manifest, staging, cache, secret, public = fixture
+    broken = manifest | {"paths": {manifest["root"]: manifest["paths"][manifest["root"]]}}
+    with pytest.raises(PublicationRejected, match="trusted NAR metadata"):
+        publish_fixture(candidate, broken, staging, cache, secret, public)
+    assert not cache.exists()
+    with pytest.raises(PublicationRejected, match="Signing key"):
+        publish_fixture(candidate, manifest, staging, cache, secret, "")
+    assert not list(cache.glob("*.narinfo"))
+
+
+def test_replay_does_not_accept_forged_cache_signature(fixture):
+    publish_fixture(*fixture)
+    _candidate, manifest, _stage, cache, _secret, _public = fixture
+    root_hash = manifest["root"].split("/")[-1].split("-", 1)[0]
+    narinfo = cache / f"{root_hash}.narinfo"
+    published = narinfo.read_text()
+    assert "Sig: fixture-key:" in published
+    before, signature = published.split("Sig: fixture-key:", maxsplit=1)
+    leading = "A" if signature.startswith("B") else "B"
+    forged = before + "Sig: fixture-key:" + leading + signature[1:]
+    narinfo.write_text(forged)
+    with pytest.raises(subprocess.CalledProcessError):
+        publish_fixture(*fixture)
+    assert narinfo.read_text() == forged
+
+
+def test_s3_candidate_publisher_uses_exact_prefix_and_verified_manifest(fixture):
+    candidate, manifest, stage, cache, secret, public = fixture
+    raw = json.dumps(manifest).encode()
+    candidate |= {"staging_manifest_sha256": hashlib.sha256(raw).hexdigest()}
+    relative = f"{candidate['job']}/{candidate['attempt']}/{candidate['result_ref']}"
+    keys = [f"attempts/{relative}/{nar.name}" for nar in (stage / relative).glob("*.nar")]
+    manifest_key = f"manifests/{candidate['job']}.json"
+    objects = {key: (stage / key.removeprefix("attempts/")).read_bytes() for key in keys}
+    objects[manifest_key] = raw
+    requested = []
+
+    class Bucket:
+        def get_object(self, *, Bucket, Key):
+            assert Bucket == "private-bucket"
+            requested.append(Key)
+            return {"ContentLength": len(objects[Key]), "Body": BytesIO(objects[Key])}
+
+    s3 = Bucket()
+    objects[manifest_key] = raw + b" "
+    with pytest.raises(PublicationRejected, match="manifest does not match"):
+        worker_publish.publish_s3_fixture(candidate, s3, "private-bucket", cache, secret, public)
+    assert requested == [manifest_key]
+    assert not cache.exists()
+    objects[manifest_key] = raw
+    requested.clear()
+    malformed = objects[keys[0]]
+    objects[keys[0]] = b"X" + malformed[1:]
+    with pytest.raises(PublicationRejected, match="hash mismatch"):
+        worker_publish.publish_s3_fixture(candidate, s3, "private-bucket", cache, secret, public)
+    assert not list(cache.glob("*.narinfo"))
+    requested.clear()
+    objects[keys[0]] = malformed
+    assert worker_publish.publish_s3_fixture(candidate, s3, "private-bucket", cache, secret, public) == manifest["root"]
+    assert requested[0] == manifest_key and set(requested[1:]) == set(keys)
+
+
+def test_publisher_reports_receipt_after_project_cache_serves_closure(fixture, tmp_path):
+    candidate, manifest, stage, _cache, secret, public = fixture
+    raw = json.dumps(manifest).encode()
+    candidate |= {"staging_manifest_sha256": hashlib.sha256(raw).hexdigest()}
+    project_cache = tmp_path / "project"
+    project_cache.mkdir()
+    writes = []
+    calls = []
+
+    class ClientError(Exception):
+        def __init__(self, status):
+            self.response = {"ResponseMetadata": {"HTTPStatusCode": status}}
+
+    class S3:
+        exceptions = SimpleNamespace(ClientError=ClientError)
+
+        def get_object(self, *, Bucket, Key):
+            assert Bucket == "staging"
+            calls.append(Key)
+            value = (raw if Key == f"manifests/{candidate['job']}.json"
+                     else (stage / Key.removeprefix("attempts/")).read_bytes())
+            return {"Body": BytesIO(value), "ContentLength": len(value)}
+
+        def put_object(self, *, Bucket, Key, Body, IfNoneMatch):
+            assert Bucket == "project" and IfNoneMatch == "*"
+            writes.append(Key)
+            path = project_cache / Key
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with path.open("xb") as out:
+                    out.write(Body.read())
+            except FileExistsError as exc:
+                raise ClientError(412) from exc
+
+    class Secrets:
+        def get_secret_value(self, *, SecretId):
+            assert SecretId == "local-cache-signing"
+            calls.append("secret")
+            return {"SecretString": secret.read_text()}
+
+    config = {
+        "STAGING_BUCKET": "staging", "PROJECT_CACHE_BUCKET": "project",
+        "PROJECT_CACHE_KEYS": public, "PUBLISHER_PUBLIC_KEY": public,
+        "PUBLISHER_SECRET_ARN": "local-cache-signing",
+    }
+    handler = functools.partial(SimpleHTTPRequestHandler, directory=project_cache)
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        config["PROJECT_CACHE_URL"] = f"http://127.0.0.1:{server.server_port}"
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            s3, secrets = S3(), Secrets()
+            receipt = worker_publisher_lambda.publish_candidate(candidate, s3, secrets, config)
+            assert receipt == {"job": candidate["job"], "attempt": 2, "result_ref": "result",
+                               "store_path": manifest["root"]}
+            root_hash = manifest["root"].split("/")[-1].split("-", 1)[0]
+            assert writes[-1] == f"{root_hash}.narinfo"
+            assert calls[-1] == "secret" and len(calls) == 4
+            assert worker_publisher_lambda.publish_candidate(candidate, s3, secrets, config) == receipt
+
+            nar = next((project_cache / "nar").iterdir())
+            nar.write_bytes(b"corrupt")
+            with pytest.raises(worker_publisher_lambda.CacheUnavailable, match="did not verify"):
+                worker_publisher_lambda.publish_candidate(candidate, s3, secrets, config)
+            assert nar.read_bytes() == b"corrupt"
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)

@@ -539,7 +539,7 @@ def test_plan_recommendation_and_coverage(
     assert result["remote_cost"]["ttl_upper_usd"] == 1.6
 
 
-def test_plan_cold_cache_low_confidence(
+def test_plan_cold_cache_unknown_time_without_history(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
@@ -550,7 +550,9 @@ def test_plan_cold_cache_low_confidence(
     monkeypatch.setattr(app, "load_telemetry", dict)
     monkeypatch.setattr(app, "estimate", lambda *a: (_ for _ in ()).throw(NixAwsError("no aws")))
     result = app.plan(".#foo", "x86_64-linux", "standard", [])
-    assert result["confidence"] == "low"
+    assert result["confidence"] == "unknown"
+    assert result["estimated_build_seconds"] is None
+    assert result["recommendation"] == "ask-remote"
     assert result["remote_cost"] is None
 
 
@@ -924,14 +926,15 @@ def test_job_existing_local_cached(
     assert existing["deduplicated"] is True
 
 
-def test_job_existing_ssm_building(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("state", ["building", "waiting_for_capacity"])
+def test_job_existing_ssm_active(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, state: str,
 ) -> None:
     app = _job_app(tmp_path, monkeypatch)
-    monkeypatch.setattr(app, "ssm_value", lambda _n: json.dumps({"state": "building"}))
+    monkeypatch.setattr(app, "ssm_value", lambda _n: json.dumps({"state": state}))
     existing = app.job_existing("j1")
     assert existing is not None
-    assert existing["state"] == "building"
+    assert existing["state"] == state
 
 
 def test_job_existing_ssm_completed(
@@ -1012,12 +1015,18 @@ def test_job_start_starts_execution(
     monkeypatch.setattr(
         app, "create_spot_fleet", lambda *a, **k: provisioned.append(1) or ("f", "i")
     )
-    assert app.job_start(".#x", "x86_64-linux", "standard", False) == "jhash"
+    job_id = app.job_start(".#x", "x86_64-linux", "standard", False)
+    assert job_id.startswith("op-")
     assert not provisioned
     assert calls[0][:2] == ("stepfunctions", "start-execution")
-    state = json.loads(app.job_state_file("jhash").read_text())
+    payload = json.loads(calls[0][-1])
+    assert (payload["execution_policy"], payload["trust_domain"]) == ("aws-spot", "local-operator")
+    assert payload["job_id"] == job_id
+    state = json.loads(app.job_state_file(job_id).read_text())
     assert state["orchestrated"] is True
     assert state["execution_arn"].startswith("arn:aws:states")
+    assert app.job_start(".#x", "x86_64-linux", "large", False) != job_id
+    assert app.job_start(".#x", "x86_64-linux", "standard", False) == job_id
 
 
 def test_job_start_requires_deployed_orchestrator(
@@ -1058,6 +1067,8 @@ def test_plan_failed_dry_run_reports_error(
     assert result["recommendation"] == "error"
     assert result["confidence"] == "unknown"
     assert result["dry_run_status"] == 1
+    assert result["estimated_build_seconds"] is None
+    assert result["cache_coverage_pct"] is None
     assert "attribute not found" in result["error"]
 
 

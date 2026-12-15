@@ -17,7 +17,7 @@ import urllib.request
 import uuid
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 PROJECT = os.environ["PROJECT_NAME"]
 REGION = os.environ["AWS_REGION"]
@@ -27,18 +27,26 @@ KMS_KEY_ID = os.environ["KMS_KEY_ID"]
 INSTANCE_PROFILE = os.environ["INSTANCE_PROFILE"]
 SECURITY_GROUP_ID = os.environ["SECURITY_GROUP_ID"]
 SUBNET_IDS = json.loads(os.environ["SUBNET_IDS"])
+SUBNET_ZONES = json.loads(os.environ.get("SUBNET_ZONES", "{}"))
 NOTIFY_TOPIC_ARN = os.environ.get("NOTIFY_TOPIC_ARN", "")
 MONTHLY_BUDGET_USD = float(os.environ.get("MONTHLY_BUDGET_USD", "25"))
 MAX_ATTEMPTS = 2
+CAPACITY_RETRY_DELAYS = (60, 120, 240)
+CAPACITY_ERROR_CODES = {"UnfulfillableCapacity", "InsufficientInstanceCapacity"}
 STARTUP_GRACE_SECONDS = 8 * 60
 HEARTBEAT_TIMEOUT_SECONDS = 3 * 60
 MIN_RETRY_SECONDS = STARTUP_GRACE_SECONDS + 60
-RETRYABLE_FAILURES = {"oom", "heartbeat_lost"}
+RETRYABLE_FAILURES = {"oom", "heartbeat_lost", "spot_interruption"}
+SPOT_STATE_REASONS = {"Server.SpotInstanceTermination", "Server.SpotInstanceShutdown"}
 STOPPED_STATES = {"terminated", "absent"}
 
 
 class CleanupIncomplete(RuntimeError):
     """AWS has yet to confirm that the attempt's resources were released."""
+
+
+class SpotCapacityUnavailable(RuntimeError):
+    """EC2 confirmed that the current Spot request could not be fulfilled."""
 
 
 # Instance pools and TTL per (system, profile), mirroring the CLI profiles.
@@ -63,6 +71,12 @@ PROFILES = {
         "volume_gb": 350, "iops": 6000, "throughput": 250, "ttl_hours": 10,
         "max_jobs": 4, "cores": 4, "spot_hourly_cap": 0.70,
     },
+}
+
+# Keep these workload-specific pools in sync with the CLI's Spot estimates.
+MEMORY_HEAVY_INSTANCE_TYPES = {
+    "x86_64-linux": ("m7i.8xlarge", "m6i.8xlarge", "r6i.4xlarge", "r7i.4xlarge"),
+    "aarch64-linux": ("m7g.8xlarge", "m6g.8xlarge"),
 }
 
 ec2 = boto3.client("ec2", region_name=REGION)
@@ -247,23 +261,24 @@ def _create_fleet(launch_template_id, overrides, job, profile):
     """One instant spot fleet, excluding capacity-starved pools between tries."""
     remaining = list(overrides)
     last_errors = []
+    error_codes = set()
     for request in range(len(overrides)):
-        fleet = ec2.create_fleet(
-            Type="instant",
-            ClientToken=f"{job['attempt_token']}-{request}",
-            SpotOptions={
+        fleet_args = {
+            "Type": "instant",
+            "ClientToken": f"{job['attempt_token']}-{request}",
+            "SpotOptions": {
                 "AllocationStrategy": "price-capacity-optimized",
                 "InstanceInterruptionBehavior": "terminate",
                 "MaxTotalPrice": str(profile["spot_hourly_cap"]),
             },
-            TargetCapacitySpecification={"TotalTargetCapacity": 1, "DefaultTargetCapacityType": "spot"},
-            LaunchTemplateConfigs=[{
+            "TargetCapacitySpecification": {"TotalTargetCapacity": 1, "DefaultTargetCapacityType": "spot"},
+            "LaunchTemplateConfigs": [{
                 "LaunchTemplateSpecification": {
                     "LaunchTemplateId": launch_template_id, "Version": "$Latest",
                 },
                 "Overrides": remaining,
             }],
-            TagSpecifications=[{
+            "TagSpecifications": [{
                 "ResourceType": "fleet",
                 "Tags": [
                     {"Key": "ManagedBy", "Value": PROJECT},
@@ -273,25 +288,45 @@ def _create_fleet(launch_template_id, overrides, job, profile):
                     {"Key": "ExpiresAt", "Value": str(job["build_deadline"])},
                 ],
             }],
-        )
+        }
+        try:
+            fleet = ec2.create_fleet(**fleet_args)
+        except ClientError as exc:
+            code = exc.response["Error"]["Code"]
+            if (error_codes | {code}) <= CAPACITY_ERROR_CODES:
+                raise SpotCapacityUnavailable(
+                    f"no Spot capacity within the profile price cap: {code}"
+                ) from exc
+            raise
         instances = [i for g in fleet.get("Instances", []) for i in g.get("InstanceIds", [])]
         fleet_id = fleet.get("FleetId", "")
         if instances:
             return fleet_id, instances[0]
         errors = fleet.get("Errors", [])
         last_errors = errors
+        error_codes.update(error.get("ErrorCode") for error in errors)
+        if not errors:
+            error_codes.add(None)
         print(f"[orchestrator] create-fleet fleet_id={fleet_id} instances=0 errors={json.dumps(errors)[:1200]}", flush=True)
-        rejected = {
-            e.get("LaunchTemplateAndOverrides", {}).get("Overrides", {}).get("InstanceType")
-            for e in errors
-        }
+        rejected = [
+            e.get("LaunchTemplateAndOverrides", {}).get("Overrides", {}) for e in errors
+        ]
         if fleet_id:
             _delete_fleet(fleet_id)
-        available = [o for o in remaining if o["InstanceType"] not in rejected]
+        available = [
+            o for o in remaining
+            if not any(r.get("InstanceType") == o["InstanceType"]
+                       and r.get("SubnetId", o["SubnetId"]) == o["SubnetId"]
+                       for r in rejected)
+        ]
         if not available or available == remaining:
             break
         remaining = available
-    raise RuntimeError(f"no Spot capacity within the profile price cap: {json.dumps(last_errors)[:800]}")
+    if error_codes and error_codes <= CAPACITY_ERROR_CODES:
+        raise SpotCapacityUnavailable(
+            f"no Spot capacity within the profile price cap: {json.dumps(last_errors)[:800]}"
+        )
+    raise RuntimeError(f"EC2 Fleet returned no worker: {json.dumps(last_errors)[:800]}")
 
 
 def _delete_fleet(fleet_id):
@@ -339,26 +374,34 @@ def _parameter(job, name):
 
 
 def prepare_attempt(job):
+    capacity_retry = job.get("state") == "waiting_for_capacity"
     if job["attempts"] and job["build_deadline"] - _now() < MIN_RETRY_SECONDS:
         job["skip_provision"] = True
         job["retry_skipped"] = "insufficient time in the approved build window after cleanup"
         return job
     job["skip_provision"] = False
-    job["attempts"] += 1
+    if capacity_retry:
+        job["capacity_retries"] = job.get("capacity_retries", 0) + 1
+    else:
+        job["attempts"] += 1
     job["attempt_token"] = uuid.uuid4().hex
     job["started_at"] = _now()
     job["state"] = "provisioning"
-    for field in ("instance_id", "fleet_id", "launch_template_id", "error", "build_state"):
+    for field in (
+        "instance_id", "fleet_id", "launch_template_id", "error", "build_state",
+        "capacity_unavailable", "capacity_wait_seconds",
+    ):
         job.pop(field, None)
     return job
 
 
 def _parallelism(job, profile):
+    reduced = job["attempts"] > 1 and job.get("attempt_failure", {}).get("kind") != "spot_interruption"
     if job.get("workload") == "memory-heavy":
         if job["profile"] != "large":
             raise ValueError("memory-heavy requires the large profile")
-        return (1, 8) if job["attempts"] == 1 else (1, 4)
-    if job["attempts"] == 1:
+        return (1, 4) if reduced else (1, 8)
+    if not reduced:
         return profile["max_jobs"], profile["cores"]
     return max(1, profile["max_jobs"] // 2), max(1, profile["cores"] // 2)
 
@@ -369,6 +412,25 @@ def provision(job):
     if _now() >= deadline:
         raise RuntimeError("approved build window expired before provisioning")
     system = job["system"]
+    types = (MEMORY_HEAVY_INSTANCE_TYPES[system]
+             if job.get("workload") == "memory-heavy" else profile["types"])
+    overrides = [{"SubnetId": subnet, "InstanceType": instance}
+                 for subnet in SUBNET_IDS for instance in types]
+    if job.get("attempt_failure", {}).get("kind") == "spot_interruption":
+        prior = job.get("attempt_diagnostics", {}).get(str(job["attempts"] - 1), {})
+        kind, zone = prior.get("instance_type"), prior.get("availability_zone")
+        if not kind or not zone or not all(subnet in SUBNET_ZONES for subnet in SUBNET_IDS):
+            return _failed(job, "spot_retry_unavailable",
+                           "Cannot identify the interrupted Spot pool. Resubmit when capacity improves "
+                           "or use a separately approved execution policy.")
+        overrides = [
+            o for o in overrides
+            if (o["InstanceType"], SUBNET_ZONES[o["SubnetId"]]) != (kind, zone)
+        ]
+        if not overrides:
+            return _failed(job, "spot_retry_unavailable",
+                           "No alternate Spot pool in this profile. Resubmit when capacity improves "
+                           "or use a separately approved execution policy.")
     token = job["attempt_token"]
     max_jobs, cores = _parallelism(job, profile)
     protocol = ["3"] if "github" in job else ["2", "3"]
@@ -390,11 +452,13 @@ def provision(job):
     }
     if "github" in job:
         run_config.update(commit=job["commit"], verification=job["verification"])
-    _put_status(job["job_id"], {
-        "state": "building", "attempts": job["attempts"],
+    marker = {
+        "state": "provisioning", "attempts": job["attempts"],
+        "capacity_retries": job.get("capacity_retries", 0),
         "max_jobs": run_config["max_jobs"], "cores": run_config["cores"],
         "attempt_failure": job.get("attempt_failure"),
-    })
+    }
+    _put_status(job["job_id"], marker)
     ssm.put_parameter(
         Name=parameter_name, Type="SecureString", KeyId=KMS_KEY_ID,
         Value=json.dumps(run_config), Overwrite=True,
@@ -411,34 +475,77 @@ def provision(job):
     )
     launch_template_id = template["LaunchTemplate"]["LaunchTemplateId"]
     job["launch_template_id"] = launch_template_id
-    types = profile["types"]
-    if job.get("workload") == "memory-heavy":
-        types = [instance for instance in types if instance.startswith("m")]
-    overrides = [{"SubnetId": subnet, "InstanceType": instance}
-                 for subnet in SUBNET_IDS for instance in types]
-    fleet_id, instance_id = _create_fleet(launch_template_id, overrides, job, profile)
+    try:
+        fleet_id, instance_id = _create_fleet(launch_template_id, overrides, job, profile)
+    except SpotCapacityUnavailable as exc:
+        job["capacity_unavailable"] = True
+        return _failed(job, "spot_capacity", str(exc))
     job.update(instance_id=instance_id, fleet_id=fleet_id, state="building")
     _update_job(
         job, state="building", instance_id=instance_id, fleet_id=fleet_id,
         launch_template_id=launch_template_id, attempts=job["attempts"],
+        capacity_retries=job.get("capacity_retries", 0), next_retry_at=0, error="null",
         max_jobs=run_config["max_jobs"], cores=run_config["cores"],
     )
+    _put_status(job["job_id"], {**marker, "state": "building"})
     return job
 
 
-def _instance_state(instance_id):
+def _describe_instance(instance_id):
     if not instance_id:
-        return "absent"
+        return "absent", {}
     try:
         reservations = ec2.describe_instances(InstanceIds=[instance_id]).get("Reservations", [])
     except ClientError as exc:
         if exc.response["Error"]["Code"] == "InvalidInstanceID.NotFound":
-            return "absent"
-        return "unknown"
+            return "absent", {}
+        return "unknown", {}
     for reservation in reservations:
         for instance in reservation.get("Instances", []):
-            return instance.get("State", {}).get("Name", "absent")
-    return "absent"
+            return instance.get("State", {}).get("Name", "absent"), instance
+    return "absent", {}
+
+
+def _instance_state(instance_id):
+    return _describe_instance(instance_id)[0]
+
+
+def _record_worker_exit(job, state, instance):
+    reason = instance.get("StateReason", {}).get("Code")
+    evidence = {
+        "instance_id": job["instance_id"], "state": state,
+        "started_at": job["started_at"], "observed_at": _now(),
+        "instance_type": instance.get("InstanceType"),
+        "availability_zone": instance.get("Placement", {}).get("AvailabilityZone"),
+        "launch_time": str(instance["LaunchTime"]) if instance.get("LaunchTime") else None,
+        "ec2_state_reason": reason,
+    }
+    kind, message = "heartbeat_lost", f"worker vanished ({state})"
+    if reason in SPOT_STATE_REASONS:
+        kind, message = "spot_interruption", reason
+    elif not reason and instance.get("SpotInstanceRequestId"):
+        request_id = instance["SpotInstanceRequestId"]
+        try:
+            response = ec2.describe_spot_instance_requests(SpotInstanceRequestIds=[request_id])
+        except ClientError as exc:
+            evidence["spot_lookup_error"] = exc.response["Error"]["Code"]
+        except BotoCoreError as exc:
+            evidence["spot_lookup_error"] = type(exc).__name__
+        else:
+            request = next((r for r in response.get("SpotInstanceRequests", [])
+                            if r.get("InstanceId") == job["instance_id"]), {})
+            status = request.get("Status", {})
+            code = status.get("Code")
+            evidence["spot_request_status"] = code
+            if status.get("UpdateTime"):
+                evidence["spot_status_at"] = str(status["UpdateTime"])
+            if code == "instance-terminated-no-capacity":
+                kind, message = "spot_interruption", code
+    evidence["kind"] = kind
+    job.setdefault("attempt_diagnostics", {})[str(job["attempts"])] = {
+        key: value for key, value in evidence.items() if value is not None
+    }
+    return _failed(job, kind, message)
 
 
 def _get_parameter(job, name):
@@ -467,14 +574,14 @@ def check_status(job):
         return job
 
     now = _now()
-    instance_state = _instance_state(job["instance_id"])
+    instance_state, instance = _describe_instance(job["instance_id"])
     if instance_state in STOPPED_STATES | {"shutting-down"}:
         # The worker may have written its marker and shut down between reads.
         if _read_attempt_result(job):
             return job
         # EC2 instance descriptions can lag right after CreateFleet.
         if instance_state != "absent" or now - job["started_at"] >= STARTUP_GRACE_SECONDS:
-            return _failed(job, "heartbeat_lost", f"worker vanished ({instance_state})")
+            return _record_worker_exit(job, instance_state, instance)
     if now >= job["build_deadline"]:
         return _failed(job, "timeout", "approved build window expired")
 
@@ -504,9 +611,37 @@ def retry_decision(job):
     job["retry_build"] = eligible and job["build_deadline"] - _now() >= MIN_RETRY_SECONDS
     if eligible:
         job["attempt_failure"] = {"kind": failure["kind"], "message": failure["message"][:200]}
-        _update_job(job, first_failure=json.dumps(job["attempt_failure"]), attempts=job["attempts"])
+        _update_job(
+            job, first_failure=json.dumps(job["attempt_failure"]), attempts=job["attempts"],
+            attempt_diagnostics=json.dumps(job.get("attempt_diagnostics", {})),
+        )
         if not job["retry_build"]:
             job["retry_skipped"] = "insufficient time in the approved build window"
+    return job
+
+
+def capacity_retry_decision(job):
+    """Schedule a fresh EC2 request after the previous request was cleaned up."""
+    retries = job.get("capacity_retries", 0)
+    if retries >= len(CAPACITY_RETRY_DELAYS):
+        job["retry_skipped"] = "Spot capacity retries exhausted"
+        return job
+    # Derive a stable jitter from the old request token for Lambda replays.
+    delay = CAPACITY_RETRY_DELAYS[retries] + int(job["attempt_token"][:4], 16) % 16
+    now = _now()
+    if job["build_deadline"] - now < delay + MIN_RETRY_SECONDS:
+        job["retry_skipped"] = "insufficient time in the approved build window for another Spot request"
+        return job
+    job.update(state="waiting_for_capacity", capacity_wait_seconds=delay)
+    _update_job(
+        job, state=job["state"], capacity_retries=retries, next_retry_at=now + delay,
+        error=json.dumps(job["error"]),
+    )
+    _put_status(job["job_id"], {
+        "state": job["state"], "attempts": job["attempts"], "capacity_retries": retries,
+        "max_capacity_retries": len(CAPACITY_RETRY_DELAYS), "next_retry_at": now + delay,
+        "error": job["error"],
+    })
     return job
 
 
@@ -528,8 +663,10 @@ def finalize(job):
     fields = {
         "state": job["state"], "result_path": job.get("result_path", ""),
         "cost_usd": cost, "ended_at": now, "attempts": job["attempts"],
+        "capacity_retries": job.get("capacity_retries", 0), "next_retry_at": 0,
         "error": json.dumps(error),
         "attempt_metrics": json.dumps(job.get("attempt_metrics", {})),
+        "attempt_diagnostics": json.dumps(job.get("attempt_diagnostics", {})),
     }
     if "cleanup_error" in job:
         job["cleanup_error"] = str(job["cleanup_error"])[:350]
@@ -537,12 +674,14 @@ def finalize(job):
     marker = {
         "state": job["state"], "result_path": job.get("result_path", ""),
         "error": error, "attempts": job["attempts"], "exit_code": 0 if completed else 1,
+        "capacity_retries": job.get("capacity_retries", 0),
     }
     for field in ("attempt_failure", "retry_skipped", "cleanup_error"):
         if field in job:
             marker[field] = job[field]
-    if job.get("attempt_metrics"):
-        marker["attempt_metrics"] = job["attempt_metrics"]
+    for field in ("attempt_metrics", "attempt_diagnostics"):
+        if job.get(field):
+            marker[field] = job[field]
     _put_status(job["job_id"], marker)
     _update_job(job, **fields)
     if NOTIFY_TOPIC_ARN:
@@ -620,7 +759,8 @@ def cleanup(job):
         _ignore_not_found(
             lambda name=name: ssm.delete_parameter(Name=name), "ParameterNotFound",
         )
-    job["worker_seconds"] = job.get("worker_seconds", 0) + max(0, _now() - job["started_at"])
+    if instances:
+        job["worker_seconds"] = job.get("worker_seconds", 0) + max(0, _now() - job["started_at"])
     return job
 
 
@@ -631,6 +771,7 @@ ACTIONS = {
     "provision": provision,
     "check_status": check_status,
     "retry_decision": retry_decision,
+    "capacity_retry_decision": capacity_retry_decision,
     "finalize": finalize,
     "cleanup": cleanup,
 }

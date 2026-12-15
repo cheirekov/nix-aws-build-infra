@@ -58,9 +58,11 @@ verification work with the result and files from the same commit.
 
 Pick `standard` for routine builds, `large` with `throughput` for many
 independent derivations, and `large` with `memory-heavy` for a dominant heavy
-derivation such as Chromium. The memory-heavy profile uses the 128 GiB
-general-purpose Spot pool with `1 × 8` initially and `1 × 4` on the single
-eligible retry. Both attempts share the original deadline and Spot price cap.
+derivation such as Chromium. The memory-heavy profile uses 128 GiB Spot workers
+with `1 × 8` initially and `1 × 4` on the single eligible build retry. The x86
+pool includes `m7i.8xlarge`, `m6i.8xlarge`, `r6i.4xlarge`, and `r7i.4xlarge`.
+The ARM pool uses `m7g.8xlarge` and `m6g.8xlarge`. All attempts share the original
+deadline and Spot price cap.
 The job marker records elapsed seconds and the daemon cgroup memory peak when
 available. Build logs show whether the compiler actually used the requested
 parallelism.
@@ -97,6 +99,31 @@ Repeat with **reject_result** and confirm the same commit receives a failed
 Check for that execution even though Nix can substitute the fixture. Run the
 fixture on each architecture used by the deployment. Compare time, peak RAM and
 the estimated cost of a completed real build before raising concurrency.
+
+### Pinned hybrid pilot
+
+The reusable workflow accepts `execution_policy: shared-worker`. It submits
+only a deployment-approved recipe for the exact caller repository, commit,
+attribute, system and profile. Configure `github_hybrid_recipes` for the
+repository and enable the signed shared-worker route. The recipe pins the
+offline expression, expected store path and independently known NAR digest and
+size. The GitHub role cannot supply or override these values. The submission
+Lambda uses AWS STS to validate a GitHub OIDC token and binds the SHA, repository
+ID, run ID and attempt to the verified token claims. The workflow
+fails at submission if they do not match. The route has no Spot fallback.
+
+For the x86 pilot, create the recipe from the same commit using
+`checks.x86_64-linux.hybrid-fixture` and
+`checks.x86_64-linux.hybrid-fixture-request`. Start an enrolled worker with the
+approved offline request and wait for its assignment. Dispatch
+**Orchestrated Nix build fixture** on that ref with `shared_worker: true`, then
+verify that the Check reports the signed store path and that a fresh store can
+substitute it. Existing Spot fixture inputs retain their behavior.
+
+The pinned pilot handles one small result with no runtime references. The
+worker runs without guest networking. Source and dependency staging for
+arbitrary closures, verification scripts on the hybrid route and automatic
+reuse before worker admission remain separate implementation work.
 
 The reusable workflow supports GitHub.com public flake repositories, trusted
 `workflow_dispatch` and `push` events, and single-result targets. Private source

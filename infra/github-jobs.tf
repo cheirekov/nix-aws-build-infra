@@ -10,9 +10,28 @@ variable "github_checks_key_secret_arn" {
   default     = ""
 }
 
+variable "github_hybrid_recipes" {
+  description = "Per-repository approved pinned offline hybrid recipe. Keys must also be allowed_repositories keys."
+  type = map(object({
+    commit            = string
+    attribute         = string
+    system            = string
+    profile           = string
+    workload          = string
+    project           = string
+    expression_sha256 = string
+    store_path        = string
+    nar_hash          = string
+    nar_size          = number
+    ttl_seconds       = number
+  }))
+  default = {}
+}
+
 locals {
-  github_jobs_enabled = var.github_checks_app_id != "" && var.github_checks_key_secret_arn != ""
-  github_job_repos    = local.github_jobs_enabled ? var.allowed_repositories : {}
+  github_jobs_enabled   = var.github_checks_app_id != "" && var.github_checks_key_secret_arn != ""
+  github_job_repos      = local.github_jobs_enabled ? var.allowed_repositories : {}
+  github_hybrid_enabled = local.github_jobs_enabled && local.shared_worker_publish && length(var.github_hybrid_recipes) > 0
   github_job_artifacts = local.github_jobs_enabled ? {
     submit = "github_submit.py"
     report = "github_report.mjs"
@@ -34,6 +53,21 @@ data "archive_file" "github_jobs" {
   output_path = "${path.module}/.github-job-${each.key}.zip"
 }
 
+resource "aws_dynamodb_table" "github_submissions" {
+  count        = local.github_jobs_enabled ? 1 : 0
+  name         = "${var.project_name}-github-submissions"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "execution_arn"
+  attribute {
+    name = "execution_arn"
+    type = "S"
+  }
+  ttl {
+    attribute_name = "expires_at"
+    enabled        = true
+  }
+}
+
 resource "aws_iam_role" "github_jobs" {
   for_each           = local.github_job_artifacts
   name               = "${var.project_name}-github-job-${each.key}"
@@ -46,7 +80,7 @@ resource "aws_iam_role_policy" "github_jobs" {
   role     = aws_iam_role.github_jobs[each.key].id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{
+    Statement = concat([{
       Effect   = "Allow"
       Action   = ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"]
       Resource = "arn:${data.aws_partition.current.partition}:logs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:log-group:/aws/lambda/${var.project_name}-github-${each.key}*"
@@ -54,7 +88,15 @@ resource "aws_iam_role_policy" "github_jobs" {
       Effect   = "Allow"
       Action   = each.key == "submit" ? "states:StartExecution" : "secretsmanager:GetSecretValue"
       Resource = each.key == "submit" ? aws_sfn_state_machine.build.arn : var.github_checks_key_secret_arn
-    }]
+      }, {
+      Effect   = "Allow"
+      Action   = each.key == "submit" ? ["dynamodb:PutItem", "dynamodb:GetItem"] : ["dynamodb:GetItem"]
+      Resource = aws_dynamodb_table.github_submissions[0].arn
+      }], each.key == "submit" && local.github_hybrid_enabled ? [{
+      Effect   = "Allow"
+      Action   = ["s3:PutObject"]
+      Resource = "${one(aws_s3_bucket.shared_worker_staging[*].arn)}/manifests/*"
+    }] : [])
   })
 }
 
@@ -73,6 +115,16 @@ resource "aws_lambda_function" "github_submit" {
       REPOSITORY              = "${var.github_owner}/${each.key}"
       REPOSITORY_ID           = tostring(each.value)
       BUILD_STATE_MACHINE_ARN = aws_sfn_state_machine.build.arn
+      SUBMISSIONS_TABLE       = aws_dynamodb_table.github_submissions[0].name
+      HYBRID_RECIPE           = jsonencode(try(var.github_hybrid_recipes[each.key], null))
+      HYBRID_STAGING_BUCKET   = local.github_hybrid_enabled ? aws_s3_bucket.shared_worker_staging[0].bucket : ""
+      GITHUB_PROOF_ROLE_ARN   = aws_iam_role.github_submit[each.key].arn
+    }
+  }
+  lifecycle {
+    precondition {
+      condition     = length(var.github_hybrid_recipes) == 0 || (local.github_hybrid_enabled && alltrue([for repo in keys(var.github_hybrid_recipes) : contains(keys(local.github_job_repos), repo)]))
+      error_message = "Hybrid GitHub recipes require the signed shared-worker route and repositories on the GitHub allowlist."
     }
   }
 }
@@ -91,6 +143,7 @@ resource "aws_lambda_function" "github_report" {
     variables = {
       GITHUB_APP_ID      = var.github_checks_app_id
       GITHUB_APP_KEY_ARN = var.github_checks_key_secret_arn
+      SUBMISSIONS_TABLE  = aws_dynamodb_table.github_submissions[0].name
       REPOSITORIES = jsonencode({
         for repo, id in local.github_job_repos : "${var.github_owner}/${repo}" => id
       })
