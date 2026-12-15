@@ -17,6 +17,9 @@ CHUNK_SIZE = 1024**2
 MAX_BUNDLE_BYTES = 4 * 1024**3
 MAX_INPUT_PATHS = 4096
 SHARED_INPUT_BYTES = 512 * 1024**2
+GIT_PROTOCOL = "public-git-v1"
+PUBLIC_REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
+PUBLIC_RESULT_LIMIT = 512 * 1024**2
 
 
 def nix_lines(*args: str) -> list[str]:
@@ -24,11 +27,15 @@ def nix_lines(*args: str) -> list[str]:
 
 
 def evaluate_offline_target(repo: Path, commit: str, attribute: str, system: str) -> dict:
+    source = f"git+{repo.resolve(strict=True).as_uri()}?rev={commit}"
+    return evaluate_target(source, commit, attribute, system)
+
+
+def evaluate_target(source: str, commit: str, attribute: str, system: str) -> dict:
     if not re.fullmatch(r"[a-f0-9]{40}", commit) or not ATTRIBUTE.fullmatch(attribute) or len(attribute) > 160:
         raise ValueError("An exact Git SHA and a simple flake attribute are required")
     if system not in ("x86_64-linux", "aarch64-linux"):
         raise ValueError("Invalid system for an offline input bundle")
-    source = f"git+{repo.resolve(strict=True).as_uri()}?rev={commit}"
     options = (
         "--extra-experimental-features", "nix-command flakes", "--option", "accept-flake-config", "false",
         "--option", "allow-import-from-derivation", "false", "--option", "builders", "",
@@ -61,6 +68,40 @@ def evaluate_offline_target(repo: Path, commit: str, attribute: str, system: str
     return {"protocol": "offline-closure-v1", "commit": commit, "attribute": attribute,
             "system": system, "source_nar_hash": metadata["locked"]["narHash"],
             "drv_path": drv, "store_path": output}
+
+
+def prepare_public_git(repository: str, commit: str, attribute: str, system: str, destination: Path) -> dict:
+    if not PUBLIC_REPOSITORY.fullmatch(repository):
+        raise ValueError("A public GitHub owner/repository is required")
+    plan = evaluate_target(f"github:{repository}/{commit}", commit, attribute, system)
+    plan.update(protocol=GIT_PROTOCOL, repository=repository)
+    validate_git_plan(plan)
+    with destination.open("x", encoding="utf-8") as file:
+        file.write(json.dumps(plan, sort_keys=True) + "\n")
+    return plan
+
+
+def validate_git_plan(plan: dict) -> None:
+    if (set(plan) != {"protocol", "repository", "commit", "attribute", "system", "source_nar_hash",
+                     "drv_path", "store_path"} or plan["protocol"] != GIT_PROTOCOL
+            or any(not isinstance(value, str) for value in plan.values())
+            or not PUBLIC_REPOSITORY.fullmatch(plan["repository"])
+            or not re.fullmatch(r"[a-f0-9]{40}", plan["commit"])
+            or not ATTRIBUTE.fullmatch(plan["attribute"]) or len(plan["attribute"]) > 160
+            or plan["system"] != "x86_64-linux"
+            or not re.fullmatch(r"sha256-[A-Za-z0-9+/]{43}=", plan["source_nar_hash"])
+            or not STORE_PATH.fullmatch(plan["drv_path"]) or not plan["drv_path"].endswith(".drv")
+            or not STORE_PATH.fullmatch(plan["store_path"])):
+        raise ValueError("Invalid public Git worker plan")
+
+
+def git_plan_bytes(wire: dict) -> bytes:
+    plan = {key: value for key, value in wire.items() if key not in {"expression_sha256", "trusted_hosts"}}
+    validate_git_plan(plan)
+    raw = (json.dumps(plan, sort_keys=True) + "\n").encode()
+    if "expression_sha256" in wire and hashlib.sha256(raw).hexdigest() != wire["expression_sha256"]:
+        raise ValueError("Public Git plan digest does not match the approval")
+    return raw
 
 
 def available_offline_paths(plan: dict) -> list[str]:
@@ -198,15 +239,21 @@ def stage_approved_inputs(bundle: Path, repository_id: str, profile: str, worklo
     if not 1 <= len(raw) <= 8192:
         raise ValueError("Offline closure plan exceeds the staging limit")
     plan = json.loads(raw)
-    validate_plan(plan)
-    if plan["system"] != "x86_64-linux" or plan["input_bytes"] > SHARED_INPUT_BYTES:
-        raise ValueError("The staged route requires an x86_64 plan with at most 512 MiB of inputs")
+    public_git = plan.get("protocol") == GIT_PROTOCOL
+    if public_git:
+        raw = git_plan_bytes(plan)
+        fields = tuple(plan)
+    else:
+        validate_plan(plan)
+        if plan["system"] != "x86_64-linux" or plan["input_bytes"] > SHARED_INPUT_BYTES:
+            raise ValueError("The staged route requires an x86_64 plan with at most 512 MiB of inputs")
+        fields = ("protocol", "commit", "attribute", "store_path", "input_sha256", "input_bytes")
     expression = hashlib.sha256(raw).hexdigest()
-    fields = ("protocol", "commit", "attribute", "store_path", "input_sha256", "input_bytes")
     approval = {field: plan[field] for field in ("commit", "system", "attribute")}
     approval.update(repository_id=repository_id, profile=profile, workload=workload,
                     worker_plan={field: plan[field] for field in fields} | {"expression_sha256": expression})
-    key = "prepared/{repository_id}/{commit}/{system}/{profile}/{workload}/{attribute}.json".format(**approval)
+    prefix = "prepared-git" if public_git else "prepared"
+    key = prefix + "/{repository_id}/{commit}/{system}/{profile}/{workload}/{attribute}.json".format(**approval)
 
     def put(path, object_key, size, digest):
         checksum = base64.b64encode(bytes.fromhex(digest)).decode()
@@ -232,7 +279,9 @@ def stage_approved_inputs(bundle: Path, repository_id: str, profile: str, worklo
         approval_file = Path(temporary) / "approval.json"
         data = (json.dumps(approval, sort_keys=True) + "\n").encode()
         approval_file.write_bytes(data)
-        put(bundle / "inputs.export", f"closure-inputs/{plan['input_sha256']}.export", plan["input_bytes"], plan["input_sha256"])
-        put(plan_snapshot, f"closure-inputs/{expression}.json", len(raw), expression)
+        if not public_git:
+            put(bundle / "inputs.export", f"closure-inputs/{plan['input_sha256']}.export",
+                plan["input_bytes"], plan["input_sha256"])
+            put(plan_snapshot, f"closure-inputs/{expression}.json", len(raw), expression)
         put(approval_file, key, len(data), hashlib.sha256(data).hexdigest())
     return key

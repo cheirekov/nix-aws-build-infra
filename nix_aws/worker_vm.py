@@ -57,6 +57,12 @@ class OfflineBuild:
     result_limit: int
     expected_output: str
     inputs: Path | None = None
+    public_git: bool = False
+    cache_policy: dict | None = None
+
+    @property
+    def is_closure(self) -> bool:
+        return self.inputs is not None or self.public_git
 
     def prepare(self, directory: Path, disk: Path, limits: VmLimits) -> list[str]:
         if not re.fullmatch(r"/nix/store/[0123456789abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+._?=-]{1,211}",
@@ -74,7 +80,16 @@ class OfflineBuild:
         if not data or len(data) > 2**20 or hashlib.sha256(data).hexdigest() != self.digest:
             raise ValueError("Offline build request violates its size or digest")
         input_bytes = 0
-        if self.inputs is not None:
+        if self.public_git:
+            from .worker_bundle import GIT_PROTOCOL, PUBLIC_RESULT_LIMIT, validate_git_plan
+
+            plan = json.loads(data)
+            validate_git_plan(plan)
+            if self.inputs is not None or plan["store_path"] != self.expected_output:
+                raise ValueError("Public Git build does not match the approved output")
+            if self.result_limit > PUBLIC_RESULT_LIMIT:
+                raise ValueError("Public Git result disk exceeds its maximum")
+        elif self.inputs is not None:
             from .worker_bundle import prepare_input_disk, validate_plan
 
             plan = json.loads(data)
@@ -107,6 +122,23 @@ class OfflineBuild:
             input_name = str(input_disk).replace(",", ",,")
             devices += ["-fw_cfg", "name=opt/nix-aws/closure,string=offline-closure-v1", "-drive",
                         f"file={input_name},if=virtio,format=raw,readonly=on,cache=none,aio=native"]
+        if self.public_git:
+            devices += ["-fw_cfg", f"name=opt/nix-aws/closure,string={GIT_PROTOCOL}"]
+            if self.cache_policy is not None:
+                policy = self.cache_policy
+                if (set(policy) != {"substituters", "trusted_public_keys"}
+                        or not isinstance(policy["substituters"], list) or not policy["substituters"]
+                        or not isinstance(policy["trusted_public_keys"], list) or not policy["trusted_public_keys"]
+                        or len(policy["substituters"]) > 16 or len(policy["trusted_public_keys"]) > 32
+                        or any(not isinstance(url, str) or not re.fullmatch(r"https://[A-Za-z0-9.-]+", url)
+                               for url in policy["substituters"])
+                        or any(not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+:[A-Za-z0-9+/=]+", key)
+                               for key in policy["trusted_public_keys"])):
+                    raise ValueError("Invalid trusted cache policy")
+                policy_file = directory / "cache-policy.json"
+                policy_file.write_text(json.dumps(policy))
+                policy_path = str(policy_file).replace(",", ",,")
+                devices += ["-fw_cfg", f"name=opt/nix-aws/cache-policy,file={policy_path}"]
         return devices
 
     def collect(self, directory: Path, reserve_disk_bytes: int) -> None:
@@ -115,7 +147,7 @@ class OfflineBuild:
             if len(header) != 16:
                 raise ValueError("Guest result header is missing")
             magic, length = struct.unpack(">8sQ", header)
-            expected_magic = b"NIXCLS01" if self.inputs is not None else b"NIXNAR01"
+            expected_magic = b"NIXCLS01" if self.is_closure else b"NIXNAR01"
             if magic != expected_magic or not 0 < length <= self.result_limit - 16:
                 raise ValueError("Guest did not return a bounded result for this protocol")
             if shutil.disk_usage(self.result.parent).free < length + reserve_disk_bytes:

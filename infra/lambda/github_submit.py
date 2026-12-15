@@ -100,7 +100,9 @@ def approved_closure(event, repository_id, workload):
         raise ValueError("This repository or request has no approved offline closure route")
     identity = {key: event[key] for key in ("commit", "system", "profile", "attribute")}
     identity.update(repository_id=repository_id, workload=workload)
-    key = "prepared/{repository_id}/{commit}/{system}/{profile}/{workload}/{attribute}.json".format(**identity)
+    public_git = event.get("execution_policy") == "shared-public-git"
+    prefix = "prepared-git" if public_git else "prepared"
+    key = prefix + "/{repository_id}/{commit}/{system}/{profile}/{workload}/{attribute}.json".format(**identity)
     s3 = boto3.client("s3")
     try:
         response = s3.get_object(Bucket=bucket, Key=key)
@@ -116,14 +118,24 @@ def approved_closure(event, repository_id, workload):
     if any(approval.get(key) != value for key, value in identity.items()):
         raise ValueError("Evaluator approval does not match the request")
     values = approval["worker_plan"]
-    if (values.get("protocol") != "offline-closure-v1"
+    protocol = "public-git-v1" if public_git else "offline-closure-v1"
+    if (values.get("protocol") != protocol
             or identity["commit"] != values.get("commit") or identity["attribute"] != values.get("attribute")
             or not re.fullmatch(STORE_PATH, values.get("store_path", ""))
-            or any(not re.fullmatch(r"[a-f0-9]{64}", values.get(field, ""))
-                   for field in ("expression_sha256", "input_sha256"))
-            or type(values.get("input_bytes")) is not int or not 1 <= values["input_bytes"] <= 512 * 1024**2):
+            or not re.fullmatch(r"[a-f0-9]{64}", values.get("expression_sha256", ""))):
         raise ValueError("Invalid evaluator closure plan")
-    fields = ("protocol", "commit", "attribute", "store_path", "expression_sha256", "input_sha256", "input_bytes")
+    fields = ("protocol", "commit", "attribute", "store_path", "expression_sha256")
+    if public_git:
+        if (values.get("repository") != os.environ["REPOSITORY"] or values.get("system") != identity["system"]
+                or not re.fullmatch(STORE_PATH, values.get("drv_path", "")) or not values["drv_path"].endswith(".drv")
+                or not re.fullmatch(r"sha256-[A-Za-z0-9+/]{43}=", values.get("source_nar_hash", ""))):
+            raise ValueError("Invalid public Git evaluator plan")
+        fields += ("repository", "system", "drv_path", "source_nar_hash")
+    elif (not re.fullmatch(r"[a-f0-9]{64}", values.get("input_sha256", ""))
+          or type(values.get("input_bytes")) is not int or not 1 <= values["input_bytes"] <= 512 * 1024**2):
+        raise ValueError("Invalid evaluator closure inputs")
+    else:
+        fields += ("input_sha256", "input_bytes")
     return {
         "target": f".#{identity['attribute']}", "project": policy["project"], "ttl_seconds": policy["ttl_seconds"],
         "worker_plan": {field: values[field] for field in fields} | {"trusted_hosts": policy["trusted_hosts"]},
@@ -162,7 +174,7 @@ def handler(event, _context):
     profile = event["profile"]
     workload = event.get("workload", "throughput")
     policy = event.get("execution_policy", "aws-spot")
-    if policy not in {"aws-spot", "shared-worker", "shared-closure"}:
+    if policy not in {"aws-spot", "shared-worker", "shared-closure", "shared-public-git"}:
         raise ValueError("Unsupported GitHub execution policy")
     run_id = event["run_id"]
     run_attempt = event["run_attempt"]
@@ -188,7 +200,7 @@ def handler(event, _context):
     recipe = hybrid_plan(event, workload) if policy == "shared-worker" else None
     if policy != "aws-spot":
         verify_hybrid_identity(event, repository, repository_id)
-    closure = approved_closure(event, repository_id, workload) if policy == "shared-closure" else None
+    closure = approved_closure(event, repository_id, workload) if policy in ("shared-closure", "shared-public-git") else None
     identity = [repository_id, commit, attribute, verification, system, profile, workload]
     if recipe is not None:
         identity += [policy, recipe]
@@ -226,6 +238,7 @@ def handler(event, _context):
         )
     elif closure is not None:
         job.update(closure)
+        job["execution_policy"] = "shared-closure"
     record_submission(os.environ["SUBMISSIONS_TABLE"], execution_arn, job)
     try:
         states.start_execution(stateMachineArn=machine, name=name, input=json.dumps(job))

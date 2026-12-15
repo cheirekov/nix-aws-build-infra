@@ -75,6 +75,11 @@ resource "aws_iam_role_policy" "shared_workers" {
         Resource = "${aws_dynamodb_table.shared_workers[0].arn}/index/pending"
       },
       {
+        Effect   = "Allow"
+        Action   = ["ssm:GetParameter"]
+        Resource = "arn:${data.aws_partition.current.partition}:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/${var.project_name}/jobs/*/cancel"
+      },
+      {
         Effect = "Allow"
         Action = ["logs:CreateLogStream", "logs:PutLogEvents"]
         Resource = [
@@ -96,7 +101,10 @@ resource "aws_lambda_function" "shared_workers" {
   source_code_hash = data.archive_file.shared_workers[0].output_base64sha256
   timeout          = 15
   environment {
-    variables = { QUEUE_TABLE = aws_dynamodb_table.shared_workers[0].name }
+    variables = {
+      QUEUE_TABLE   = aws_dynamodb_table.shared_workers[0].name
+      CANCEL_PREFIX = "/${var.project_name}/jobs"
+    }
   }
   depends_on = [aws_iam_role_policy.shared_workers]
 }
@@ -148,6 +156,7 @@ locals {
         { Variable = "$.shared_worker.state", StringEquals = "cleanup_pending", Next = local.shared_failure_next },
         { Variable = "$.shared_worker.state", StringEquals = "expired", Next = local.shared_failure_next },
         { Variable = "$.shared_worker.state", StringEquals = "failed", Next = local.shared_failure_next },
+        { Variable = "$.shared_worker.state", StringEquals = "cancelled", Next = local.shared_failure_next },
         { Variable = "$.shared_worker.state", StringEquals = "queued", Next = "SharedWait" },
         { Variable = "$.shared_worker.state", StringEquals = "assigned", Next = "SharedWait" },
         ], local.shared_worker_publish ? [

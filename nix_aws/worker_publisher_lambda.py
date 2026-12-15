@@ -70,7 +70,13 @@ def _publish_cache(s3, bucket, cache, root, cache_url, allowed_keys):
 
 
 def _publish_closure(candidate, s3, bucket, workspace, cache, signing_key, public_key):
-    from .worker_bundle import copy_and_hash, validate_plan
+    from .worker_bundle import (
+        GIT_PROTOCOL,
+        PUBLIC_RESULT_LIMIT,
+        copy_and_hash,
+        git_plan_bytes,
+        validate_plan,
+    )
 
     job = candidate["job"]
     attempt = candidate["attempt"]
@@ -78,22 +84,29 @@ def _publish_closure(candidate, s3, bucket, workspace, cache, signing_key, publi
     wire = candidate["worker_plan"]
     size = candidate["result_bytes"]
     sha256 = candidate["result_sha256"]
+    git = wire["protocol"] == GIT_PROTOCOL
+    limit = PUBLIC_RESULT_LIMIT if git else 128 * 1024**2
     if (candidate["state"] != "staged" or candidate["system"] != "x86_64-linux"
             or not re.fullmatch(r"[a-f0-9]{64}", job) or type(attempt) is not int or attempt not in (1, 2)
             or not re.fullmatch(r"[a-f0-9]{48}", reference) or not re.fullmatch(r"[a-f0-9]{64}", sha256)
             or not re.fullmatch(r"[a-f0-9]{64}", wire["expression_sha256"])
-            or wire["protocol"] != "offline-closure-v1" or candidate["worker_host"] not in wire["trusted_hosts"]
-            or type(size) is not int or not 1 <= size <= 128 * 1024**2):
+            or wire["protocol"] not in ("offline-closure-v1", GIT_PROTOCOL)
+            or candidate["worker_host"] not in wire["trusted_hosts"]
+            or type(size) is not int or not 1 <= size <= limit):
         raise PublicationRejected("Closure receipt does not identify a trusted worker and attempt")
-    request = s3.get_object(Bucket=bucket, Key=f"closure-inputs/{wire['expression_sha256']}.json")
-    with request["Body"] as body:
-        raw = body.read(8193)
-    if not 1 <= len(raw) <= 8192 or hashlib.sha256(raw).hexdigest() != wire["expression_sha256"]:
-        raise PublicationRejected("Approved worker plan changed before publication")
-    plan = json.loads(raw)
-    validate_plan(plan)
-    if (any(plan[field] != wire[field] for field in ("commit", "attribute", "store_path", "input_bytes", "input_sha256"))
-            or plan["system"] != candidate["system"] or candidate["target"] != f".#{plan['attribute']}"):
+    if git:
+        plan = json.loads(git_plan_bytes(wire))
+    else:
+        request = s3.get_object(Bucket=bucket, Key=f"closure-inputs/{wire['expression_sha256']}.json")
+        with request["Body"] as body:
+            raw = body.read(8193)
+        if not 1 <= len(raw) <= 8192 or hashlib.sha256(raw).hexdigest() != wire["expression_sha256"]:
+            raise PublicationRejected("Approved worker plan changed before publication")
+        plan = json.loads(raw)
+        validate_plan(plan)
+        if any(plan[field] != wire[field] for field in ("commit", "attribute", "store_path", "input_bytes", "input_sha256")):
+            raise PublicationRejected("Result disagrees with the approved worker plan")
+    if plan["system"] != candidate["system"] or candidate["target"] != f".#{plan['attribute']}":
         raise PublicationRejected("Result disagrees with the approved worker plan")
 
     response = s3.get_object(Bucket=bucket, Key=f"attempts/{job}/{attempt}/{reference}/closure.export")

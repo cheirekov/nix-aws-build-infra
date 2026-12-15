@@ -119,7 +119,10 @@ resource "aws_iam_role_policy" "github_jobs" {
       }] : [], each.key == "submit" && local.github_closure_enabled ? [{
       Effect   = "Allow"
       Action   = ["s3:GetObject"]
-      Resource = "${one(aws_s3_bucket.shared_worker_staging[*].arn)}/prepared/*"
+      Resource = [
+        "${one(aws_s3_bucket.shared_worker_staging[*].arn)}/prepared/*",
+        "${one(aws_s3_bucket.shared_worker_staging[*].arn)}/prepared-git/*",
+      ]
     }] : [])
   })
 }

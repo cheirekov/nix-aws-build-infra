@@ -26,6 +26,15 @@ in
     builder = "${pinnedShell}/bin/bash";
     args = [ "-c" ''printf '%s\n' "$dependency" > "$out"'' ];
   };
+  publicGitClosure = pkgs.runCommand "nix-aws-hybrid-large-result" {
+    nativeBuildInputs = [ pkgs.openssl ];
+  } ''
+    mkdir "$out"
+    head -c 142606336 /dev/zero | openssl enc -aes-256-ctr -nosalt \
+      -K 0000000000000000000000000000000000000000000000000000000000000000 \
+      -iv 00000000000000000000000000000000 > "$out/stage-one.bin"
+    printf '%s\n' '${dependency}' > "$out/dependency-path"
+  '';
   request = pkgs.writeText "hybrid-fixture.nix" ''
     let spec = builtins.fromJSON ${builtins.toJSON (builtins.toJSON spec)};
     in derivation (spec // { builder = builtins.storePath "${shell}" + "/bin/bash"; })

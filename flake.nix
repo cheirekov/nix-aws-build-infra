@@ -25,7 +25,8 @@
         inherit system;
         config.allowUnfree = true;
       };
-      workerImage = pkgs: modules:
+      workerImage = pkgs: modules: workerImageWithSpace pkgs modules "1024M";
+      workerImageWithSpace = pkgs: modules: additionalSpace:
         let
           guest = nixpkgs.lib.nixosSystem {
             system = "x86_64-linux";
@@ -37,7 +38,7 @@
           name = "nix-build-worker-image";
           format = "raw";
           diskSize = "auto";
-          additionalSpace = "1024M";
+          inherit additionalSpace;
         };
     in {
       lib = {
@@ -85,6 +86,7 @@
           default = nix-aws;
         } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
           worker-vm-image = workerImage pkgs [ ];
+          worker-public-git-image = workerImageWithSpace pkgs [ ./tests/worker-vm/public-git.nix ] "3000M";
           worker-compiler-cache-image = workerImage pkgs [ ./tests/worker-vm/compiler-cache.nix ];
           worker-compiler-cache-fixture = pkgs.callPackage ./tests/fixture/compiler-cache.nix { };
           worker-publisher-image = import ./infra/publisher-image.nix { inherit pkgs; };
@@ -128,6 +130,7 @@
           fixture = pkgs.callPackage ./tests/fixture/package.nix { };
           hybrid-fixture = hybridFixture.package;
           hybrid-closure = hybridFixture.closure;
+          hybrid-public-git = hybridFixture.publicGitClosure;
           hybrid-fixture-request = hybridFixture.request;
           cli-unit = self.packages.${system}.nix-aws;
         });

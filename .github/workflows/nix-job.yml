@@ -16,7 +16,7 @@ on:
         type: string
         default: standard
       execution_policy:
-        description: aws-spot, shared-worker fixture, or shared-closure with evaluator approval
+        description: aws-spot, shared-worker fixture, shared-closure, or shared-public-git with evaluator approval
         type: string
         default: aws-spot
       workload:
@@ -80,7 +80,8 @@ jobs:
         run: |
           set -euo pipefail
           proof=""
-          if [[ "$EXECUTION_POLICY" == "shared-worker" || "$EXECUTION_POLICY" == "shared-closure" ]]; then
+          if [[ "$EXECUTION_POLICY" == "shared-worker" || "$EXECUTION_POLICY" == "shared-closure" ||
+            "$EXECUTION_POLICY" == "shared-public-git" ]]; then
             oidc_response="$(curl --fail --silent --show-error --max-time 10 \
               -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
               "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com")"

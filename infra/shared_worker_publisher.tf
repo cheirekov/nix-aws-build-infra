@@ -82,12 +82,12 @@ resource "aws_lambda_function" "shared_worker_publisher" {
   architectures = ["x86_64"]
   role          = aws_iam_role.shared_worker_publisher[0].arn
   memory_size   = 1024
-  timeout       = 120
+  timeout       = local.github_closure_enabled ? 420 : 120
 
   dynamic "ephemeral_storage" {
     for_each = local.github_closure_enabled ? [1] : []
     content {
-      size = 2048
+      size = 4096
     }
   }
 

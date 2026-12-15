@@ -1720,6 +1720,46 @@ class App:
             installable, system, profile_name, allow_budget_override, orchestrated=True
         )
 
+    def job_start_public_git(self, installable: str, plan_file: pathlib.Path, profile: str) -> str:
+        from .worker_bundle import git_plan_bytes
+
+        with plan_file.open("rb") as file:
+            raw = file.read(8193)
+        if not 1 <= len(raw) <= 8192:
+            raise NixAwsError("Public Git plan exceeds its size limit")
+        plan = json.loads(raw)
+        raw = git_plan_bytes(plan)
+        plan = json.loads(raw)
+        repository, commit, attribute = (plan[key] for key in ("repository", "commit", "attribute"))
+        if installable != f"github:{repository}/{commit}#{attribute}":
+            raise NixAwsError("Public Git installable does not match the approved plan")
+        self.require_operator_identity()
+        config = self.provisioner_config()
+        policy = config.get("github_closure_projects", {}).get(repository.split("/", 1)[-1])
+        if repository.split("/", 1)[0] != config.get("github_owner") or not policy:
+            raise NixAwsError("This repository has no configured shared worker policy")
+        workload = self.job_workload(profile)
+        worker_plan = plan | {"trusted_hosts": sorted(policy["trusted_hosts"]),
+                              "expression_sha256": hashlib.sha256(raw).hexdigest()}
+        job_id = "op-" + hashlib.sha256(raw + f"{profile}/{workload}".encode()).hexdigest()[:40]
+        request = {
+            "job_id": job_id, "execution_policy": "shared-closure", "trust_domain": "local-operator",
+            "installable": f".#{attribute}", "target": f".#{attribute}", "system": plan["system"],
+            "source_kind": "github", "source_ref": f"https://github.com/{repository}.git",
+            "commit": commit, "project": policy["project"], "ttl_seconds": policy["ttl_seconds"],
+            "profile": profile, "workload": workload, "worker_plan": worker_plan,
+        }
+        response = self.aws_json(
+            "stepfunctions", "start-execution", "--state-machine-arn", config["build_state_machine_arn"],
+            "--name", f"{job_id}-{uuid.uuid4().hex[:8]}", "--input", json.dumps(request, separators=(",", ":")),
+        )
+        state = {"job_id": job_id, "execution_arn": response["executionArn"], "shared_closure": True}
+        file = self.job_state_file(job_id)
+        file.write_text(json.dumps(state), encoding="utf-8")
+        file.chmod(0o600)
+        print(json.dumps(state, indent=2))
+        return job_id
+
     def _job_submit(
         self,
         installable: str,
@@ -1859,6 +1899,17 @@ class App:
 
     def job_status(self, job_id: str) -> dict[str, Any]:
         state = json.loads(self.job_state_file(job_id).read_text(encoding="utf-8"))
+        if state.get("shared_closure"):
+            execution = self.aws_json("stepfunctions", "describe-execution", "--execution-arn", state["execution_arn"])
+            status = execution["status"]
+            payload = json.loads(execution.get("output") or "{}")
+            shared = payload.get("shared_worker", {})
+            if status == "SUCCEEDED" and shared.get("state") == "published":
+                return {"job_id": job_id, "state": "completed", "result_path": shared["store_path"],
+                        "attempt": shared["attempt"], "cached": shared["attempt"] == 0}
+            return {"job_id": job_id, "state": "running" if status == "RUNNING" else "failed",
+                    "execution_status": status, "execution_arn": state["execution_arn"],
+                    "error": execution.get("error")}
         if state.get("cached") and state.get("result_path"):
             return {
                 "job_id": job_id, "state": "completed", "cached": True,
@@ -1893,6 +1944,17 @@ class App:
                 link.unlink()
             link.symlink_to(result_path)
         return status
+
+    def job_cancel_shared(self, job_id: str) -> None:
+        state = json.loads(self.job_state_file(job_id).read_text(encoding="utf-8"))
+        if not state.get("shared_closure"):
+            raise NixAwsError("This cancellation command requires a shared closure execution")
+        self.require_operator_identity()
+        execution = state["execution_arn"]
+        digest = hashlib.sha256(execution.encode()).hexdigest()
+        self.aws("ssm", "put-parameter", "--name", f"/{self.project}/jobs/{digest}/cancel",
+                 "--type", "String", "--value", "requested", "--overwrite")
+        print(json.dumps({"job_id": job_id, "execution_arn": execution, "state": "cancel_requested"}))
 
 
 def parser() -> argparse.ArgumentParser:
@@ -1974,6 +2036,8 @@ def parser() -> argparse.ArgumentParser:
     legacy_build.add_argument("--lease-file", type=pathlib.Path)
     legacy_build.add_argument("--worker-plan", type=pathlib.Path)
     legacy_build.add_argument("--closure-inputs", type=pathlib.Path)
+    legacy_build.add_argument("--https-proxy", type=pathlib.Path,
+                              help="connect the public Git guest to a leased Unix HTTPS proxy")
     cache_policy = legacy_build.add_mutually_exclusive_group()
     cache_policy.add_argument("--compiler-cache-policy", type=pathlib.Path,
                               help="private operator policy for a preallocated compiler cache volume")
@@ -1993,6 +2057,11 @@ def parser() -> argparse.ArgumentParser:
     inspect_offline.add_argument("--commit", required=True)
     inspect_offline.add_argument("--attribute", required=True)
     inspect_offline.add_argument("--system", choices=("x86_64-linux", "aarch64-linux"), required=True)
+    prepare_git = worker_commands.add_parser("prepare-public-git", help="pin a public GitHub target without an input export")
+    prepare_git.add_argument("--repository", required=True)
+    prepare_git.add_argument("--commit", required=True)
+    prepare_git.add_argument("--attribute", required=True)
+    prepare_git.add_argument("--destination", required=True, type=pathlib.Path)
     stage_offline = worker_commands.add_parser("stage-offline", help="approve an evaluated offline closure in private S3")
     stage_offline.add_argument("--bundle", type=pathlib.Path, required=True)
     stage_offline.add_argument("--repository-id", required=True)
@@ -2035,8 +2104,12 @@ def parser() -> argparse.ArgumentParser:
     job_start.add_argument("--profile", choices=("standard", "large"), default="standard")
     job_start.add_argument("--workload", choices=("throughput", "memory-heavy"), default="throughput")
     job_start.add_argument("--allow-budget-override", action="store_true")
+    job_start.add_argument("--public-git-plan", type=pathlib.Path,
+                           help="submit an evaluator-pinned public Git target to the shared worker route only")
     job_status = job_commands.add_parser("status")
     job_status.add_argument("job_id")
+    job_cancel = job_commands.add_parser("cancel", help="request a leased shared job to stop and release its worker")
+    job_cancel.add_argument("job_id")
     job_fetch = job_commands.add_parser("fetch")
     job_fetch.add_argument("job_id")
     job_consume = job_commands.add_parser(
@@ -2090,6 +2163,12 @@ def run(args: argparse.Namespace) -> int:
         print(json.dumps(plan_snapshot(args.worker_snapshot, args.system), indent=2))
         return 0
     if args.command == "worker":
+        if args.worker_command == "prepare-public-git":
+            from .worker_bundle import prepare_public_git
+
+            print(json.dumps(prepare_public_git(args.repository, args.commit, args.attribute, "x86_64-linux",
+                                               args.destination), indent=2))
+            return 0
         if args.worker_command == "stage-offline":
             from .worker_bundle import stage_approved_inputs
 
@@ -2144,7 +2223,9 @@ def run(args: argparse.Namespace) -> int:
             request = json.loads(args.request.read_text())
             output = request["output"]
             compiler_cache_policy = args.compiler_cache_policy
-            if args.closure_inputs is not None:
+            public_git = args.https_proxy is not None
+            closure = args.closure_inputs is not None or public_git
+            if closure:
                 if args.worker_plan is None or args.lease_file is None:
                     raise NixAwsError("Closure builds require an approved plan and a coordinator lease")
                 plan = args.worker_plan.read_bytes()
@@ -2158,16 +2239,17 @@ def run(args: argparse.Namespace) -> int:
                 if (args.lease_file is None or request["expression_sha256"] != plan["expression_sha256"]
                         or output["store_path"] != plan["store_path"]):
                     raise NixAwsError("The offline request does not match the approved worker plan")
-            if args.compiler_cache_policy_dir is not None and args.closure_inputs is None:
-                raise NixAwsError("Automatic compiler cache selection requires an approved offline closure")
+            if args.compiler_cache_policy_dir is not None and not closure:
+                raise NixAwsError("Automatic compiler cache selection requires an approved closure")
             build = OfflineBuild(pathlib.Path(request["expression"]), request["expression_sha256"],
                                  pathlib.Path(output["nar"]), output["max_bytes"], output["store_path"],
-                                 inputs=args.closure_inputs)
+                                 inputs=args.closure_inputs, public_git=public_git,
+                                 cache_policy=request.get("cache_policy") if public_git else None)
             report = run_contained_offline(
                 pathlib.Path(request["image"]), request["image_sha256"],
                 pathlib.Path(request["workspace"]), VmLimits(**request["limits"]), request["device"],
                 request["guest_memory_mib"], request["minimum_available_mib"], build,
-                lease_file=args.lease_file, compiler_cache_policy=compiler_cache_policy,
+                lease_file=args.lease_file, compiler_cache_policy=compiler_cache_policy, https_proxy=args.https_proxy,
             )
             print(json.dumps(report, indent=2))
             return 0
@@ -2256,10 +2338,18 @@ def run(args: argparse.Namespace) -> int:
             app.job_submit(args.installable, args.system, args.profile, args.allow_budget_override)
             return 0
         if args.job_command == "start":
-            app.job_start(args.installable, args.system, args.profile, args.allow_budget_override)
+            if args.public_git_plan is not None:
+                if args.system != "x86_64-linux" or args.allow_budget_override:
+                    raise NixAwsError("Public Git shared jobs require x86_64 and have no EC2 fallback")
+                app.job_start_public_git(args.installable, args.public_git_plan, args.profile)
+            else:
+                app.job_start(args.installable, args.system, args.profile, args.allow_budget_override)
             return 0
         if args.job_command == "status":
             print(json.dumps(app.job_status(args.job_id), indent=2))
+            return 0
+        if args.job_command == "cancel":
+            app.job_cancel_shared(args.job_id)
             return 0
         return app.job_fetch(args.job_id)
     if args.command == "logs":

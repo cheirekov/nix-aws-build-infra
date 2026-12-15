@@ -11,8 +11,38 @@ let
     request = Path("/run/offline-build/request.nix")
     request.write_bytes((firmware / "request/raw").read_bytes())
     expected = (firmware / "expected/raw").read_text()
-    closure = (firmware / "closure/raw").is_file()
-    if closure:
+    protocol_file = firmware / "closure/raw"
+    protocol = protocol_file.read_text() if protocol_file.is_file() else ""
+    closure = bool(protocol)
+    options = ["--offline", "--option", "substitute", "false"]
+    if protocol == "public-git-v1":
+        plan = json.loads(request.read_bytes())
+        if plan["protocol"] != protocol or plan["store_path"] != expected:
+            raise ValueError("Invalid public Git build request")
+        source = "github:{repository}/{commit}".format(**plan)
+        flags = ["--no-accept-flake-config", "--no-update-lock-file", "--no-write-lock-file",
+                 "--option", "allow-import-from-derivation", "false"]
+        metadata = json.loads(subprocess.check_output(["nix", "flake", "metadata", "--json", *flags, source]))
+        locked = metadata["locked"]
+        if locked.get("rev") != plan["commit"] or locked.get("narHash") != plan["source_nar_hash"]:
+            raise ValueError("Public Git source differs from the evaluator approval")
+        target = source + "#" + plan["attribute"]
+        observed = json.loads(subprocess.check_output([
+            "nix", "eval", "--json", *flags, target, "--apply",
+            "pkg: { inherit (pkg) system drvPath; storePath = pkg.outPath; }",
+        ]))
+        if observed != {"system": plan["system"], "drvPath": plan["drv_path"], "storePath": expected}:
+            raise ValueError("Public Git derivation or output differs from the evaluator approval")
+        cache_policy = firmware / "cache-policy/raw"
+        options = [*flags, "--option", "require-sigs", "true", "--option", "substituters"]
+        if cache_policy.is_file():
+            cache = json.loads(cache_policy.read_bytes())
+            options += [" ".join(cache["substituters"]), "--option", "trusted-public-keys",
+                        " ".join(cache["trusted_public_keys"])]
+        else:
+            options += ["https://cache.nixos.org"]
+        installable = [target]
+    elif protocol == "offline-closure-v1":
         plan = json.loads(request.read_bytes())
         if plan["protocol"] != "offline-closure-v1" or plan["store_path"] != expected:
             raise ValueError("Invalid offline closure request")
@@ -25,12 +55,14 @@ let
         if invalid != [expected]:
             raise ValueError("The target already exists in the guest; expected a cold build")
         installable = [plan["drv_path"] + "^out"]
-    else:
+    elif not closure:
         installable = ["--file", str(request)]
+    else:
+        raise ValueError("Unknown worker closure protocol")
     build_logs = ["--print-build-logs"] if (firmware / "compiler-phase/raw").exists() else []
     paths = subprocess.check_output([
-        "nix", "build", "--store", "daemon", "--offline", "--no-link", "--print-out-paths",
-        "--option", "builders", "", "--option", "substitute", "false", *build_logs, *installable,
+        "nix", "build", "--store", "daemon", "--no-link", "--print-out-paths",
+        "--option", "builders", "", *options, *build_logs, *installable,
     ], text=True).splitlines()
     if paths != [expected]:
         raise ValueError("Offline build produced a different output from the approved store path")

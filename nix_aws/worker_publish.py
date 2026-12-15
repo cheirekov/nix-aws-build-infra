@@ -178,9 +178,19 @@ def publish_trusted_closure(plan, archive: Path, max_bytes: int, cache: Path, se
     path identifies a derivation output, not the contents of that output.
     """
     # The deployed fixture publisher packages only the existing publisher pair.
-    from .worker_bundle import MAX_BUNDLE_BYTES, MAX_INPUT_PATHS, copy_and_hash, validate_plan
+    from .worker_bundle import (
+        GIT_PROTOCOL,
+        MAX_BUNDLE_BYTES,
+        MAX_INPUT_PATHS,
+        copy_and_hash,
+        validate_git_plan,
+        validate_plan,
+    )
 
-    validate_plan(plan)
+    if plan.get("protocol") == GIT_PROTOCOL:
+        validate_git_plan(plan)
+    else:
+        validate_plan(plan)
     if not 1 <= max_bytes <= MAX_BUNDLE_BYTES:
         raise PublicationRejected("Invalid trusted result size limit")
     root = plan["store_path"]

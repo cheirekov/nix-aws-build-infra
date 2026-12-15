@@ -14,6 +14,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .worker_bundle import GIT_PROTOCOL, git_plan_bytes
 from .worker_queue import LocalLease
 from .worker_vm import OfflineBuild, _write_deadline, run_local_vm
 
@@ -84,15 +85,20 @@ class WorkerClient:
             self._put_artifact(grant, source)
         return grant["result_ref"]
 
-    def upload_closure(self, lease: str, archive: Path) -> dict:
+    def upload_closure(self, lease: str, archive: Path, heartbeat=None) -> dict:
         with archive.open("rb") as source:
-            result = {"size": os.fstat(source.fileno()).st_size,
-                      "sha256": hashlib.file_digest(source, "sha256").hexdigest()}
+            digest = hashlib.sha256()
+            while chunk := source.read(2**20):
+                if heartbeat is not None:
+                    heartbeat()
+                digest.update(chunk)
+            source.seek(0)
+            result = {"size": os.fstat(source.fileno()).st_size, "sha256": digest.hexdigest()}
             grant = self.request("/closure-result", lease=lease, result=result)
-            self._put_artifact(grant, source, result["sha256"])
+            self._put_artifact(grant, source, result["sha256"], heartbeat=heartbeat)
         return {"result_ref": grant["result_ref"], "result": result}
 
-    def _put_artifact(self, grant, source, sha256=None):
+    def _put_artifact(self, grant, source, sha256=None, *, heartbeat=None):
         headers = grant["headers"]
         connection, target = self._s3_connection(grant["url"])
         try:
@@ -103,7 +109,12 @@ class WorkerClient:
                     or headers["If-None-Match"] != "*"):
                 raise CoordinatorRefused("Local result does not match the upload grant")
             source.seek(0)
-            connection.request("PUT", target, body=source, headers=headers)
+            def stream():
+                while chunk := source.read(2**20):
+                    heartbeat()
+                    yield chunk
+
+            connection.request("PUT", target, body=source if heartbeat is None else stream(), headers=headers)
             with connection.getresponse() as reply:
                 if reply.status not in (200, 412):
                     raise OSError(f"Staging upload returned HTTP {reply.status}")
@@ -177,7 +188,7 @@ def run_contained_lease(client: WorkerClient, job: str, control: Path, nar: Path
                         *, wait_seconds: float, worker_plan: dict | None = None) -> dict:
     """Keep the coordinator connection outside the network-isolated build container."""
     protocol = (worker_plan or {}).get("protocol")
-    is_closure = protocol == "offline-closure-v1"
+    is_closure = protocol in ("offline-closure-v1", GIT_PROTOCOL)
     if not re.fullmatch(r"[a-f0-9]{64}", job) or not 1 <= wait_seconds <= (1800 if is_closure else 900):
         raise ValueError("Invalid job identity or wait time")
     expiry = control / "lease-deadline"
@@ -214,7 +225,8 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
         _confirm_stop(client, release)
         raise CoordinatorRefused("The coordinator assigned a different worker plan")
 
-    is_closure = (worker_plan or {}).get("protocol") == "offline-closure-v1"
+    protocol = (worker_plan or {}).get("protocol")
+    is_closure = protocol in ("offline-closure-v1", GIT_PROTOCOL)
     ready = False
 
     def renew_time(reply, request_started):
@@ -236,7 +248,10 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
 
     try:
         until, renew_at = renew_time(grant, started)
-        if is_closure:
+        if protocol == GIT_PROTOCOL:
+            with (expiry.parent / "plan.json").open("xb") as file:
+                file.write(git_plan_bytes(worker_plan))
+        elif is_closure:
             client.download_closure_inputs(lease, worker_plan, expiry.parent, heartbeat)
             heartbeat()
         _write_deadline(expiry, until)
@@ -272,7 +287,10 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
         if completed.read_text().strip() == "success" and time.monotonic() < until:
             if is_closure:
                 heartbeat()
-                release.update(client.upload_closure(lease, nar))
+                if protocol == GIT_PROTOCOL:
+                    release.update(client.upload_closure(lease, nar, heartbeat=heartbeat))
+                else:
+                    release.update(client.upload_closure(lease, nar))
             else:
                 release["result_ref"] = client.upload_nar(lease, nar)
     finally:

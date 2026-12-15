@@ -1,0 +1,75 @@
+import asyncio
+import hashlib
+import socket
+
+import pytest
+
+from nix_aws import worker_egress
+from nix_aws.worker_bundle import git_plan_bytes
+from nix_aws.worker_vm import OfflineBuild, VmLimits
+
+
+def plan():
+    return {
+        "protocol": "public-git-v1", "repository": "example/project",
+        "commit": "a" * 40, "attribute": "packages.x86_64-linux.large",
+        "system": "x86_64-linux", "source_nar_hash": "sha256-" + "A" * 43 + "=",
+        "drv_path": "/nix/store/" + "a" * 32 + "-large.drv",
+        "store_path": "/nix/store/" + "b" * 32 + "-large",
+    }
+
+
+def test_public_git_snapshot_is_digest_bound_and_has_no_input_device(tmp_path):
+    approved = plan()
+    raw = git_plan_bytes(approved)
+    pin = hashlib.sha256(raw).hexdigest()
+    wire = approved | {"expression_sha256": pin, "trusted_hosts": ["worker-1"]}
+    assert git_plan_bytes(wire) == raw
+    with pytest.raises(ValueError, match="digest"):
+        git_plan_bytes(wire | {"commit": "c" * 40})
+    request = tmp_path / "source.json"
+    request.write_bytes(raw)
+    image = tmp_path / "image.raw"
+    image.touch()
+    result = tmp_path / "export"
+    build = OfflineBuild(request, pin, result, 4096, approved["store_path"], public_git=True)
+    limits = VmLimits(1, 2048, 8 * 2**30, 2**20, 32, 30, 2**30)
+    args = build.prepare(tmp_path, image, limits)
+    assert "name=opt/nix-aws/closure,string=public-git-v1" in args
+    assert not (tmp_path / "inputs.raw").exists()
+    payload = b"closure!"
+    (tmp_path / "result.raw").write_bytes(b"NIXCLS01" + len(payload).to_bytes(8, "big") + payload)
+    build.collect(tmp_path, limits.reserve_disk_bytes)
+    assert result.read_bytes() == payload
+
+
+@pytest.mark.parametrize("destination", ["cache.nixos.org:80", "169.254.169.254:443", "codeload.github.com:443"])
+def test_proxy_only_accepts_allowed_https_connect_hosts(destination):
+    with pytest.raises(ValueError, match="outside"):
+        worker_egress._destination(f"CONNECT {destination} HTTP/1.1\r\n\r\n".encode(), frozenset({"cache.nixos.org"}))
+
+
+def test_dns_resolution_denies_local_answers_even_alongside_public(monkeypatch):
+    async def check():
+        loop = asyncio.get_running_loop()
+
+        async def resolve(*_args, **_kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443))
+                    for ip in ("1.1.1.1", "127.0.0.1")]
+
+        monkeypatch.setattr(loop, "getaddrinfo", resolve)
+        with pytest.raises(ValueError, match="public Internet"):
+            await worker_egress._public_address("cache.nixos.org")
+
+    asyncio.run(check())
+
+
+def test_qemu_connection_uses_restricted_network_and_only_socket(tmp_path):
+    path = tmp_path / "broker socket"
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(path))
+        mode, options = worker_egress.guest_network(path)
+    assert mode == "-nic"
+    assert "restrict=on,ipv6=off" in options
+    assert "guestfwd=tcp:10.0.2.100:3128-cmd:" in options
+    assert "hostfwd" not in options

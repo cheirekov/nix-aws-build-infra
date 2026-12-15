@@ -136,7 +136,7 @@ def _resume_guest(path: Path) -> None:
 def run_contained_offline(image: Path, image_digest: str, workspace: Path, limits: VmLimits,
                           device: str, memory_mib: int, minimum_available_mib: int,
                           build: OfflineBuild, *, lease_file: Path | None = None,
-                          compiler_cache_policy: Path | None = None) -> dict:
+                          compiler_cache_policy: Path | None = None, https_proxy: Path | None = None) -> dict:
     """Run a pinned offline job in a container whose effective v1 limits we verify."""
     status = _process_status("self")
     if (int(status["CapEff"], 16) != 0 or int(status["NoNewPrivs"]) != 1
@@ -176,12 +176,22 @@ def run_contained_offline(image: Path, image_digest: str, workspace: Path, limit
         if lease_file is not None and _read_deadline(lease_file) <= now:
             raise ValueError("Legacy guest lost its coordinator lease")
 
+    if build.public_git:
+        from .worker_egress import guest_network
+
+        if https_proxy is None or lease_file is None:
+            raise ValueError("Public Git jobs require a leased egress proxy")
+        network = guest_network(https_proxy)
+    elif https_proxy is not None:
+        raise ValueError("Offline jobs cannot acquire network access")
+    else:
+        network = ["-nic", "none"]
     require_time()
     check_health()
     cache = nullcontext(())
     if compiler_cache_policy is not None:
-        if build.inputs is None or lease_file is None:
-            raise ValueError("Compiler cache requires a pinned offline closure and coordinator lease")
+        if not build.is_closure or lease_file is None:
+            raise ValueError("Compiler cache requires a pinned closure and coordinator lease")
         cache = open_cache_volume(compiler_cache_policy, workspace, build.digest, image_digest)
     with cache as cache_fds, tempfile.TemporaryDirectory(prefix="guest-", dir=workspace) as directory:
         temp = Path(directory)
@@ -204,7 +214,7 @@ def run_contained_offline(image: Path, image_digest: str, workspace: Path, limit
         drive = str(disk).replace(",", ",,")
         command = [
             "qemu-system-x86_64", "-accel", "kvm", "-m", str(memory_mib), "-smp", str(limits.cpus),
-            "-display", "none", "-serial", f"file:{console}", "-monitor", "none", "-nic", "none",
+            "-display", "none", "-serial", f"file:{console}", "-monitor", "none", *network,
             "-no-reboot", "-S", "-overcommit", "mem-lock=on",
             "-qmp", f"unix:{qmp},server=on,wait=off",
             "-drive", f"file={drive},if=virtio,format=qcow2,cache=none,aio=native", *devices,

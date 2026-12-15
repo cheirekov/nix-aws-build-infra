@@ -85,25 +85,45 @@ class DynamoQueue:
 _NAR_ID = r"[0123456789abcdfghijklmnpqrsvwxyz]{32}"
 _STORE_PATH = rf"/nix/store/{_NAR_ID}-[A-Za-z0-9+._?=-]{{1,211}}"
 _CLOSURE_PROTOCOL = "offline-closure-v1"
+_GIT_PROTOCOL = "public-git-v1"
+_CLOSURE_PROTOCOLS = (_CLOSURE_PROTOCOL, _GIT_PROTOCOL)
 _CLOSURE_RESULT_LIMIT = 128 * 1024**2
+_GIT_RESULT_LIMIT = 512 * 1024**2
 
 
 def closure_plan(job):
     plan = job["worker_plan"]
     attribute = plan["attribute"]
     hosts = plan["trusted_hosts"]
-    if (set(plan) != {"protocol", "commit", "attribute", "store_path", "expression_sha256",
-                     "input_sha256", "input_bytes", "trusted_hosts"}
-            or plan["protocol"] != _CLOSURE_PROTOCOL or job["system"] != "x86_64-linux"
+    fields = {"protocol", "commit", "attribute", "store_path", "expression_sha256", "trusted_hosts"}
+    git = plan["protocol"] == _GIT_PROTOCOL
+    fields |= {"repository", "source_nar_hash", "drv_path", "system"} if git else {"input_sha256", "input_bytes"}
+    if (set(plan) != fields
+            or plan["protocol"] not in _CLOSURE_PROTOCOLS or job["system"] != "x86_64-linux"
             or not re.fullmatch(r"[a-f0-9]{40}", plan["commit"])
             or job.get("commit") != plan["commit"] or job.get("target") != f".#{attribute}"
             or len(attribute) > 160 or not re.fullmatch(r"[A-Za-z0-9_+-]+(?:\.[A-Za-z0-9_+-]+)*", attribute)
             or not re.fullmatch(_STORE_PATH, plan["store_path"])
-            or any(not re.fullmatch(r"[a-f0-9]{64}", plan[key]) for key in ("expression_sha256", "input_sha256"))
-            or type(plan["input_bytes"]) is not int or not 1 <= plan["input_bytes"] <= 512 * 1024**2
+            or not re.fullmatch(r"[a-f0-9]{64}", plan["expression_sha256"])
             or not isinstance(hosts, list) or not 1 <= len(hosts) <= 16
             or len({identifier(host) for host in hosts}) != len(hosts)):
         raise Rejected("Invalid approved worker closure plan")
+    if git:
+        repository = plan["repository"]
+        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", repository)
+                or job.get("source_ref") != f"https://github.com/{repository}.git"
+                or plan["system"] != job["system"]
+                or not re.fullmatch(_STORE_PATH, plan["drv_path"]) or not plan["drv_path"].endswith(".drv")
+                or not re.fullmatch(r"sha256-[A-Za-z0-9+/]{43}=", plan["source_nar_hash"])):
+            raise Rejected("Invalid public Git worker closure plan")
+        raw = (json.dumps({key: value for key, value in plan.items() if key not in {
+            "trusted_hosts", "expression_sha256",
+        }}, sort_keys=True) + "\n").encode()
+        if hashlib.sha256(raw).hexdigest() != plan["expression_sha256"]:
+            raise Rejected("Public Git plan digest does not match the approval")
+    elif (not re.fullmatch(r"[a-f0-9]{64}", plan["input_sha256"])
+          or type(plan["input_bytes"]) is not int or not 1 <= plan["input_bytes"] <= 512 * 1024**2):
+        raise Rejected("Invalid approved offline inputs")
     return plan
 
 
@@ -176,18 +196,18 @@ class S3Staging:
         return result
 
     @staticmethod
-    def _closure_checksum(size, sha256):
-        if (type(size) is not int or not 1 <= size <= _CLOSURE_RESULT_LIMIT
+    def _closure_checksum(size, sha256, limit):
+        if (type(size) is not int or not 1 <= size <= limit
                 or not isinstance(sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", sha256)):
             raise Rejected("Invalid worker closure size or digest")
         return base64.b64encode(bytes.fromhex(sha256)).decode()
 
-    def closure_grant(self, job, attempt, lease, size, sha256, expires_at):
-        checksum = self._closure_checksum(size, sha256)
+    def closure_grant(self, job, attempt, lease, size, sha256, expires_at, *, limit=_CLOSURE_RESULT_LIMIT):
+        checksum = self._closure_checksum(size, sha256, limit)
         return self._put_grant(f"attempts/{job}/{attempt}/{lease}/closure.export", size, checksum, lease, expires_at)
 
-    def confirm_closure(self, job, attempt, lease, size, sha256):
-        checksum = self._closure_checksum(size, sha256)
+    def confirm_closure(self, job, attempt, lease, size, sha256, *, limit=_CLOSURE_RESULT_LIMIT):
+        checksum = self._closure_checksum(size, sha256, limit)
         try:
             meta = self.client.head_object(
                 Bucket=self.bucket, Key=f"attempts/{job}/{attempt}/{lease}/closure.export", ChecksumMode="ENABLED",
@@ -257,6 +277,17 @@ class Coordinator:
         if state == "published":
             status["store_path"] = row["published_store_path"]
         return status
+
+    def request_cancel(self, key):
+        version, row = self.store.get(key)
+        if row.get("state") == "queued":
+            row["state"] = "cancelled"
+        elif row.get("state") == "assigned" and not row.get("cancel_requested"):
+            row["cancel_requested"] = True
+        else:
+            return self.status(key)
+        self.store.write((key, version, row))
+        return self.status(key)
 
     def publication_candidate(self, key):
         _, row = self.store.get(key)
@@ -350,7 +381,7 @@ class Coordinator:
         identifier(session)
         if type(ready) is not bool:
             raise Rejected("Readiness must be boolean")
-        if protocol not in (None, _CLOSURE_PROTOCOL) or (job is not None and not re.fullmatch(r"[a-f0-9]{64}", job)):
+        if protocol not in (None, *_CLOSURE_PROTOCOLS) or (job is not None and not re.fullmatch(r"[a-f0-9]{64}", job)):
             raise Rejected("Invalid requested job or worker protocol")
         now = int(self.clock())
         if key := worker.get("job"):
@@ -370,7 +401,7 @@ class Coordinator:
             plan = row.get("worker_plan", {})
             if (row.get("state") != "queued" or row["scope"] != worker["scope"]
                     or row["deadline"] <= now or plan.get("protocol") != protocol
-                    or (protocol == _CLOSURE_PROTOCOL and host not in plan["trusted_hosts"])):
+                    or (protocol in _CLOSURE_PROTOCOLS and host not in plan["trusted_hosts"])):
                 continue
             row.update(state="assigned", session=session, lease=secrets.token_hex(24),
                        expires=min(row["deadline"], now + 60), attempt=row["attempt"] + 1, worker_host=host)
@@ -392,7 +423,7 @@ class Coordinator:
         host_key, host_version, worker = self._worker(host, token)
         key, version, row = self._active(worker, lease)
         now = int(self.clock())
-        if (row["session"] != session or row["expires"] <= now
+        if (row["session"] != session or row["expires"] <= now or row.get("cancel_requested")
                 or worker["mode"] not in ("enabled", "draining")):
             raise Rejected("Lease cannot be renewed")
         row["expires"] = min(row["deadline"], now + 60)
@@ -417,12 +448,18 @@ class Coordinator:
         _, _, worker = self._worker(host, token)
         key, _, row = self._active(worker, lease)
         plan = row.get("worker_plan", {})
-        if (row["session"] != session or row["expires"] - self.clock() < 2
-                or worker["mode"] not in ("enabled", "draining") or plan.get("protocol") != _CLOSURE_PROTOCOL
+        protocol = plan.get("protocol")
+        if (row["session"] != session or row["expires"] - self.clock() < 2 or row.get("cancel_requested")
+                or worker["mode"] not in ("enabled", "draining") or protocol not in _CLOSURE_PROTOCOLS
                 or row.get("worker_host") != host or host not in plan["trusted_hosts"]):
             raise Rejected("Lease cannot transfer this closure")
         if result is None:
+            if protocol != _CLOSURE_PROTOCOL:
+                raise Rejected("Public Git closures do not require staged input bytes")
             return staging.closure_inputs(plan, row["expires"])
+        if protocol == _GIT_PROTOCOL:
+            return staging.closure_grant(key.removeprefix("job#"), row["attempt"], lease,
+                                         result["size"], result["sha256"], row["expires"], limit=_GIT_RESULT_LIMIT)
         return staging.closure_grant(key.removeprefix("job#"), row["attempt"], lease,
                                      result["size"], result["sha256"], row["expires"])
 
@@ -439,16 +476,19 @@ class Coordinator:
         if live and row["session"] != session:
             raise Rejected("Only the owning session can release a live lease")
         state = "failed"
-        if live and result_ref is not None:
+        if row.get("cancel_requested"):
+            state = "cancelled"
+        elif live and result_ref is not None:
             plan = row.get("worker_plan", {})
-            is_closure = plan.get("protocol") == _CLOSURE_PROTOCOL
+            is_closure = plan.get("protocol") in _CLOSURE_PROTOCOLS
             if (is_closure or row.get("staging_manifest_sha256")) and result_ref != lease:
                 raise Rejected("Result must point to this attempt's staging prefix")
             if is_closure:
                 if staging is None or not isinstance(result, dict) or row.get("worker_host") != host:
                     raise Rejected("Closure result requires a staged receipt from the worker")
+                limits = {"limit": _GIT_RESULT_LIMIT} if plan["protocol"] == _GIT_PROTOCOL else {}
                 staging.confirm_closure(key.removeprefix("job#"), row["attempt"], lease,
-                                        result["size"], result["sha256"])
+                                        result["size"], result["sha256"], **limits)
                 if row["expires"] <= self.clock():
                     raise Rejected("Lease expired while confirming the closure")
                 row.update(result_bytes=result["size"], result_sha256=result["sha256"])
@@ -498,7 +538,19 @@ def _coordinator():
 
 
 def lambda_handler(event, context):
-    return dispatch(_coordinator(), event)
+    coordinator = _coordinator()
+    if event["action"] == "status" and (prefix := os.environ.get("CANCEL_PREFIX")):
+        import boto3
+
+        ssm = boto3.client("ssm")
+        key = digest(event["execution_id"])
+        try:
+            ssm.get_parameter(Name=f"{prefix}/{key}/cancel")
+        except ssm.exceptions.ParameterNotFound:
+            pass
+        else:
+            return coordinator.request_cancel(f"job#{key}")
+    return dispatch(coordinator, event)
 
 
 def _response(status, payload):
