@@ -88,7 +88,7 @@ def open_cache_volume(policy: Path, workspace: Path, plan_sha256: str, image_sha
                 fcntl.flock(volume, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise ValueError("Compiler cache already has an active writer") from exc
-            probe = os.open(name, os.O_RDONLY | flags, dir_fd=directory)
+            probe = os.open(name, os.O_RDONLY | os.O_DIRECT | flags, dir_fd=directory)
             try:
                 check = os.fstat(probe)
                 if (check.st_dev, check.st_ino) != (status.st_dev, status.st_ino):
@@ -103,7 +103,7 @@ def open_cache_volume(policy: Path, workspace: Path, plan_sha256: str, image_sha
 
 
 def cache_volume_devices(write_fd: int, read_fd: int) -> list[str]:
-    # QEMU opens the raw format probe read-only before opening the writable disk.
+    # QEMU opens the raw format probe read-only with direct I/O before opening the writable disk.
     # Keep the optional volume after the guest's positional boot, result and input disks.
     return [
         "-add-fd", f"fd={write_fd},set=1", "-add-fd", f"fd={read_fd},set=1",

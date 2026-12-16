@@ -40,6 +40,7 @@ def test_cache_holds_one_validated_inode_until_guest_exit(tmp_path, cache_policy
         assert writable & os.O_ACCMODE == os.O_RDWR
         assert writable & os.O_DIRECT
         assert probe & os.O_ACCMODE == os.O_RDONLY
+        assert probe & os.O_DIRECT
         with pytest.raises(ValueError, match="active writer"), open_cache_volume(policy, tmp_path, "a" * 64, "b" * 64):
             pytest.fail("another guest acquired the active volume")
     with open_cache_volume(policy, tmp_path, "a" * 64, "b" * 64):
