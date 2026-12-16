@@ -60,6 +60,27 @@ def test_memory_guard_distinguishes_qemu_exit_from_unlock(monkeypatch):
         worker_legacy._check_guest_memory(guest, 1024)
 
 
+def test_qmp_read_resumes_after_timeout_and_checks_startup_guard(monkeypatch, tmp_path):
+    control = Mock()
+    control.__enter__ = Mock(return_value=control)
+    control.__exit__ = Mock(return_value=False)
+    control.recv.side_effect = [
+        TimeoutError, b'{"QM', b'P":{}}\r\n',
+        b'{"event":"RESET"}\r\n{"id":"qmp_capabilities","return":{}}\r\n',
+        TimeoutError, b'{"id":"cont","return":{}}\r\n',
+    ]
+    monkeypatch.setattr(worker_legacy.socket, "socket", Mock(return_value=control))
+    guard = Mock()
+
+    worker_legacy._resume_guest(tmp_path / "control.sock", guard)
+
+    assert [json.loads(call.args[0])["execute"] for call in control.sendall.call_args_list] == [
+        "qmp_capabilities", "cont",
+    ]
+    assert [call.args[0] for call in guard.call_args_list].count("greeting") >= 3
+    assert [call.args[0] for call in guard.call_args_list].count("cont") >= 3
+
+
 def test_legacy_readback_checks_membership_and_exact_backing_device(tmp_path):
     proc = tmp_path / "proc"
     (proc / "self").mkdir(parents=True)

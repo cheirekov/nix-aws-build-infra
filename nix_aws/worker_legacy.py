@@ -114,23 +114,43 @@ def _check_guest_memory(guest: subprocess.Popen, required_kib: int) -> int | Non
     return locked
 
 
-def _resume_guest(path: Path) -> None:
+def _resume_guest(path: Path, check_ready) -> None:
     with socket.socket(socket.AF_UNIX) as control:
-        control.settimeout(4)
+        control.settimeout(0.5)
         control.connect(str(path))
-        with control.makefile("rwb", buffering=0) as channel:
-            if "QMP" not in json.loads(channel.readline(8192)):
-                raise ValueError("Invalid QEMU monitor greeting")
-            for name in ("qmp_capabilities", "cont"):
-                channel.write(json.dumps({"execute": name, "id": name}).encode() + b"\n")
-                for _ in range(10):
-                    response = json.loads(channel.readline(8192))
-                    if response.get("id") == name:
-                        if "return" not in response:
-                            raise ValueError(f"QEMU refused {name}")
-                        break
-                else:
-                    raise ValueError(f"QEMU did not acknowledge {name}")
+        pending = b""
+
+        def receive(phase: str) -> dict:
+            nonlocal pending
+            while True:
+                check_ready(phase)
+                line, newline, rest = pending.partition(b"\n")
+                if newline:
+                    pending = rest
+                    return json.loads(line)
+                if len(pending) >= 8192:
+                    raise ValueError(f"QEMU monitor exceeded the message limit during {phase}")
+                try:
+                    chunk = control.recv(8192 - len(pending))
+                except TimeoutError:
+                    continue
+                if not chunk:
+                    raise ValueError(f"QEMU monitor closed during {phase}")
+                pending += chunk
+
+        if "QMP" not in receive("greeting"):
+            raise ValueError("Invalid QEMU monitor greeting")
+        for name in ("qmp_capabilities", "cont"):
+            check_ready(name)
+            control.sendall(json.dumps({"execute": name, "id": name}).encode() + b"\n")
+            for _ in range(10):
+                response = receive(name)
+                if response.get("id") == name:
+                    if "return" not in response:
+                        raise ValueError(f"QEMU refused {name}")
+                    break
+            else:
+                raise ValueError(f"QEMU did not acknowledge {name}")
 
 
 def run_contained_offline(image: Path, image_digest: str, workspace: Path, limits: VmLimits,
@@ -249,17 +269,24 @@ def run_contained_offline(image: Path, image_digest: str, workspace: Path, limit
             resource.setrlimit(resource.RLIMIT_FSIZE, file_limits)
         with guest:
             try:
-                start_deadline = min(deadline, time.monotonic() + 15)
-                while guest.poll() is None and time.monotonic() < start_deadline:
+                start_deadline = min(deadline, time.monotonic() + 90)
+
+                def check_start(phase: str) -> None:
                     require_time()
+                    check_health()
+                    if guest.poll() is not None:
+                        raise ValueError(f"QEMU exited during {phase} with code {guest.returncode}")
+                    if time.monotonic() >= start_deadline:
+                        raise ValueError(f"QEMU startup timed out during {phase}")
+
+                while True:
+                    check_start("paused memory lock")
                     memory = _guest_memory(guest.pid)
                     if qmp.exists() and memory is not None and memory[0] >= memory_mib * 1024 and memory[1] == 0:
                         locked = memory[0]
                         break
-                    time.sleep(0.1)
-                else:
-                    raise ValueError("Legacy guest did not start paused with locked memory")
-                _resume_guest(qmp)
+                    time.sleep(0.25)
+                _resume_guest(qmp, check_start)
                 while guest.poll() is None:
                     require_time()
                     check_health()
