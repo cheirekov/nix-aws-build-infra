@@ -214,6 +214,11 @@ publisher verifies the attempt, archive digest and result closure, then
 publishes NARs before their narinfo records. The signed cache check runs before
 queueing a new worker.
 
+Preflight each configured substituter through the worker's HTTPS proxy.
+If a cache responds with a redirect, include its exact approved backend
+hostname in the proxy policy and verify a signed path through that route.
+Keep the cache endpoint and signing key in the Nix configuration.
+
 The reusable workflow supports GitHub.com public flake repositories, trusted
 `workflow_dispatch` and `push` events, and single-result targets. Private source
 delivery requires a separate private-source setup.
