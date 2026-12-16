@@ -14,7 +14,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .worker_bundle import GIT_PROTOCOL, git_plan_bytes
+from .worker_bundle import GIT_PROTOCOL, PUBLIC_GIT_TTL_LIMIT, git_plan_bytes
 from .worker_queue import LocalLease
 from .worker_vm import OfflineBuild, _write_deadline, run_local_vm
 
@@ -202,8 +202,9 @@ def run_contained_lease(client: WorkerClient, job: str | None, control: Path, na
         raise ValueError("Select public Git pickup or a locally pinned worker plan")
     protocol = GIT_PROTOCOL if public_git else (worker_plan or {}).get("protocol")
     is_closure = protocol in ("offline-closure-v1", GIT_PROTOCOL)
+    wait_limit = PUBLIC_GIT_TTL_LIMIT if protocol == GIT_PROTOCOL else 1800 if is_closure else 900
     if ((job is None and not public_git) or (job is not None and not re.fullmatch(r"[a-f0-9]{64}", job))
-            or not 1 <= wait_seconds <= (1800 if is_closure else 900)):
+            or not 1 <= wait_seconds <= wait_limit):
         raise ValueError("Invalid job identity or wait time")
     expiry = control / "lease-deadline"
     completed = control / "completed"

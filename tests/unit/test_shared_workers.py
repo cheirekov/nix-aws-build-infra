@@ -111,7 +111,8 @@ def enroll(coordinator, host="host-a", project="demo", system="x86_64-linux"):
     return token
 
 
-def test_public_git_cancellation_keeps_slot_until_confirmed_stop(queue):
+@pytest.mark.parametrize("reason", ["cancel", "failed"])
+def test_public_git_cancellation_keeps_slot_until_confirmed_stop(queue, reason):
     _, clock, coordinator = queue
     plan = {
         "protocol": "public-git-v1", "repository": "example/project",
@@ -123,13 +124,20 @@ def test_public_git_cancellation_keeps_slot_until_confirmed_stop(queue):
     plan["trusted_hosts"] = ["host-a"]
     job = shared_workers.digest("execution-1")
     launch(coordinator, clock[0], execution_policy="shared-closure", worker_plan=plan, commit=plan["commit"],
-           source_ref="https://github.com/example/project.git", target=f".#{plan['attribute']}")
+           source_ref="https://github.com/example/project.git", target=f".#{plan['attribute']}",
+           ttl_seconds=43200, max_attempts=1)
     worker = enroll(coordinator)
     grant = coordinator.claim("host-a", worker, "session", True, plan["protocol"], job)
     lease = grant["lease"]
     stage = shared_workers.S3Staging(Mock(), "stage", clock=lambda: clock[0])
-    receipt = {"size": 136 * 2**20, "sha256": "c" * 64}
+    receipt = {"size": 900 * 2**20, "sha256": "c" * 64}
     assert coordinator.closure_transfer("host-a", worker, lease, "session", stage, receipt)["result_ref"] == lease
+    if reason == "failed":
+        coordinator.set_mode("host-a", "draining")
+        assert coordinator.release("host-a", worker, lease, "session", True) == {"state": "failed"}
+        assert coordinator.store.get("host#host-a")[1]["mode"] == "disabled"
+        assert coordinator.claim("host-a", worker, "next", True, plan["protocol"], job) == {"state": "idle"}
+        return
     result = coordinator.request_cancel(f"job#{job}")
     assert result["state"] == "assigned"
     with pytest.raises(Rejected, match="cannot be renewed"):

@@ -19,7 +19,8 @@ MAX_INPUT_PATHS = 4096
 SHARED_INPUT_BYTES = 512 * 1024**2
 GIT_PROTOCOL = "public-git-v1"
 PUBLIC_REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
-PUBLIC_RESULT_LIMIT = 512 * 1024**2
+PUBLIC_RESULT_LIMIT = 2 * 1024**3
+PUBLIC_GIT_TTL_LIMIT = 12 * 3600
 
 
 def nix_lines(*args: str) -> list[str]:

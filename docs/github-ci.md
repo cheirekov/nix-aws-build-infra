@@ -209,7 +209,7 @@ route. It has no EC2 fallback. Use `job status`, `job consume` and
 An assigned slot stays fenced until the worker confirms cleanup.
 
 The public Git route accepts a static x86_64 output and a closure export up to
-512 MiB. The worker's individual profile may impose a tighter limit. The
+2 GiB. The worker's individual profile may impose a tighter limit. The
 publisher verifies the attempt, archive digest and result closure, then
 publishes NARs before their narinfo records. The signed cache check runs before
 queueing a new worker.
@@ -236,3 +236,16 @@ container. Set `LD_PRELOAD` to that mount for the build container. The QEMU
 relay can then use GLib's userspace descriptor cleanup with the original
 seccomp filter active. Use the standard runtime on hosts where the relay
 passes preflight without the compatibility library.
+
+For long jobs, configure `public_git_ttl_seconds` and
+`public_git_max_attempts` for the repository. The public Git deadline can
+extend to twelve hours. Offline jobs keep their own shorter deadline. The
+orchestrator polls longer jobs at a lower rate, while the worker renews its
+lease independently.
+
+The heavy guest image can expand its root disk and mount a persistent compiler
+cache. Run `scripts/run-contained-public-git.sh` as a detached service with
+the exact job key and operator-provided host profile, image, cache and egress
+policies. The script keeps the guest console and broker log under the job key
+on the worker. Step Functions shows orchestration phases and GitHub Checks
+reports the terminal result.

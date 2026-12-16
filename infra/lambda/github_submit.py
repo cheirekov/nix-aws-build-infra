@@ -137,9 +137,10 @@ def approved_closure(event, repository_id, workload):
     else:
         fields += ("input_sha256", "input_bytes")
     return {
-        "target": f".#{identity['attribute']}", "project": policy["project"], "ttl_seconds": policy["ttl_seconds"],
+        "target": f".#{identity['attribute']}", "project": policy["project"],
+        "ttl_seconds": (policy.get("public_git_ttl_seconds") if public_git else None) or policy["ttl_seconds"],
         "worker_plan": {field: values[field] for field in fields} | {"trusted_hosts": policy["trusted_hosts"]},
-    }
+    } | ({"max_attempts": policy.get("public_git_max_attempts", 2)} if public_git else {})
 
 
 def record_submission(table, execution_arn, job):

@@ -152,7 +152,7 @@ def publish_fixture(candidate, manifest, staging: Path, cache: Path, secret_key:
     return root
 
 
-def _publish_verified_store(source, root, paths, cache, secret_key, public_key):
+def _publish_verified_store(source, root, paths, cache, secret_key, public_key, *, compression=None):
     cache.mkdir(parents=True, exist_ok=True)
     cache = cache.resolve()
     key_path = secret_key() if callable(secret_key) else secret_key
@@ -166,6 +166,8 @@ def _publish_verified_store(source, root, paths, cache, secret_key, public_key):
         if len(existing) != len(paths):
             _verify_cache(cache, existing, public_key)
             destination = f"{cache.as_uri()}?secret-key={quote(str(key_path.resolve()), safe='/')}"
+            if compression:
+                destination += f"&compression={compression}"
             _nix("copy", "--from", source, "--to", destination, "--no-check-sigs", root)
         _verify_cache(cache, paths, public_key, root)
 
@@ -203,7 +205,7 @@ def publish_trusted_closure(plan, archive: Path, max_bytes: int, cache: Path, se
             copy_and_hash(source, bounded, max_bytes)
             bounded.seek(0)
             imported = subprocess.check_output(
-                ["nix-store", "--store", store, "--import"], stdin=bounded, text=True, timeout=180,
+                ["nix-store", "--store", store, "--import"], stdin=bounded, text=True, timeout=420,
             ).splitlines()
         if root not in imported or len(imported) > MAX_INPUT_PATHS:
             raise PublicationRejected("Worker result is missing the approved root or exceeds the path limit")
@@ -212,7 +214,8 @@ def publish_trusted_closure(plan, archive: Path, max_bytes: int, cache: Path, se
             raise PublicationRejected("Worker export contains paths outside the result closure")
         _closure({"root": root, "paths": paths}, max_bytes, MAX_INPUT_PATHS)
         _nix("--store", store, "store", "verify", "--no-trust", "--recursive", root)
-        _publish_verified_store(store, root, paths, cache, secret_key, public_key)
+        compression = "zstd" if max_bytes > 512 * 2**20 else None
+        _publish_verified_store(store, root, paths, cache, secret_key, public_key, compression=compression)
     return root
 
 

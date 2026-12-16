@@ -88,7 +88,8 @@ _CLOSURE_PROTOCOL = "offline-closure-v1"
 _GIT_PROTOCOL = "public-git-v1"
 _CLOSURE_PROTOCOLS = (_CLOSURE_PROTOCOL, _GIT_PROTOCOL)
 _CLOSURE_RESULT_LIMIT = 128 * 1024**2
-_GIT_RESULT_LIMIT = 512 * 1024**2
+_GIT_RESULT_LIMIT = 2 * 1024**3
+_GIT_TTL_LIMIT = 12 * 3600
 
 
 def closure_plan(job):
@@ -252,8 +253,12 @@ class Coordinator:
         ):
             raise Rejected("Invalid pinned worker plan")
         target = job.get("target")
+        git = is_closure and worker_plan["protocol"] == _GIT_PROTOCOL
+        max_attempts = job.get("max_attempts", 2)
+        ttl_limit = _GIT_TTL_LIMIT if git else 1800 if is_closure else 900
         if (system not in ("x86_64-linux", "aarch64-linux") or (not is_closure and target != ".#fixture")
-                or type(ttl) is not int or not 1 <= ttl <= (1800 if is_closure else 900)):
+                or type(ttl) is not int or not 1 <= ttl <= ttl_limit or type(max_attempts) is not int
+                or max_attempts not in ((1, 2) if git else (2,))):
             raise Rejected("Shared execution accepts bounded fixture or closure jobs")
         deadline = int(datetime.fromisoformat(start).timestamp()) + ttl
         scope = f"{project}/{system}"
@@ -261,10 +266,11 @@ class Coordinator:
         if not version:
             self.store.write((key, version, {
                 "scope": scope, "target": target, "deadline": deadline,
-                "state": "queued", "attempt": 0, "staging_manifest_sha256": manifest_digest,
+                "state": "queued", "attempt": 0, "max_attempts": max_attempts,
+                "staging_manifest_sha256": manifest_digest,
             } | ({"worker_plan": worker_plan} if worker_plan is not None else {})))
-        elif (row["scope"], row["deadline"], row.get("staging_manifest_sha256"), row.get("worker_plan")) != (
-                scope, deadline, manifest_digest, worker_plan):
+        elif (row["scope"], row["deadline"], row.get("staging_manifest_sha256"), row.get("worker_plan"),
+              row.get("max_attempts", 2)) != (scope, deadline, manifest_digest, worker_plan, max_attempts):
             raise Rejected("Execution already has different inputs")
         return self.status(key)
 
@@ -496,7 +502,7 @@ class Coordinator:
             state = "staged"
         elif row["deadline"] <= now:
             state = "expired"
-        elif row["attempt"] < 2:
+        elif row["attempt"] < row.get("max_attempts", 2):
             state = "queued"
         row["state"] = state
         for field in ("lease", "session", "expires"):

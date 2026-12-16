@@ -1746,7 +1746,9 @@ class App:
             "job_id": job_id, "execution_policy": "shared-closure", "trust_domain": "local-operator",
             "installable": f".#{attribute}", "target": f".#{attribute}", "system": plan["system"],
             "source_kind": "github", "source_ref": f"https://github.com/{repository}.git",
-            "commit": commit, "project": policy["project"], "ttl_seconds": policy["ttl_seconds"],
+            "commit": commit, "project": policy["project"],
+            "ttl_seconds": policy.get("public_git_ttl_seconds") or policy["ttl_seconds"],
+            "max_attempts": policy.get("public_git_max_attempts", 2),
             "profile": profile, "workload": workload, "worker_plan": worker_plan,
         }
         response = self.aws_json(
@@ -2252,6 +2254,8 @@ def run(args: argparse.Namespace) -> int:
                 pathlib.Path(request["workspace"]), VmLimits(**request["limits"]), request["device"],
                 request["guest_memory_mib"], request["minimum_available_mib"], build,
                 lease_file=args.lease_file, compiler_cache_policy=compiler_cache_policy, https_proxy=args.https_proxy,
+                disk_bytes=request.get("guest_disk_bytes"),
+                console_log=pathlib.Path(request["console_log"]) if "console_log" in request else None,
             )
             print(json.dumps(report, indent=2))
             return 0

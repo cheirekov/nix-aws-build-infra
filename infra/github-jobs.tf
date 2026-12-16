@@ -31,9 +31,11 @@ variable "github_hybrid_recipes" {
 variable "github_closure_projects" {
   description = "Repositories allowed to submit an evaluator-approved offline closure to explicitly trusted workers."
   type = map(object({
-    project       = string
-    trusted_hosts = set(string)
-    ttl_seconds   = optional(number, 900)
+    project                 = string
+    trusted_hosts           = set(string)
+    ttl_seconds             = optional(number, 900)
+    public_git_ttl_seconds  = optional(number)
+    public_git_max_attempts = optional(number, 2)
   }))
   default = {}
   validation {
@@ -41,9 +43,14 @@ variable "github_closure_projects" {
       can(regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$", policy.project)) &&
       length(policy.trusted_hosts) >= 1 && length(policy.trusted_hosts) <= 16 &&
       alltrue([for host in policy.trusted_hosts : can(regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$", host))]) &&
-      policy.ttl_seconds == floor(policy.ttl_seconds) && policy.ttl_seconds >= 1 && policy.ttl_seconds <= 1800
+      policy.ttl_seconds == floor(policy.ttl_seconds) && policy.ttl_seconds >= 1 && policy.ttl_seconds <= 1800 &&
+      (policy.public_git_ttl_seconds == null ? true : (
+        policy.public_git_ttl_seconds == floor(policy.public_git_ttl_seconds) &&
+        policy.public_git_ttl_seconds >= 1 && policy.public_git_ttl_seconds <= 43200
+      )) &&
+      contains([1, 2], policy.public_git_max_attempts)
     ])
-    error_message = "An offline closure project needs explicit trusted hosts and a deadline of at most 1800 seconds."
+    error_message = "Closure projects need explicit trusted hosts and bounded deadlines and attempts."
   }
 }
 
@@ -117,8 +124,8 @@ resource "aws_iam_role_policy" "github_jobs" {
       Action   = ["s3:PutObject"]
       Resource = "${one(aws_s3_bucket.shared_worker_staging[*].arn)}/manifests/*"
       }] : [], each.key == "submit" && local.github_closure_enabled ? [{
-      Effect   = "Allow"
-      Action   = ["s3:GetObject"]
+      Effect = "Allow"
+      Action = ["s3:GetObject"]
       Resource = [
         "${one(aws_s3_bucket.shared_worker_staging[*].arn)}/prepared/*",
         "${one(aws_s3_bucket.shared_worker_staging[*].arn)}/prepared-git/*",

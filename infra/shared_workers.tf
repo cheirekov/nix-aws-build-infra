@@ -137,6 +137,18 @@ locals {
       Seconds = 20
       Next    = "SharedStatus"
     }
+    SharedWaitChoice = {
+      Type = "Choice"
+      Choices = [{
+        Variable = "$.ttl_seconds", NumericGreaterThan = 1800, Next = "SharedLongWait"
+      }]
+      Default = "SharedWait"
+    }
+    SharedLongWait = {
+      Type    = "Wait"
+      Seconds = 90
+      Next    = "SharedStatus"
+    }
     SharedStatus = {
       Type     = "Task"
       Resource = one(aws_lambda_function.shared_workers[*].arn)
@@ -157,8 +169,8 @@ locals {
         { Variable = "$.shared_worker.state", StringEquals = "expired", Next = local.shared_failure_next },
         { Variable = "$.shared_worker.state", StringEquals = "failed", Next = local.shared_failure_next },
         { Variable = "$.shared_worker.state", StringEquals = "cancelled", Next = local.shared_failure_next },
-        { Variable = "$.shared_worker.state", StringEquals = "queued", Next = "SharedWait" },
-        { Variable = "$.shared_worker.state", StringEquals = "assigned", Next = "SharedWait" },
+        { Variable = "$.shared_worker.state", StringEquals = "queued", Next = "SharedWaitChoice" },
+        { Variable = "$.shared_worker.state", StringEquals = "assigned", Next = "SharedWaitChoice" },
         ], local.shared_worker_publish ? [
         { Variable = "$.shared_worker.state", StringEquals = "published", Next = local.shared_published_next },
       ] : [])

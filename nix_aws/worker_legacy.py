@@ -136,7 +136,8 @@ def _resume_guest(path: Path) -> None:
 def run_contained_offline(image: Path, image_digest: str, workspace: Path, limits: VmLimits,
                           device: str, memory_mib: int, minimum_available_mib: int,
                           build: OfflineBuild, *, lease_file: Path | None = None,
-                          compiler_cache_policy: Path | None = None, https_proxy: Path | None = None) -> dict:
+                          compiler_cache_policy: Path | None = None, https_proxy: Path | None = None,
+                          disk_bytes: int | None = None, console_log: Path | None = None) -> dict:
     """Run a pinned offline job in a container whose effective v1 limits we verify."""
     status = _process_status("self")
     if (int(status["CapEff"], 16) != 0 or int(status["NoNewPrivs"]) != 1
@@ -206,11 +207,26 @@ def run_contained_offline(image: Path, image_digest: str, workspace: Path, limit
             raise ValueError("Legacy base image does not match the pinned digest")
         disk = temp / "disk.qcow2"
         devices = build.prepare(temp, image, limits)
+        input_disk = temp / "inputs.raw"
+        input_bytes = input_disk.stat().st_size if build.inputs is not None else 0
+        overlay_ceiling = limits.disk_bytes - input_bytes - 2 * build.result_limit - 3 * 2**20
+        if disk_bytes is not None and (
+            not build.public_git or type(disk_bytes) is not int
+            or not image.stat().st_size <= disk_bytes <= overlay_ceiling or disk_bytes % 512
+        ):
+            raise ValueError("Guest disk size is outside the approved workspace")
         subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw",
-                        "-b", str(image), str(disk)], check=True, timeout=10)
+                        "-b", str(image), str(disk), *([str(disk_bytes)] if disk_bytes is not None else [])],
+                       check=True, timeout=10)
         check_health()
         qmp = temp / "control.sock"
-        console = temp / "console.log"
+        console = console_log or temp / "console.log"
+        if console_log is not None:
+            if not build.public_git or not console_log.is_absolute() or not console_log.parent.is_dir():
+                raise ValueError("Public Git console needs an absolute job log path")
+            with console_log.open("xb"):
+                pass
+        console_limit = (64 if console_log is not None else 1) * 2**20
         drive = str(disk).replace(",", ",,")
         command = [
             "qemu-system-x86_64", "-accel", "kvm", "-m", str(memory_mib), "-smp", str(limits.cpus),
@@ -221,9 +237,6 @@ def run_contained_offline(image: Path, image_digest: str, workspace: Path, limit
         ]
         require_time()
         file_limits = resource.getrlimit(resource.RLIMIT_FSIZE)
-        input_disk = temp / "inputs.raw"
-        input_bytes = input_disk.stat().st_size if build.inputs is not None else 0
-        overlay_ceiling = limits.disk_bytes - input_bytes - 2 * build.result_limit - 3 * 2**20
         soft = min(overlay_ceiling, file_limits[0]) if file_limits[0] != resource.RLIM_INFINITY else overlay_ceiling
         if cache_fds:
             if os.fstat(cache_fds[0]).st_size > soft:
@@ -250,7 +263,7 @@ def run_contained_offline(image: Path, image_digest: str, workspace: Path, limit
                 while guest.poll() is None:
                     require_time()
                     check_health()
-                    if console.exists() and console.stat().st_size > 2**20:
+                    if console.exists() and console.stat().st_size > console_limit:
                         raise ValueError("Legacy guest exceeded its console log limit")
                     locked_now = _check_guest_memory(guest, memory_mib * 1024)
                     if locked_now is None:

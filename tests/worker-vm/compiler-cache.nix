@@ -1,4 +1,4 @@
-{ pkgs, ... }:
+{ config, pkgs, ... }:
 
 {
   fileSystems."/var/lib/nix-aws/compiler-cache" = {
@@ -20,7 +20,7 @@
     script = ''
       set -eu
       mountpoint -q /var/lib/nix-aws/compiler-cache
-      test "$(ls /sys/class/net)" = lo
+      ${if config.networking.useDHCP then "" else ''test "$(ls /sys/class/net)" = lo''}
       phase=/sys/firmware/qemu_fw_cfg/by_name/opt/nix-aws/compiler-phase/raw
       mode=run
       if [ -f "$phase" ]; then mode=$(cat "$phase"); fi

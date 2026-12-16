@@ -59,7 +59,9 @@ let
         installable = ["--file", str(request)]
     else:
         raise ValueError("Unknown worker closure protocol")
-    build_logs = ["--print-build-logs"] if (firmware / "compiler-phase/raw").exists() else []
+    build_logs = ["--print-build-logs"] if (
+        (firmware / "compiler-phase/raw").exists() or os.environ.get("NIX_AWS_PRINT_BUILD_LOGS") == "1"
+    ) else []
     paths = subprocess.check_output([
         "nix", "build", "--store", "daemon", "--no-link", "--print-out-paths",
         "--option", "builders", "", *options, *build_logs, *installable,

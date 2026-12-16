@@ -87,6 +87,28 @@
         } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
           worker-vm-image = workerImage pkgs [ ];
           worker-public-git-image = workerImageWithSpace pkgs [ ./tests/worker-vm/public-git.nix ] "3000M";
+          worker-heavy-public-git-image = workerImage pkgs [
+            ./tests/worker-vm/public-git.nix
+            ./tests/worker-vm/compiler-cache.nix
+            {
+              boot.growPartition = true;
+              fileSystems."/".autoResize = true;
+              boot.tmp.useTmpfs = false;
+              nix.settings = {
+                max-jobs = 1;
+                cores = 0;
+                extra-system-features = [ "big-parallel" ];
+                build-dir = "/var/lib/nix-aws/builds";
+              };
+              systemd.tmpfiles.rules = [ "d /var/lib/nix-aws/builds 0755 root root -" ];
+              systemd.services.nix-daemon.environment.http_proxy = "http://10.0.2.100:3128";
+              systemd.services.offline-build = {
+                after = [ "systemd-growfs-root.service" "systemd-tmpfiles-setup.service" ];
+                requires = [ "systemd-growfs-root.service" ];
+                environment.NIX_AWS_PRINT_BUILD_LOGS = "1";
+              };
+            }
+          ];
           worker-close-range-compat = pkgs.runCommandCC "nix-aws-close-range-compat" { } ''
             mkdir -p "$out/lib"
             $CC -Wall -Wextra -Werror -fPIC -shared ${./tests/worker-vm/close-range-compat.c} \
