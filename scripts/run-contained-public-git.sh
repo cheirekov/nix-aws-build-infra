@@ -112,6 +112,15 @@ clean() {
   for name in "$builder" "$broker" "$proxy"; do
     container_absent "$name" || exit 1
   done
+  if [[ ${keep_export:-no} == yes && -s "$work/closure.export" && ! -e "$retained" ]]; then
+    # Move on the same filesystem after all writers stopped. Retain one
+    # bounded result, keyed by the coordinator-approved plan digest.
+    mkdir -m 700 "$work/retained"
+    printf '%s\n' "$plan_sha" > "$work/retained/plan-sha"
+    mv -- "$work/closure.export" "$work/retained/closure.export"
+    mv -T -- "$work/retained" "$retained"
+    printf '%s\n' 'Kept the finished export for a later delivery attempt.'
+  fi
   rm -r -- "$work" || exit 1
   exit "$status"
 }
@@ -139,8 +148,15 @@ min_mem=$(jq -er .minimum_available_mib "$profile")
 disk_bytes=$(jq -er .limits.disk_bytes "$profile")
 reserve=$(jq -er .limits.reserve_disk_bytes "$profile")
 lease_seconds=$(jq -er .lease_seconds "$config")
-(( $(awk '$1 == "MemAvailable:" {print $2}' /proc/meminfo) >= (mib + min_mem) * 1024 ))
-(( $(df -B1 --output=avail "$work" | tail -1) >= disk_bytes + reserve ))
+retained="$state/.public-git-retained"
+if [[ -d "$retained" && ! -L "$retained" && -f "$retained/closure.export" ]] &&
+    (( $(date +%s) - $(stat -c %Y "$retained/closure.export") > 86400 )); then
+  unlink "$retained/plan-sha"
+  unlink "$retained/closure.export"
+  rmdir -- "$retained"
+fi
+(( $(awk '$1 == "MemAvailable:" {print $2}' /proc/meminfo) >= (min_mem + 256) * 1024 ))
+(( $(df -B1 --output=avail "$work" | tail -1) >= reserve ))
 mapfile -t services < <(jq -r '.protect_services[]' "$config")
 declare -A before=()
 for service in "${services[@]}"; do
@@ -229,42 +245,22 @@ if resources.is_file():
 (w / "request.json").write_text(json.dumps(request))
 PY
 plan_sha=$(sha256sum "$work/control/plan.json" | cut -d ' ' -f1)
-check_compiler_cache "$runtime_dir" "$work" "$plan_sha"
-
-mapfile -t permit < <(jq -er '.egress_hosts[]' "$config")
-egress=()
-for host in "${permit[@]}"; do egress+=(--host "$host"); done
-docker run "${common[@]}" --name "$proxy" --network=host --memory=256m --pids-limit=64 --cpus=1 \
-  --mount "type=bind,source=$work/egress,target=/egress" "$runtime" \
-  -m nix_aws.worker_egress serve /egress/proxy.sock --max-bytes "$(jq -er .egress_bytes "$config")" "${egress[@]}" \
-  > "$logs/proxy.log" 2>&1 &
-proxy_pid=$!
-for ((i=0;i<30;i++)); do
-  [[ -S "$work/egress/proxy.sock" ]] && break
-  kill -0 "$proxy_pid" 2>/dev/null || break
-  sleep .2
-done
-[[ -S "$work/egress/proxy.sock" ]] || { cat "$logs/proxy.log"; exit 1; }
-
-opts=(--name "$builder" --network=none --pids-limit "$tasks" --memory "${mib}m" --device=/dev/kvm
-  --cpu-period=100000 --cpu-quota "$((cpus * 100000))"
-  --device-read-bps "$backing:$io_bps" --device-write-bps "$backing:$io_bps"
-  --ulimit "memlock=$((mib * 2**20)):$((mib * 2**20))"
-  --mount "type=bind,source=$work,target=/work"
-  --mount "type=bind,source=$logs,target=/logs"
-  --mount "type=bind,source=$policy_dir,target=/compiler-policy"
-  --mount "type=bind,source=$work/control,target=/work/control,readonly"
-  --mount "type=bind,source=$work/egress,target=/egress,readonly"
-  --mount "type=bind,source=$runtime_dir/guest.raw,target=/image.raw,readonly")
-if [[ -n "$compat" ]]; then
-  printf '%s  %s\n' "$compat" "$runtime_dir/close-range-compat.so" | sha256sum --check --status
-  opts+=(--env LD_PRELOAD=/close-range-compat.so
-    --mount "type=bind,source=$runtime_dir/close-range-compat.so,target=/close-range-compat.so,readonly")
+if [[ -d "$retained" && ! -L "$retained" && -f "$retained/closure.export" &&
+      ! -L "$retained/closure.export" && $(cat "$retained/plan-sha") == "$plan_sha" ]] &&
+    (( $(stat -c %s "$retained/closure.export") <= $(jq -er .output.max_bytes "$work/request.json") - 16 )); then
+  # The current lease authorizes the same immutable output. The broker still
+  # rehashes the bytes and the independent publisher verifies the closure.
+  mv -- "$retained/closure.export" "$work/closure.export"
+  unlink "$retained/plan-sha"
+  rmdir -- "$retained"
+  keep_export=yes
 fi
 (
   while sleep 5; do
-    if ! healthy; then
-      printf '%s\n' 'Existing service check failed; stopping the isolated job.'
+    if ! healthy ||
+        (( $(awk '$1 == "MemAvailable:" {print $2}' /proc/meminfo) < min_mem * 1024 )) ||
+        (( $(df -B1 --output=avail "$work" | tail -1) < reserve )); then
+      printf '%s\n' 'Host service or resource reserve check failed; stopping the isolated job.'
       printf '%s\n' '{"reason":"host_pressure","cache_shutdown":"unconfirmed"}' > "$work/.host-stop"
       touch "$work/control/host-pressure"
       docker stop -t 2 "$builder" >/dev/null 2>&1 || true
@@ -273,18 +269,60 @@ fi
   done
 ) &
 monitor_pid=$!
-outcome=failed
-if timeout --kill-after=5 "$((seconds + 45))" docker run "${common[@]}" "${opts[@]}" "$runtime" \
-    -m nix_aws worker build-contained --request /work/request.json --lease-file /work/control/lease-deadline \
-    --worker-plan /work/control/plan.json --compiler-cache-policy-dir /compiler-policy \
-    --https-proxy /egress/proxy.sock --outcome-file /work/outcome.json; then
+if [[ ${keep_export:-no} != yes ]]; then
+  (( $(awk '$1 == "MemAvailable:" {print $2}' /proc/meminfo) >= (mib + min_mem) * 1024 ))
+  (( $(df -B1 --output=avail "$work" | tail -1) >= disk_bytes + reserve ))
+  check_compiler_cache "$runtime_dir" "$work" "$plan_sha"
+
+  mapfile -t permit < <(jq -er '.egress_hosts[]' "$config")
+  egress=()
+  for host in "${permit[@]}"; do egress+=(--host "$host"); done
+  docker run "${common[@]}" --name "$proxy" --network=host --memory=256m --pids-limit=64 --cpus=1 \
+    --mount "type=bind,source=$work/egress,target=/egress" "$runtime" \
+    -m nix_aws.worker_egress serve /egress/proxy.sock --max-bytes "$(jq -er .egress_bytes "$config")" "${egress[@]}" \
+    > "$logs/proxy.log" 2>&1 &
+  proxy_pid=$!
+  for ((i=0;i<30;i++)); do
+    [[ -S "$work/egress/proxy.sock" ]] && break
+    kill -0 "$proxy_pid" 2>/dev/null || break
+    sleep .2
+  done
+  [[ -S "$work/egress/proxy.sock" ]] || { cat "$logs/proxy.log"; exit 1; }
+
+  opts=(--name "$builder" --network=none --pids-limit "$tasks" --memory "${mib}m" --device=/dev/kvm
+    --cpu-period=100000 --cpu-quota "$((cpus * 100000))"
+    --device-read-bps "$backing:$io_bps" --device-write-bps "$backing:$io_bps"
+    --ulimit "memlock=$((mib * 2**20)):$((mib * 2**20))"
+    --mount "type=bind,source=$work,target=/work"
+    --mount "type=bind,source=$logs,target=/logs"
+    --mount "type=bind,source=$policy_dir,target=/compiler-policy"
+    --mount "type=bind,source=$work/control,target=/work/control,readonly"
+    --mount "type=bind,source=$work/egress,target=/egress,readonly"
+    --mount "type=bind,source=$runtime_dir/guest.raw,target=/image.raw,readonly")
+  if [[ -n "$compat" ]]; then
+    printf '%s  %s\n' "$compat" "$runtime_dir/close-range-compat.so" | sha256sum --check --status
+    opts+=(--env LD_PRELOAD=/close-range-compat.so
+      --mount "type=bind,source=$runtime_dir/close-range-compat.so,target=/close-range-compat.so,readonly")
+  fi
+  outcome=failed
+  if timeout --kill-after=5 "$((seconds + 45))" docker run "${common[@]}" "${opts[@]}" "$runtime" \
+      -m nix_aws worker build-contained --request /work/request.json --lease-file /work/control/lease-deadline \
+      --worker-plan /work/control/plan.json --compiler-cache-policy-dir /compiler-policy \
+      --https-proxy /egress/proxy.sock --outcome-file /work/outcome.json; then
+    outcome=success
+  fi
+else
   outcome=success
+  printf '%s\n' 'Resuming delivery of the approved export without starting a build guest.'
 fi
 if ! container_absent "$builder"; then
   docker rm -f "$builder" >/dev/null
   outcome=failed
 fi
 container_absent "$builder" || exit 1
+if [[ "$outcome" == success && -s "$work/closure.export" ]]; then
+  keep_export=yes
+fi
 if [[ -f "$work/.host-stop" ]]; then
   mv "$work/.host-stop" "$work/outcome.json"
   outcome=failed
@@ -293,6 +331,9 @@ mark "$outcome"
 broker_rc=0
 wait "$broker_pid" || broker_rc=$?
 broker_pid=
+if [[ "$broker_rc" == 0 ]]; then
+  keep_export=no
+fi
 cat "$logs/broker.log"
 healthy
 printf 'Contained build state: %s\n' "$outcome"

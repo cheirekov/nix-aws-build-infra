@@ -224,6 +224,13 @@ and host checks. If a protected service fails its health check, the
 supervisor stops the guest and the broker stops reading or uploading
 the result. The job status asks the operator to verify the host reserve
 or select another worker, with a signed-cache check before recompiling.
+If the guest finished the export but delivery failed, the hybrid supervisor
+keeps one private export per host. A subsequent lease for the same approved
+plan can upload that export without booting a guest. The broker authenticates
+the bytes again and the publisher verifies the signed closure. The supervisor
+reclaims exports older than 24 hours when it next starts. The retained bytes
+count against the host's free-space reserve. A different plan cannot reuse
+the export.
 
 The public Git route accepts a static x86_64 output. Existing projects use a
 2 GiB result limit. An adaptive project can declare `public_git_resources`
