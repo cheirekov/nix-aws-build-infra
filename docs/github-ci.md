@@ -304,6 +304,10 @@ For interrupted attempts with an exact result path, the orchestrator also
 checks the signed cache before spending on a replacement. A hit completes
 through normal worker cleanup. A cache verification error skips an automatic
 retry. A confirmed miss still has to fit the original retry policy.
+For an identical GitHub Spot submission, the orchestrator can use the
+previous verified output recorded for that exact job identity. It verifies
+the full signed closure again before reserving budget. An unknown result
+from the verifier gets a short recheck before the workflow reports failure.
 
 For a running orchestrated CLI job, use `nix-aws job cancel JOB_ID`.
 The request applies only to that Step Functions execution. The orchestrator

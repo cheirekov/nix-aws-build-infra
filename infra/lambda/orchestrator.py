@@ -346,7 +346,7 @@ def _existing_reservation(job, existing):
         return job
     verified = state == "completed" and existing.get("cache_verified") is True
     if verified:
-        verified = (existing.get("result_path") == job["out_path"]
+        verified = (existing.get("result_path") == _expected_reserved_output(job, existing)
                     and verify_result_closure(existing["result_path"]) is True)
     job.update(
         reserved=False, deduplicated=True, state=state if verified else "failed",
@@ -356,6 +356,16 @@ def _existing_reservation(job, existing):
     if state == "completed" and not verified:
         job["error"] = {"kind": "cache", "message": "the earlier result is not verified in the project cache"}
     return job
+
+
+def _expected_reserved_output(job, existing):
+    if job.get("out_path"):
+        return job["out_path"]
+    # GitHub job IDs bind repo, commit, attribute, verification and profile.
+    # Only a completed job for that identity can supply its previously verified output.
+    if job.get("github") and existing.get("state") == "completed" and existing.get("cache_verified") is True:
+        return existing.get("result_path")
+    return None
 
 
 def reserve(job):
@@ -371,6 +381,16 @@ def reserve(job):
     if existing.get("execution_id") == job["execution_id"]:
         # A Lambda response may be lost after the conditional write succeeded.
         return _existing_reservation(job, existing)
+    if job.get("github") and existing.get("state") == "completed" and not existing.get("cleanup_pending"):
+        path = _expected_reserved_output(job, existing)
+        if CACHE_VERIFIER_ARN and isinstance(path, str) and _STORE_PATH.fullmatch(path):
+            cached = verify_result_closure(path)
+            if cached is None:
+                raise CacheProbeUnavailable("Cannot verify the previously published GitHub result")
+            if cached:
+                job.update(reserved=False, deduplicated=True, state="completed", deduplicated_state="completed",
+                           cache_verified=True, result_path=path)
+                return job
     budget_volume = (job["spot_disk"]["max_ebs_gib"] if job.get("build_to_end") is True
                      and job.get("spot_disk") else volume)
     projected = profile["ttl_hours"] * (profile["spot_hourly_cap"] + _spot_overhead(budget_volume, profile))
@@ -463,7 +483,7 @@ def reserve(job):
         result_path = existing.get("result_path", "")
         verified = (
             state == "completed" and existing.get("cache_verified") is True
-            and result_path == job["out_path"] and verify_result_closure(result_path) is True
+            and result_path == _expected_reserved_output(job, existing) and verify_result_closure(result_path) is True
         )
         if state == "completed" and not verified:
             state = "failed"

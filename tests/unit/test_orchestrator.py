@@ -372,6 +372,29 @@ def test_dedup_completed_rechecks_the_signed_closure(orch, monkeypatch):
     assert result["cache_verified"] is True
 
 
+@pytest.mark.parametrize("cached", [True, False, None])
+def test_github_resubmission_checks_previously_verified_output_before_reserving(orch, monkeypatch, cached):
+    mod, _, ddb, table = orch
+    path = "/nix/store/" + "a" * 32 + "-previous-output"
+    table.get_item.return_value = {"Item": {
+        "execution_id": "earlier", "state": "completed", "result_path": path, "cache_verified": True,
+    }}
+    verify = mock.Mock(return_value=cached)
+    monkeypatch.setattr(mod, "verify_result_closure", verify)
+    job = _job(github={"commit": "f" * 40})
+    del job["out_path"]
+    if cached is None:
+        with pytest.raises(mod.CacheProbeUnavailable):
+            mod.reserve(job)
+    else:
+        result = mod.reserve(job)
+        assert result["reserved"] is (not cached)
+        if cached:
+            assert result["result_path"] == path and result["cache_verified"] is True
+    verify.assert_called_once_with(path)
+    assert ddb.transact_write_items.call_count == (1 if cached is False else 0)
+
+
 def test_reserve_replay_does_not_double_count_budget(orch, monkeypatch):
     mod, _clients, ddb, table = orch
     table.get_item.return_value = {"Item": {"execution_id": "execution-1", "build_deadline": 14_000}}

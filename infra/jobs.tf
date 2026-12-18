@@ -329,9 +329,11 @@ resource "aws_sfn_state_machine" "build" {
         Resource   = aws_lambda_function.orchestrator.arn
         Parameters = { action = "reserve", "job.$" = "$", "execution_id.$" = "$$.Execution.Id" }
         ResultPath = "$"
-        Retry      = local.job_task_retry
-        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "InfrastructureFailed" }]
-        Next       = "ReserveChoice"
+        Retry = concat(local.job_task_retry, [{
+          ErrorEquals = ["CacheProbeUnavailable"], IntervalSeconds = 5, MaxAttempts = 1
+        }])
+        Catch = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "InfrastructureFailed" }]
+        Next  = "ReserveChoice"
       }
       ReserveChoice = {
         Type = "Choice"
