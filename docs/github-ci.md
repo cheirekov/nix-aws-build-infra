@@ -301,6 +301,14 @@ miss can use the larger measured disk after cleanup if time and reserved
 budget cover a comparable cold attempt. An unverified cache or insufficient
 capacity leaves the proposal in job status for the operator.
 
+For a running orchestrated CLI job, use `nix-aws job cancel JOB_ID`.
+The request applies only to that Step Functions execution. The orchestrator
+checks it before provisioning, during worker polling and before another
+capacity attempt. It finalizes through the normal cleanup and budget
+settlement path. Use `nix-aws job status JOB_ID` to confirm the outcome.
+During Spot capacity backoff, cancellation is checked when the current
+wait finishes, before another instance request.
+
 The reusable workflow supports GitHub.com public flake repositories, trusted
 `workflow_dispatch` and `push` events, and single-result targets. Private source
 delivery requires a separate private-source setup.

@@ -9,6 +9,7 @@ under its own instance role, so no agent credentials are needed during a build.
 
 import base64
 import calendar
+import hashlib
 import json
 import os
 import re
@@ -648,7 +649,26 @@ def _parameter(job, name):
     return f"/{PROJECT}/jobs/{job['job_id']}/{name}"
 
 
+def _cancel_name(job):
+    execution = hashlib.sha256(job["execution_id"].encode()).hexdigest()
+    return f"{execution}/cancel"
+
+
+def _operator_cancelled(job):
+    marker = _get_parameter(job, _cancel_name(job))
+    if not marker or marker.get("Value") != "requested":
+        return False
+    job.pop("capacity_unavailable", None)
+    job.pop("capacity_wait_seconds", None)
+    job["retry_build"] = False
+    _failed(job, "cancelled", "operator requested cancellation")
+    return True
+
+
 def prepare_attempt(job):
+    if _operator_cancelled(job):
+        job["skip_provision"] = True
+        return job
     capacity_retry = job.get("state") == "waiting_for_capacity"
     minimum = job.get("retry_required_seconds", MIN_RETRY_SECONDS)
     if job["attempts"] and job["build_deadline"] - _now() < minimum:
@@ -688,6 +708,8 @@ def _parallelism(job, profile):
 
 
 def provision(job):
+    if _operator_cancelled(job):
+        return job
     profile = PROFILES[(job["system"], job["profile"])]
     volume, required_free_gib = _spot_disk(job, profile)
     if required_free_gib and job.get("volume_gib") != volume:
@@ -893,6 +915,8 @@ def _observe_worker_activity(job, heartbeat, now):
 def check_status(job):
     if _read_attempt_result(job):
         return job
+    if _operator_cancelled(job):
+        return job
 
     now = _now()
     instance_state, instance = _describe_instance(job["instance_id"])
@@ -1006,6 +1030,8 @@ def _authorize_disk_recovery(job, proposal, now):
 
 def capacity_retry_decision(job):
     """Schedule a fresh EC2 request after the previous request was cleaned up."""
+    if _operator_cancelled(job):
+        return job
     retries = job.get("capacity_retries", 0)
     if retries >= len(CAPACITY_RETRY_DELAYS):
         job["retry_skipped"] = "Spot capacity retries exhausted"
@@ -1095,6 +1121,9 @@ def finalize(job):
             marker[field] = job[field]
     _put_status(job["job_id"], marker)
     _update_job(job, **fields)
+    if (error or {}).get("kind") == "cancelled" and not job.get("cleanup_error"):
+        _ignore_not_found(lambda: ssm.delete_parameter(Name=_parameter(job, _cancel_name(job))),
+                          "ParameterNotFound")
     if NOTIFY_TOPIC_ARN:
         try:
             sns.publish(

@@ -2035,14 +2035,17 @@ class App:
             link.symlink_to(result_path)
         return status
 
-    def job_cancel_shared(self, job_id: str) -> None:
+    def job_cancel(self, job_id: str) -> None:
         state = json.loads(self.job_state_file(job_id).read_text(encoding="utf-8"))
-        if not state.get("shared_closure"):
-            raise NixAwsError("This cancellation command requires a shared closure execution")
+        if not state.get("execution_arn") or not (state.get("shared_closure") or state.get("orchestrated")):
+            raise NixAwsError("Cancellation requires an orchestrated execution")
         self.require_operator_identity()
         execution = state["execution_arn"]
+        if self.execution_status(execution) != "RUNNING":
+            raise NixAwsError("Cancellation requires a running execution")
         digest = hashlib.sha256(execution.encode()).hexdigest()
-        self.aws("ssm", "put-parameter", "--name", f"/{self.project}/jobs/{digest}/cancel",
+        prefix = digest if state.get("shared_closure") else f"{job_id}/{digest}"
+        self.aws("ssm", "put-parameter", "--name", f"/{self.project}/jobs/{prefix}/cancel",
                  "--type", "String", "--value", "requested", "--overwrite")
         print(json.dumps({"job_id": job_id, "execution_arn": execution, "state": "cancel_requested"}))
 
@@ -2217,7 +2220,7 @@ def parser() -> argparse.ArgumentParser:
                            help="authorize one measured EC2 disk retry within the approved limits")
     job_status = job_commands.add_parser("status")
     job_status.add_argument("job_id")
-    job_cancel = job_commands.add_parser("cancel", help="request a leased shared job to stop and release its worker")
+    job_cancel = job_commands.add_parser("cancel", help="request an orchestrated job to stop and release its worker")
     job_cancel.add_argument("job_id")
     job_fetch = job_commands.add_parser("fetch")
     job_fetch.add_argument("job_id")
@@ -2491,7 +2494,7 @@ def run(args: argparse.Namespace) -> int:
             print(json.dumps(app.job_status(args.job_id), indent=2))
             return 0
         if args.job_command == "cancel":
-            app.job_cancel_shared(args.job_id)
+            app.job_cancel(args.job_id)
             return 0
         return app.job_fetch(args.job_id)
     if args.command == "logs":

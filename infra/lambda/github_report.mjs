@@ -72,6 +72,7 @@ export async function publish(job, appId, privateKey) {
     guest_memory_unverified: "Guest memory protection could no longer be verified.",
     resource_mismatch: "The approved worker cannot meet the build's requested resources.",
     disk_space: "The worker had insufficient disk capacity for build or publication.",
+    cancelled: "The operator requested cancellation.",
   };
   const reused = (job.execution_policy === "shared-closure" && job.shared_attempt === 0)
     || (job.deduplicated && job.deduplicated_state === "completed");

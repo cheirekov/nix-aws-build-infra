@@ -630,7 +630,7 @@ def test_worker_exit_preserves_aws_evidence(orch, signal):
 def test_late_worker_marker_takes_priority_over_spot_signal(orch, state, error):
     mod, clients, _, _ = orch
     clients["ssm"].get_parameter.side_effect = [
-        _missing_parameter(), _ssm_value({"state": state, "error": error}),
+        _missing_parameter(), _missing_parameter(), _ssm_value({"state": state, "error": error}),
     ]
     clients["ec2"].describe_instances.return_value = {"Reservations": [{"Instances": [{
         "State": {"Name": "shutting-down"},
@@ -877,6 +877,30 @@ def test_spot_disk_failure_guides_operator_without_repeating_same_envelope(orch)
     }
 
 
+def test_operator_cancel_prevents_provision_and_cleans_an_active_attempt(orch):
+    mod, clients, _, _ = orch
+    job = _attempt()
+    parameter = mod._parameter(job, mod._cancel_name(job))
+
+    def get_parameter(*, Name):
+        if Name == parameter:
+            return {"Parameter": {"Value": "requested"}}
+        raise _missing_parameter()
+
+    clients["ssm"].get_parameter.side_effect = get_parameter
+    assert mod.prepare_attempt(_job())["skip_provision"]
+    assert mod.provision(_job())["error"]["kind"] == "cancelled"
+    clients["ec2"].create_fleet.assert_not_called()
+    assert mod.check_status(job)["error"]["kind"] == "cancelled"
+    assert not mod.retry_decision(job)["retry_build"]
+    clients["ec2"].describe_instances.return_value = {"Reservations": []}
+    mod.finalize(mod.cleanup(job))
+    clients["ec2"].terminate_instances.assert_called_once_with(InstanceIds=["i-1"])
+    clients["ssm"].delete_parameter.assert_any_call(Name=parameter)
+    marker = json.loads(clients["ssm"].put_parameter.call_args.kwargs["Value"])
+    assert marker["error"]["kind"] == "cancelled"
+
+
 @pytest.mark.parametrize("maximum,expected_state", [(160, "outside_approved_disk"), (190, "approval_required")])
 def test_spot_disk_recovery_quotes_measured_closure_before_resubmission(orch, maximum, expected_state):
     mod, _, _, _ = orch
@@ -1006,6 +1030,8 @@ def test_heartbeat_freshness_uses_ssm_timestamp(orch, heartbeat_age, expected):
     mod, clients, _ddb, _table = orch
 
     def get_parameter(*, Name):
+        if Name.endswith("/cancel"):
+            raise _missing_parameter()
         assert "/attempt-1/" in Name
         if Name.endswith("/status"):
             raise _missing_parameter()
