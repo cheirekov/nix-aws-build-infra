@@ -120,11 +120,45 @@ def test_adaptive_git_worker_reports_progress_and_waits_for_confirmed_drain(tmp_
                                wait_seconds=300, public_git=True, console=console) == {"job": job, "state": "failed"}
     assert client.request.call_args_list == [
         call("/claim", ready=True, protocol="public-git-v1", adaptive=True, job=job),
-        call("/renew", lease="lease-1", observation={"result_ready": False, "ninja": 123}),
-        call("/renew", lease="lease-1", observation={"result_ready": False, "ninja": 123}),
+        call("/renew", lease="lease-1", observation={"result_ready": False, "ninja": 123,
+                                                     "log_bytes": console.stat().st_size}),
+        call("/renew", lease="lease-1", observation={"result_ready": False, "ninja": 123,
+                                                     "log_bytes": console.stat().st_size}),
         call("/release", lease="lease-1", stopped=True, outcome=outcome),
     ]
     client.upload_closure.assert_not_called()
+
+
+def test_adaptive_git_stops_transfer_when_host_services_need_resources(tmp_path, monkeypatch):
+    approved = plan()
+    pin = hashlib.sha256(git_plan_bytes(approved)).hexdigest()
+    job = "a" * 64
+    tick = [0.0]
+    client = Mock()
+    client.request.side_effect = [
+        {"state": "assigned", "job": job, "lease": "lease-1", "valid_for_seconds": 60, "adaptive": True,
+         "worker_plan": approved | {"expression_sha256": pin, "trusted_hosts": ["worker-1"]}},
+        {"state": "failed"},
+    ]
+
+    def sleep(seconds):
+        tick[0] += seconds
+        (tmp_path / "completed").write_text("success")
+
+    def upload(*_args, heartbeat):
+        (tmp_path / "host-pressure").touch()
+        heartbeat()
+
+    client.upload_closure.side_effect = upload
+    monkeypatch.setattr("nix_aws.worker_client.time", SimpleNamespace(monotonic=lambda: tick[0], sleep=sleep))
+    with pytest.raises(ValueError, match="Host services"):
+        run_contained_lease(client, job, tmp_path, tmp_path / "closure.export",
+                            wait_seconds=300, public_git=True, console=tmp_path / "guest.log")
+    assert client.request.call_args_list[-1] == call(
+        "/release", lease="lease-1", stopped=True,
+        outcome={"reason": "host_pressure", "cache_shutdown": "unconfirmed"},
+    )
+    client.upload_closure.assert_called_once()
 
 
 @pytest.mark.parametrize("destination", ["cache.nixos.org:80", "169.254.169.254:443", "codeload.github.com:443"])

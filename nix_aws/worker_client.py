@@ -241,19 +241,22 @@ def enroll_worker(endpoint: str, host: str, credential: Path, invitation: str) -
     return {"host": host, "mode": "observe", "authenticated": True}
 
 
-def _ninja_progress(console: Path) -> int | None:
+def _console_progress(console: Path) -> dict[str, int]:
     try:
         with console.open("rb") as stream:
             length = stream.seek(0, os.SEEK_END)
             stream.seek(max(0, length - 65536))
             tail = stream.read(65536)
     except FileNotFoundError:
-        return None
+        return {}
     counts = (
         int(done) for done, total in re.findall(rb"> \[(\d{1,8})/(\d{1,8})\] [A-Z][A-Z0-9_+]* ", tail)
         if 1 <= int(done) <= int(total) <= 10_000_000
     )
-    return max(counts, default=None)
+    progress = {"log_bytes": min(length, 64 * 1024**2)}
+    if (ninja := max(counts, default=None)) is not None:
+        progress["ninja"] = ninja
+    return progress
 
 
 def run_contained_lease(client: WorkerClient, job: str | None, control: Path, nar: Path,
@@ -332,10 +335,9 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
         fields = {}
         if adaptive:
             result_ready = completed.exists() and completed.read_text().strip() == "success"
-            sample = _ninja_progress(console) if console is not None else None
             observation = {"result_ready": result_ready}
-            if sample is not None:
-                observation["ninja"] = sample
+            if console is not None:
+                observation.update(_console_progress(console))
             fields["observation"] = observation
         reply = client.request("/renew", lease=lease, **fields)
         if (adaptive and drain_reason is None
@@ -356,7 +358,10 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
         return until, request_started + (ttl - 1) / 2
 
     def heartbeat():
-        nonlocal until, renew_at
+        nonlocal until, renew_at, drain_reason
+        if adaptive and expiry.with_name("host-pressure").exists():
+            drain_reason = "host_pressure"
+            raise CoordinatorRefused("Host services require the worker to stop transferring")
         began = time.monotonic()
         if began >= until:
             raise CoordinatorRefused("Contained worker lease expired")
@@ -411,9 +416,9 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
     try:
         if completed.read_text().strip() == "success" and time.monotonic() < until and not drain_reason:
             if is_closure:
-                heartbeat()
                 if protocol == GIT_PROTOCOL:
                     try:
+                        heartbeat()
                         release.update(client.upload_closure(lease, nar, heartbeat=heartbeat))
                     except (ValueError, OSError, http.client.HTTPException):
                         if adaptive:
@@ -421,6 +426,7 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
                                                   "cache_shutdown": "unconfirmed"}
                         raise
                 else:
+                    heartbeat()
                     release.update(client.upload_closure(lease, nar))
             else:
                 release["result_ref"] = client.upload_nar(lease, nar)

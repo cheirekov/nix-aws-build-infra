@@ -99,6 +99,7 @@ _STAGED_PUBLICATION_SECONDS = 3600
 _MIN_PUBLICATION_WINDOW = 960  # Deployed closure Lambda timeout (900 s) plus coordination.
 _OBSERVATION_WINDOW = 300
 _PROGRESS_WINDOW = 900
+_MAX_CONSOLE_BYTES = 64 * 1024**2
 _ATTEMPT_REASONS = frozenset({
     "build_deadline", "progress_unverified", "cancelled", "lease_lost",
     "startup_failed", "build_failed", "export_failed", "host_pressure",
@@ -348,10 +349,17 @@ class Coordinator:
             status["detail"] = {
                 name: row[name] for name in (
                     "worker_host", "deadline", "last_heartbeat_at", "last_progress_at",
-                    "progress", "review_at", "review_decision", "drain_reason", "outcome", "resources", "capacity",
+                    "progress", "log_bytes", "last_log_at", "review_at", "review_decision", "drain_reason",
+                    "outcome", "resources", "capacity",
                 ) if name in row
             }
             status["detail"]["cleanup"] = "pending" if row["state"] == "assigned" else "released"
+            if state == "failed" and row.get("outcome", {}).get("reason") == "host_pressure":
+                status["detail"]["operator_action"] = {
+                    "reason": "host_pressure",
+                    "next": "verify_host_reserve_or_choose_another_worker",
+                    "verify_cache_before_rebuild": True,
+                }
         return status
 
     def request_cancel(self, key):
@@ -512,7 +520,7 @@ class Coordinator:
                         return {"state": "resource_mismatch"}
                     continue
                 row["review_at"] = min(stop_at, now + row["review_seconds"])
-                for field in ("progress", "last_progress_at", "outcome", "review_decision",
+                for field in ("progress", "last_progress_at", "log_bytes", "last_log_at", "outcome", "review_decision",
                               "drain_reason", "drain_until"):
                     row.pop(field, None)
             row.update(state="assigned", session=session, lease=secrets.token_hex(24),
@@ -561,7 +569,7 @@ class Coordinator:
         if "drain_reason" in row:
             return
         observation = observation or {}
-        if (not isinstance(observation, dict) or set(observation) - {"ninja", "result_ready"}
+        if (not isinstance(observation, dict) or set(observation) - {"ninja", "log_bytes", "result_ready"}
                 or type(observation.get("result_ready", False)) is not bool):
             raise Rejected("Invalid worker observation")
         if (ninja := observation.get("ninja")) is not None:
@@ -569,6 +577,12 @@ class Coordinator:
                 raise Rejected("Invalid worker progress")
             if ninja > row.get("progress", 0):
                 row.update(progress=ninja, last_progress_at=now)
+        if "log_bytes" in observation:
+            size = observation["log_bytes"]
+            if type(size) is not int or not 0 <= size <= _MAX_CONSOLE_BYTES:
+                raise Rejected("Invalid worker console size")
+            if size > row.get("log_bytes", 0):
+                row.update(log_bytes=size, last_log_at=now)
         stop_at = row["deadline"] - _DELIVERY_RESERVE
         reason = None
         if row.get("cancel_requested"):
@@ -583,7 +597,9 @@ class Coordinator:
             else:
                 # Quiet linking and some build systems provide no Ninja counters.
                 # Missing progress is not positive evidence of a stalled build.
-                row.update(review_decision="progress_unverified", review_at=min(stop_at, now + _OBSERVATION_WINDOW))
+                decision = ("activity_observed" if now - row.get("last_log_at", -_PROGRESS_WINDOW) <= _PROGRESS_WINDOW
+                            else "progress_unverified")
+                row.update(review_decision=decision, review_at=min(stop_at, now + _OBSERVATION_WINDOW))
         if reason:
             row.update(drain_reason=reason, drain_until=now + 50, review_decision="drain")
 

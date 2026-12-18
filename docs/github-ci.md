@@ -218,6 +218,12 @@ cancellation or the build deadline. Each adaptive submission allows one attempt.
 30 minutes for delivery and cleanup. The worker's independent resource
 limits and renewable lease still apply. The CLI status and final GitHub
 Check surface the worker's structured reason when available.
+Growing logs are reported as activity. A rising Ninja counter gives a
+stronger progress signal. A quiet phase continues under the same deadline
+and host checks. If a protected service fails its health check, the
+supervisor stops the guest and the broker stops reading or uploading
+the result. The job status asks the operator to verify the host reserve
+or select another worker, with a signed-cache check before recompiling.
 
 The public Git route accepts a static x86_64 output. Existing projects use a
 2 GiB result limit. An adaptive project can declare `public_git_resources`

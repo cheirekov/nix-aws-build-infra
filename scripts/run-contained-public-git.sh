@@ -266,6 +266,7 @@ fi
     if ! healthy; then
       printf '%s\n' 'Existing service check failed; stopping the isolated job.'
       printf '%s\n' '{"reason":"host_pressure","cache_shutdown":"unconfirmed"}' > "$work/.host-stop"
+      touch "$work/control/host-pressure"
       docker stop -t 2 "$builder" >/dev/null 2>&1 || true
       exit 1
     fi

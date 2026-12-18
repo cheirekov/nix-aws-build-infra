@@ -152,10 +152,11 @@ def test_public_git_cancellation_keeps_slot_until_confirmed_stop(queue, reason):
 
 
 @pytest.mark.parametrize("scenario", [
-    "progress", "stalled", "cancel", "deadline", "publish", "capacity", "oversize",
+    "progress", "stalled", "log_activity", "cancel", "deadline", "publish", "capacity", "oversize",
     "broker_loss", "broker_loss_after_upload", "lost_upload_response", "expired_upload_receipt",
     "invalid_upload_receipt", "segmented_upload",
     "retry_lease", "retry_build_failure",
+    "host_pressure",
 ])
 def test_adaptive_hybrid_review_preserves_assignment_until_confirmed_stop(queue, scenario, monkeypatch):
     _, clock, coordinator = queue
@@ -174,7 +175,7 @@ def test_adaptive_hybrid_review_preserves_assignment_until_confirmed_stop(queue,
     launch(coordinator, clock[0], execution_policy="shared-closure", worker_plan=plan, commit=plan["commit"],
            source_ref="https://github.com/example/project.git", target=f".#{plan['attribute']}",
            ttl_seconds=2400, review_seconds=300,
-           max_attempts=2 if scenario.startswith("retry_") else 1, resources=sizing)
+           max_attempts=2 if scenario.startswith("retry_") or scenario == "host_pressure" else 1, resources=sizing)
     worker = enroll(coordinator)
     assert coordinator.claim("host-a", worker, "session", True, plan["protocol"], job) == {"state": "idle"}
     if scenario == "capacity":
@@ -194,6 +195,27 @@ def test_adaptive_hybrid_review_preserves_assignment_until_confirmed_stop(queue,
         clock[0] += 30
         return coordinator.renew("host-a", worker, lease, "session",
                                  observation={"ninja": number} if number else {})
+
+    if scenario == "log_activity":
+        for size in range(1, 11):
+            clock[0] += 30
+            coordinator.renew("host-a", worker, lease, "session", observation={"log_bytes": size})
+        detail = status(coordinator)["detail"]
+        assert detail["review_decision"] == "activity_observed"
+        assert detail["log_bytes"] == 10 and detail["last_log_at"] == clock[0]
+        assert "last_progress_at" not in detail and "drain_reason" not in detail
+        return
+
+    if scenario == "host_pressure":
+        outcome = {"reason": "host_pressure", "cache_shutdown": "unconfirmed"}
+        assert coordinator.release("host-a", worker, lease, "session", True, outcome=outcome) == {"state": "failed"}
+        assert status(coordinator)["detail"]["operator_action"] == {
+            "reason": "host_pressure", "next": "verify_host_reserve_or_choose_another_worker",
+            "verify_cache_before_rebuild": True,
+        }
+        assert coordinator.claim("host-a", worker, "other", True, plan["protocol"], job,
+                                 adaptive=True, capacity=sizing) == {"state": "idle"}
+        return
 
     if scenario.startswith("retry_"):
         coordinator.set_mode("host-a", "draining")
