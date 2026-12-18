@@ -8,6 +8,21 @@ import pytest
 from nix_aws import worker_bundle
 
 
+def test_result_sizing_reports_reference_headroom_and_unknown_metadata(monkeypatch):
+    path = "/nix/store/" + "a" * 32 + "-reference"
+    runner = Mock(side_effect=[
+        SimpleNamespace(returncode=0, stdout=json.dumps({path: {"narSize": 1720195400}})),
+        SimpleNamespace(returncode=1),
+    ])
+    monkeypatch.setattr(worker_bundle.subprocess, "run", runner)
+    ref = worker_bundle.size_result(path, "local", reference=True)
+    assert ref["source"] == "comparable_closure"
+    assert 2 * 2**30 < ref["suggested_result_disk_bytes"] < 4 * 2**30
+    assert ref["result_exchange_host_bytes"] == 2 * ref["suggested_result_disk_bytes"]
+    assert worker_bundle.size_result(path, "local")["source"] == "unknown"
+    assert all(call.args[0][3] == "path-info" for call in runner.call_args_list)
+
+
 def test_inspect_offline_reports_both_caps_without_writing_bundle(tmp_path, monkeypatch):
     drv = f"/nix/store/{'a' * 32}-target.drv"
     source = f"/nix/store/{'b' * 32}-source"

@@ -195,8 +195,24 @@ def enroll_worker(endpoint: str, host: str, credential: Path, invitation: str) -
     return {"host": host, "mode": "observe", "authenticated": True}
 
 
+def _ninja_progress(console: Path) -> int | None:
+    try:
+        with console.open("rb") as stream:
+            length = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, length - 65536))
+            tail = stream.read(65536)
+    except FileNotFoundError:
+        return None
+    counts = (
+        int(done) for done, total in re.findall(rb"> \[(\d{1,8})/(\d{1,8})\] [A-Z][A-Z0-9_+]* ", tail)
+        if 1 <= int(done) <= int(total) <= 10_000_000
+    )
+    return max(counts, default=None)
+
+
 def run_contained_lease(client: WorkerClient, job: str | None, control: Path, nar: Path,
-                        *, wait_seconds: float, worker_plan: dict | None = None, public_git: bool = False) -> dict:
+                        *, wait_seconds: float, worker_plan: dict | None = None, public_git: bool = False,
+                        console: Path | None = None, capacity: dict | None = None) -> dict:
     """Keep the coordinator connection outside the network-isolated build container."""
     if public_git and worker_plan is not None:
         raise ValueError("Select public Git pickup or a locally pinned worker plan")
@@ -217,6 +233,10 @@ def run_contained_lease(client: WorkerClient, job: str | None, control: Path, na
             started = time.monotonic()
             try:
                 request = {"protocol": protocol} if is_closure else {}
+                if public_git and console is not None:
+                    request["adaptive"] = True
+                    if capacity is not None:
+                        request["capacity"] = capacity
                 if is_closure and job is not None:
                     request["job"] = job
                 grant = client.request("/claim", ready=True, **request)
@@ -227,14 +247,15 @@ def run_contained_lease(client: WorkerClient, job: str | None, control: Path, na
                 if public_git:
                     worker_plan = grant.get("worker_plan")
                 return _serve_contained_lease(client, grant, job, expiry, completed, nar, started,
-                                              stop_at, worker_plan, protocol)
+                                              stop_at, worker_plan, protocol, console)
             if grant["state"] != "idle":
                 return grant
             time.sleep(2)
     return {"state": "no_assignment"}
 
 
-def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, stop_at, worker_plan, protocol):
+def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, stop_at, worker_plan, protocol,
+                           console=None):
     lease = grant["lease"]
     release = {"lease": lease, "stopped": True}
     assigned = grant.get("job")
@@ -248,6 +269,27 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
 
     is_closure = protocol in ("offline-closure-v1", GIT_PROTOCOL)
     ready = False
+    adaptive = grant.get("adaptive") is True
+    drain_reason = None
+
+    def renew_request():
+        nonlocal drain_reason
+        fields = {}
+        if adaptive:
+            result_ready = completed.exists() and completed.read_text().strip() == "success"
+            sample = _ninja_progress(console) if console is not None else None
+            observation = {"result_ready": result_ready}
+            if sample is not None:
+                observation["ninja"] = sample
+            fields["observation"] = observation
+        reply = client.request("/renew", lease=lease, **fields)
+        if (adaptive and drain_reason is None
+                and (reason := reply.get("drain_reason")) in ("build_deadline", "progress_unverified", "cancelled")):
+            pending = expiry.with_name(".drain-reason")
+            pending.write_text(reason)
+            pending.replace(expiry.with_name("drain-reason"))
+            drain_reason = reason
+        return reply
 
     def renew_time(reply, request_started):
         ttl = reply["valid_for_seconds"]
@@ -264,7 +306,9 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
         if began >= until:
             raise CoordinatorRefused("Contained worker lease expired")
         if began >= renew_at:
-            until, renew_at = renew_time(client.request("/renew", lease=lease), began)
+            until, renew_at = renew_time(renew_request(), began)
+        if drain_reason:
+            raise CoordinatorRefused("Coordinator requested drain before publication")
 
     try:
         until, renew_at = renew_time(grant, started)
@@ -274,6 +318,9 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
             plan = git_plan_bytes(worker_plan)
             with (expiry.parent / "plan.json").open("xb") as file:
                 file.write(plan)
+            if "resources" in grant:
+                with (expiry.parent / "resources.json").open("x") as file:
+                    json.dump(grant["resources"], file)
         elif is_closure:
             client.download_closure_inputs(lease, worker_plan, expiry.parent, heartbeat)
             heartbeat()
@@ -289,7 +336,7 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
         began = time.monotonic()
         if began >= renew_at:
             try:
-                until, renew_at = renew_time(client.request("/renew", lease=lease), began)
+                until, renew_at = renew_time(renew_request(), began)
             except CoordinatorRefused:
                 until = 0
                 break
@@ -300,22 +347,39 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
         _write_deadline(expiry, 0)
         # A local expiry alone is not proof of process cleanup. Keep the
         # central slot fenced if the external supervisor cannot confirm it.
-        cleanup_by = time.monotonic() + 15
+        cleanup_by = time.monotonic() + (55 if adaptive else 15)
         while not completed.exists() and time.monotonic() < cleanup_by:
             time.sleep(0.25)
         if not completed.exists():
             return {"job": assigned, "state": "cleanup_pending"}
         until = 0
     try:
-        if completed.read_text().strip() == "success" and time.monotonic() < until:
+        if completed.read_text().strip() == "success" and time.monotonic() < until and not drain_reason:
             if is_closure:
                 heartbeat()
                 if protocol == GIT_PROTOCOL:
-                    release.update(client.upload_closure(lease, nar, heartbeat=heartbeat))
+                    try:
+                        release.update(client.upload_closure(lease, nar, heartbeat=heartbeat))
+                    except (ValueError, OSError, http.client.HTTPException):
+                        if adaptive:
+                            release["outcome"] = {"reason": drain_reason or "transfer_failed",
+                                                  "cache_shutdown": "unconfirmed"}
+                        raise
                 else:
                     release.update(client.upload_closure(lease, nar))
             else:
                 release["result_ref"] = client.upload_nar(lease, nar)
+        elif adaptive:
+            fallback = drain_reason or ("lease_lost" if time.monotonic() >= until else "worker_failed")
+            try:
+                outcome = json.loads(nar.with_name("outcome.json").read_text())
+                release["outcome"] = {"reason": drain_reason or (fallback if outcome["reason"] == "success"
+                                                                  else outcome["reason"]),
+                                      "cache_shutdown": outcome["cache_shutdown"]}
+                if release["outcome"]["reason"] == "result_too_large":
+                    release["outcome"].update({field: outcome[field] for field in ("required_bytes", "available_bytes")})
+            except (OSError, ValueError, KeyError, TypeError):
+                release["outcome"] = {"reason": fallback, "cache_shutdown": "unconfirmed"}
     finally:
         _write_deadline(expiry, 0)
         try:

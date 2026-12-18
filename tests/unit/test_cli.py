@@ -877,7 +877,7 @@ def test_job_submit_cache_hit_skips_builder(
         app, "provisioner_config",
         lambda: {"cache_url": "https://cache.example.test", "build_lock_table": "t"},
     )
-    monkeypatch.setattr(app, "path_in_store", lambda _u, _p: True)
+    monkeypatch.setattr(app, "verified_cache_closure", lambda _u, _p: True)
     provisioned: list[int] = []
     monkeypatch.setattr(
         app, "create_spot_fleet", lambda *a, **k: provisioned.append(1) or ("f", "i")
@@ -887,6 +887,31 @@ def test_job_submit_cache_hit_skips_builder(
     state = json.loads(app.job_state_file("jhash").read_text())
     assert state["cached"] is True
     assert state["result_path"] == "/nix/store/out-x"
+
+
+def test_job_submit_ignores_stale_completed_record_after_cache_miss(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _job_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        app, "resolve_target", lambda _i: ("jhash", "/nix/store/jhash-x.drv", "/nix/store/out-x")
+    )
+    monkeypatch.setattr(app, "require_operator_identity", dict)
+    monkeypatch.setattr(
+        app, "provisioner_config",
+        lambda: {
+            "cache_url": "https://cache.example.test",
+            "build_lock_table": "t",
+            "build_state_machine_arn": "arn:aws:states:eu-central-1:123:stateMachine:proj-build",
+        },
+    )
+    monkeypatch.setattr(app, "verified_cache_closure", lambda _u, _p: False)
+    monkeypatch.setattr(app, "job_existing", lambda _j: {
+        "job_id": "jhash", "state": "completed", "result_path": "/nix/store/out-x",
+    })
+    started: list[str] = []
+    monkeypatch.setattr(app, "job_start_orchestrated", lambda *args: started.append(args[0]) or args[0])
+    assert app.job_start(".#x", "x86_64-linux", "standard", False) == started[0]
 
 
 def test_job_submit_dedup_inflight(
@@ -918,7 +943,9 @@ def test_job_existing_local_cached(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app = _job_app(tmp_path, monkeypatch)
-    app.job_state_file("j1").write_text(json.dumps({"cached": True, "result_path": "/nix/store/x"}))
+    app.job_state_file("j1").write_text(json.dumps({
+        "cached": True, "cache_verified": True, "result_path": "/nix/store/x",
+    }))
     existing = app.job_existing("j1")
     assert existing is not None
     assert existing["state"] == "completed"
@@ -943,7 +970,9 @@ def test_job_existing_ssm_completed(
     app = _job_app(tmp_path, monkeypatch)
     monkeypatch.setattr(
         app, "ssm_value",
-        lambda _n: json.dumps({"state": "completed", "result_path": "/nix/store/x"}),
+        lambda _n: json.dumps({
+            "state": "completed", "cache_verified": True, "result_path": "/nix/store/x",
+        }),
     )
     existing = app.job_existing("j1")
     assert existing is not None
@@ -973,7 +1002,9 @@ def test_job_status_local_cached(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app = _job_app(tmp_path, monkeypatch)
-    app.job_state_file("j1").write_text(json.dumps({"cached": True, "result_path": "/nix/store/x"}))
+    app.job_state_file("j1").write_text(json.dumps({
+        "cached": True, "cache_verified": True, "result_path": "/nix/store/x",
+    }))
     status = app.job_status("j1")
     assert status["state"] == "completed"
     assert status["cached"] is True
@@ -1133,6 +1164,31 @@ def test_job_status_orchestrated_execution_failed(
     result = app.job_status("j1")
     assert result["state"] == "failed"
     assert result["error"]["kind"] == "infra"
+
+
+def test_job_status_orchestrated_execution_cache_hit(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _job_app(tmp_path, monkeypatch)
+    app.job_state_file("j1").write_text(json.dumps({
+        "status_parameter": "/p/jobs/j1/status",
+        "orchestrated": True,
+        "execution_arn": "arn:aws:states:eu-central-1:123:execution:sm:j1",
+    }))
+    monkeypatch.setattr(app, "ssm_value", lambda *_a: (_ for _ in ()).throw(NixAwsError("missing")))
+    monkeypatch.setattr(app, "execution_status", lambda _arn: "SUCCEEDED")
+    monkeypatch.setattr(app, "aws_json", lambda *_args: {
+        "status": "SUCCEEDED",
+        "output": json.dumps({
+            "state": "completed", "cache_verified": True, "cached": True,
+            "result_path": "/nix/store/result",
+        }),
+    })
+    result = app.job_status("j1")
+    assert result["state"] == "completed"
+    assert result["cached"] is True
+    assert result["cache_verified"] is True
+    assert result["result_path"] == "/nix/store/result"
 
 
 @pytest.mark.parametrize("nested", [False, True])

@@ -69,6 +69,13 @@ let
     if paths != [expected]:
         raise ValueError("Offline build produced a different output from the approved store path")
     if closure:
+        # NAR sizes now belong to the exact realized output graph. The export
+        # framing adds extra bytes, checked separately while streaming.
+        info = json.loads(subprocess.check_output([
+            "nix", "path-info", "--store", "daemon", "--json", "--recursive", expected,
+        ]))
+        nar_bytes = sum(entry["narSize"] for entry in info.values())
+        print(f"NIX_AWS_CLOSURE paths={len(info)} nar_bytes={nar_bytes}", flush=True)
         references = subprocess.check_output([
             "nix-store", "--query", "--requisites", "--store", "daemon", expected,
         ], text=True).splitlines()
@@ -79,6 +86,15 @@ let
         magic = b"NIXNAR01"
     with open("/dev/vdb", "r+b", buffering=0) as disk:
         capacity = disk.seek(0, os.SEEK_END)
+
+        def overflow(required):
+            disk.seek(0)
+            disk.write(struct.pack(">8sQ", b"NIXBIG01", required))
+            os.fsync(disk.fileno())
+            raise ValueError(f"Result disk capacity {capacity} bytes, need at least {required} bytes")
+
+        if closure and nar_bytes + 16 > capacity:
+            overflow(nar_bytes + 16)
         disk.seek(16)
         with subprocess.Popen(command, stdout=subprocess.PIPE) as export:
             length = 0
@@ -86,7 +102,7 @@ let
                 while chunk := export.stdout.read(1024**2):
                     length += len(chunk)
                     if length + 16 > capacity:
-                        raise ValueError("Output exceeds result disk capacity")
+                        overflow(length + 16)
                     disk.write(chunk)
                 if export.wait() or not length:
                     raise ValueError("Unable to export built output")
@@ -96,6 +112,7 @@ let
         disk.seek(0)
         disk.write(struct.pack(">8sQ", magic, length))
         os.fsync(disk.fileno())
+        print(f"NIX_AWS_EXPORT result_bytes={length} capacity_bytes={capacity}", flush=True)
   '';
 in
 {

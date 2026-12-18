@@ -33,7 +33,9 @@ export async function publish(job, appId, privateKey) {
     repository_ids: [Number(repositoryId)],
     permissions: { checks: "write" },
   });
-  const completed = job.state === "completed" && !job.deduplicated;
+  const completed = job.state === "completed"
+    && (!job.deduplicated || job.deduplicated_state === "completed")
+    && job.cache_verified === true;
   const name = `Nix AWS / ${attribute} / ${job.system} / ${job.profile} / ${job.workload}`;
   const workerReasons = {
     cleanup_pending: "cleanup",
@@ -42,7 +44,8 @@ export async function publish(job, appId, privateKey) {
     failed: "attempt_limit",
   };
   const reason = job.cleanup_error ? "cleanup"
-    : (job.error?.kind ?? workerReasons[job.worker_status] ?? "infrastructure");
+    : (job.shared_worker?.detail?.outcome?.reason ?? job.error?.kind
+      ?? workerReasons[job.worker_status] ?? "infrastructure");
   const reasons = {
     build: "The derivation build failed.",
     verification: "The repository verification script failed.",
@@ -52,11 +55,29 @@ export async function publish(job, appId, privateKey) {
     timeout: "The approved build window expired.",
     cleanup: "The orchestrator could not confirm resource cleanup.",
     attempt_limit: "The worker could not deliver a result within the allowed attempts.",
+    build_deadline: "The worker began controlled shutdown at its approved build deadline.",
+    progress_unverified: "The worker could not confirm build progress within the observation window.",
+    cancelled: "The build was cancelled.",
+    lease_lost: "The worker lost its execution lease.",
+    startup_failed: "The isolated build guest failed before compilation.",
+    build_failed: "The isolated build did not finish successfully.",
+    export_failed: "The worker could not export the built result.",
+    host_pressure: "The worker stopped to protect the host's available resources.",
+    shutdown_unconfirmed: "The worker could not confirm an orderly guest shutdown.",
+    transfer_failed: "The worker could not transfer the result within the approved window.",
+    delivery_deadline: "The staged result needs a fresh publication window.",
+    result_too_large: "The build finished but the closure exceeded its result disk capacity.",
+    guest_memory_unverified: "Guest memory protection could no longer be verified.",
+    resource_mismatch: "The approved worker cannot meet the build's requested resources.",
+    disk_space: "The worker had insufficient disk capacity for build or publication.",
   };
-  const reused = job.execution_policy === "shared-closure" && job.shared_attempt === 0;
+  const reused = (job.execution_policy === "shared-closure" && job.shared_attempt === 0)
+    || (job.deduplicated && job.deduplicated_state === "completed");
+  const deduplicatedActive = job.deduplicated
+    && !["completed", "failed"].includes(job.deduplicated_state);
   const summary = completed
     ? `${reused ? "Reused signed result" : "Published"} ${job.result_path}`
-    : job.deduplicated
+    : deduplicatedActive
       ? "An equivalent build is already active. See its originating GitHub Actions run."
       : (Object.hasOwn(reasons, reason) ? reasons[reason]
         : "AWS could not complete the build. See the Step Functions execution.");

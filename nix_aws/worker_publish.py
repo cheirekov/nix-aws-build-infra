@@ -173,7 +173,7 @@ def _publish_verified_store(source, root, paths, cache, secret_key, public_key, 
 
 
 def publish_trusted_closure(plan, archive: Path, max_bytes: int, cache: Path, secret_key: Path | Callable[[], Path],
-                            public_key: str) -> str:
+                            public_key: str, *, consume_verified_archive: bool = False) -> str:
     """Publish a result delivered by an explicitly trusted local executor.
 
     The caller must bind the result to its own approved execution. A Nix store
@@ -199,14 +199,23 @@ def publish_trusted_closure(plan, archive: Path, max_bytes: int, cache: Path, se
     with tempfile.TemporaryDirectory(prefix="nix-worker-closure-") as directory:
         store = f"local?root={directory}"
         descriptor = os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(descriptor, "rb") as source, tempfile.TemporaryFile(dir=directory) as bounded:
-            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+        with os.fdopen(descriptor, "rb") as source:
+            metadata = os.fstat(source.fileno())
+            if not stat.S_ISREG(metadata.st_mode):
                 raise PublicationRejected("Invalid worker closure archive")
-            copy_and_hash(source, bounded, max_bytes)
-            bounded.seek(0)
-            imported = subprocess.check_output(
-                ["nix-store", "--store", store, "--import"], stdin=bounded, text=True, timeout=420,
-            ).splitlines()
+            command = ["nix-store", "--store", store, "--import"]
+            if consume_verified_archive:
+                # Only the trusted downloader calls this with its own private,
+                # digest-checked tempfile. Unlink it before signing to release space.
+                if not 0 < metadata.st_size <= max_bytes:
+                    raise PublicationRejected("Verified archive exceeded its byte limit")
+                archive.unlink()
+                imported = subprocess.check_output(command, stdin=source, text=True, timeout=420).splitlines()
+            else:
+                with tempfile.TemporaryFile(dir=directory) as bounded:
+                    copy_and_hash(source, bounded, max_bytes)
+                    bounded.seek(0)
+                    imported = subprocess.check_output(command, stdin=bounded, text=True, timeout=420).splitlines()
         if root not in imported or len(imported) > MAX_INPUT_PATHS:
             raise PublicationRejected("Worker result is missing the approved root or exceeds the path limit")
         paths = json.loads(_nix("--store", store, "path-info", "--json", "--recursive", root))

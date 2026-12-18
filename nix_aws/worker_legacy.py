@@ -6,16 +6,53 @@ import os
 import re
 import resource
 import socket
+import stat
 import subprocess
 import tempfile
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from .compiler_cache import cache_volume_devices, open_cache_volume
 from .worker_capabilities import V1_CONTROLLERS, legacy_groups, memberships
 from .worker_health import HealthThresholds, ProcHostHealth
-from .worker_vm import OfflineBuild, VmLimits, _read_deadline
+from .worker_vm import OfflineBuild, ResultCapacityExceeded, VmLimits, _read_deadline
+
+SHUTDOWN_GRACE_SECONDS = 30
+_DRAIN_REASONS = {b"build_deadline", b"progress_unverified", b"cancelled", b"lease_lost"}
+
+
+class _StopGuest(ValueError):
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = reason
+
+
+def _read_drain_reason(path: Path) -> str | None:
+    # The control directory is mounted read-only in the builder. Never follow
+    # a link or block on a non-file, even if the operator misconfigures it.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(source.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o022 or info.st_nlink != 1):
+                return None
+            raw = source.read(65)
+    except OSError:
+        return None
+    reason = raw.strip()
+    return reason.decode("ascii") if len(raw) <= 64 and reason in _DRAIN_REASONS else None
+
+
+def _write_outcome(path: Path, outcome: dict) -> None:
+    fd, pending = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as file:
+            json.dump(outcome, file)
+        os.replace(pending, path)
+    finally:
+        Path(pending).unlink(missing_ok=True)
 
 
 def verify_v1_limits(*, cpus: int, memory_bytes: int, tasks: int, device: str, io_bps: int,
@@ -97,26 +134,28 @@ def _guest_memory(pid: int) -> tuple[int, int] | None:
     return int(status["VmLck"].split()[0]), int(status["VmSwap"].split()[0])
 
 
-def _check_guest_memory(guest: subprocess.Popen, required_kib: int) -> int | None:
+def _check_guest_memory(guest: subprocess.Popen, required_kib: int, result_committed=None) -> int | None:
     memory = _guest_memory(guest.pid)
     if guest.poll() is not None:
         return None
     if memory is None:
         # Linux can remove the QEMU address space just before waitpid sees exit.
         try:
-            guest.wait(timeout=0.25)
+            guest.wait(timeout=2 if result_committed is not None and result_committed() else 0.25)
         except subprocess.TimeoutExpired:
-            raise ValueError("Legacy guest memory became unreadable before exit") from None
+            raise _StopGuest("guest_memory_unverified", "Legacy guest memory became unreadable before exit") from None
         return None
     locked, swapped = memory
     if locked < required_kib or swapped:
-        raise ValueError(f"Legacy memory guard found locked={locked} KiB and swap={swapped} KiB")
+        raise _StopGuest("host_pressure", f"Legacy memory guard found locked={locked} KiB and swap={swapped} KiB")
     return locked
 
 
-def _resume_guest(path: Path, check_ready) -> None:
+@contextmanager
+def _qmp(path: Path, check_ready):
     with socket.socket(socket.AF_UNIX) as control:
         control.settimeout(0.5)
+        check_ready("connect")
         control.connect(str(path))
         pending = b""
 
@@ -127,7 +166,10 @@ def _resume_guest(path: Path, check_ready) -> None:
                 line, newline, rest = pending.partition(b"\n")
                 if newline:
                     pending = rest
-                    return json.loads(line)
+                    reply = json.loads(line)
+                    if not isinstance(reply, dict):
+                        raise ValueError(f"Invalid QEMU monitor message during {phase}")
+                    return reply
                 if len(pending) >= 8192:
                     raise ValueError(f"QEMU monitor exceeded the message limit during {phase}")
                 try:
@@ -140,9 +182,13 @@ def _resume_guest(path: Path, check_ready) -> None:
 
         if "QMP" not in receive("greeting"):
             raise ValueError("Invalid QEMU monitor greeting")
-        for name in ("qmp_capabilities", "cont"):
+
+        def send(name: str) -> None:
             check_ready(name)
             control.sendall(json.dumps({"execute": name, "id": name}).encode() + b"\n")
+
+        def request(name: str) -> None:
+            send(name)
             for _ in range(10):
                 response = receive(name)
                 if response.get("id") == name:
@@ -152,13 +198,90 @@ def _resume_guest(path: Path, check_ready) -> None:
             else:
                 raise ValueError(f"QEMU did not acknowledge {name}")
 
+        request("qmp_capabilities")
+        yield request, send, receive
+
+
+def _resume_guest(path: Path, check_ready) -> None:
+    with _qmp(path, check_ready) as (request, _, _):
+        request("cont")
+
+
+def _poweroff_guest(path: Path, guest: subprocess.Popen, check_health) -> bool:
+    deadline = time.monotonic() + SHUTDOWN_GRACE_SECONDS
+
+    def guard(_phase: str) -> None:
+        check_health()
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Guest shutdown grace period expired")
+
+    try:
+        with _qmp(path, guard) as (_, send, receive):
+            send("system_powerdown")
+            while True:
+                reply = receive("system_powerdown")
+                if reply.get("id") == "system_powerdown" and "return" not in reply:
+                    return False
+                if reply.get("event") == "SHUTDOWN":
+                    data = reply.get("data")
+                    if (not isinstance(data, dict) or data.get("guest") is not True
+                            or data.get("reason") != "guest-shutdown"):
+                        return False
+                    break
+            while guest.poll() is None:
+                guard("QEMU exit")
+                time.sleep(0.25)
+            return guest.returncode == 0
+    except _StopGuest:
+        # Host protection must preempt grace and retain its terminal reason.
+        raise
+    except (OSError, ValueError):
+        return False
+
+
+def _cache_unmounted(fd: int) -> bool:
+    # Open a buffered read handle to the same locked raw ext4 volume. The
+    # QEMU descriptors use O_DIRECT, which cannot read an unaligned field.
+    try:
+        with open(f"/proc/self/fd/{fd}", "rb") as volume:
+            volume.seek(1024)
+            superblock = volume.read(1024)
+    except OSError:
+        return False
+    # EXT4_VALID_FS, with EXT4_FEATURE_INCOMPAT_RECOVER clear.
+    return (len(superblock) == 1024 and superblock[56:58] == b"\x53\xef"
+            and int.from_bytes(superblock[58:60], "little") == 1
+            and (int.from_bytes(superblock[96:100], "little") & 0x4) == 0)
+
 
 def run_contained_offline(image: Path, image_digest: str, workspace: Path, limits: VmLimits,
                           device: str, memory_mib: int, minimum_available_mib: int,
                           build: OfflineBuild, *, lease_file: Path | None = None,
                           compiler_cache_policy: Path | None = None, https_proxy: Path | None = None,
-                          disk_bytes: int | None = None, console_log: Path | None = None) -> dict:
+                          disk_bytes: int | None = None, console_log: Path | None = None,
+                          outcome_file: Path | None = None) -> dict:
     """Run a pinned offline job in a container whose effective v1 limits we verify."""
+    outcome = {"reason": "startup_failed", "phase": "startup", "cache_shutdown": "unconfirmed"}
+    try:
+        return _run_contained(
+            image, image_digest, workspace, limits, device, memory_mib, minimum_available_mib, build,
+            lease_file=lease_file, compiler_cache_policy=compiler_cache_policy, https_proxy=https_proxy,
+            disk_bytes=disk_bytes, console_log=console_log, outcome=outcome,
+        )
+    except _StopGuest as exc:
+        outcome["reason"] = exc.reason
+        raise
+    except ResultCapacityExceeded as exc:
+        outcome.update(reason="result_too_large", phase="export",
+                       required_bytes=exc.required_bytes, available_bytes=exc.available_bytes)
+        raise
+    finally:
+        if outcome_file is not None:
+            _write_outcome(outcome_file, outcome)
+
+
+def _run_contained(image, image_digest, workspace, limits, device, memory_mib, minimum_available_mib,
+                   build, *, lease_file, compiler_cache_policy, https_proxy, disk_bytes, console_log, outcome):
     status = _process_status("self")
     if (int(status["CapEff"], 16) != 0 or int(status["NoNewPrivs"]) != 1
             or {entry.name for entry in Path("/sys/class/net").iterdir()} != {"lo"}):
@@ -186,16 +309,19 @@ def run_contained_offline(image: Path, image_digest: str, workspace: Path, limit
         health = sample()
         pressure_samples = pressure_samples + 1 if health.under_pressure else 0
         if not health.services_healthy or health.memory_critical or pressure_samples >= 3:
-            raise ValueError("Legacy host reserve or swap activity check prevented execution")
+            raise _StopGuest("host_pressure", "Legacy host reserve or swap activity check prevented execution")
 
     deadline = time.monotonic() + limits.timeout_seconds
+    drain_file = lease_file.with_name("drain-reason") if lease_file is not None else None
 
     def require_time():
         now = time.monotonic()
+        if drain_file is not None and (reason := _read_drain_reason(drain_file)) is not None:
+            raise _StopGuest(reason, f"Legacy guest received drain request: {reason}")
         if now >= deadline:
-            raise ValueError("Legacy guest exceeded its approved deadline")
+            raise _StopGuest("build_deadline", "Legacy guest exceeded its approved deadline")
         if lease_file is not None and _read_deadline(lease_file) <= now:
-            raise ValueError("Legacy guest lost its coordinator lease")
+            raise _StopGuest("lease_lost", "Legacy guest lost its coordinator lease")
 
     if build.public_git:
         from .worker_egress import guest_network
@@ -287,23 +413,41 @@ def run_contained_offline(image: Path, image_digest: str, workspace: Path, limit
                         break
                     time.sleep(0.25)
                 _resume_guest(qmp, check_start)
-                while guest.poll() is None:
-                    require_time()
-                    check_health()
-                    if console.exists() and console.stat().st_size > console_limit:
-                        raise ValueError("Legacy guest exceeded its console log limit")
-                    locked_now = _check_guest_memory(guest, memory_mib * 1024)
-                    if locked_now is None:
-                        break
-                    locked = locked_now
-                    time.sleep(0.25)
+                outcome.update(phase="build", reason="build_failed")
+                try:
+                    while guest.poll() is None:
+                        check_health()
+                        if console.exists() and console.stat().st_size > console_limit:
+                            raise ValueError("Legacy guest exceeded its console log limit")
+                        locked_now = _check_guest_memory(guest, memory_mib * 1024, lambda: build.result_committed(temp))
+                        if locked_now is None:
+                            break
+                        locked = locked_now
+                        require_time()
+                        time.sleep(0.25)
+                except _StopGuest as exc:
+                    if (exc.reason not in ("host_pressure", "guest_memory_unverified") and guest.poll() is None
+                            and _poweroff_guest(qmp, guest, check_health)
+                            and (not cache_fds or _cache_unmounted(cache_fds[1]))):
+                        outcome["cache_shutdown"] = "clean"
+                    raise
                 if guest.returncode:
                     raise ValueError(f"Legacy guest exited with code {guest.returncode}")
+                if cache_fds and _cache_unmounted(cache_fds[1]):
+                    outcome["cache_shutdown"] = "clean"
+                outcome.update(phase="export", reason="export_failed")
                 require_time()
                 build.collect(temp, limits.reserve_disk_bytes)
             except ValueError as exc:
+                if isinstance(exc, ResultCapacityExceeded):
+                    raise
+                # The guest can commit an export failure before its memory
+                # map disappears during shutdown. Preserve that first cause.
+                build.check_result_capacity(temp)
                 # The guest boots a pinned image with no credentials. Keep a
                 # bounded tail for diagnosis, even when it did not return a NAR.
+                if isinstance(exc, _StopGuest):
+                    outcome["reason"] = exc.reason
                 if console.exists():
                     with console.open("rb") as log:
                         log.seek(max(0, console.stat().st_size - 4000))
@@ -316,4 +460,5 @@ def run_contained_offline(image: Path, image_digest: str, workspace: Path, limit
                          "store_path": build.expected_output}
     if compiler_cache_policy is not None:
         report["compiler_cache"] = "host_volume"
+    outcome["reason"] = "success"
     return report

@@ -22,6 +22,21 @@ resource "aws_dynamodb_table" "jobs" {
   }
 }
 
+resource "aws_dynamodb_table" "budget" {
+  name         = "${var.project_name}-budget"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "month"
+
+  attribute {
+    name = "month"
+    type = "S"
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+}
+
 resource "aws_sns_topic" "build_notifications" {
   name = "${var.project_name}-build-notifications"
 }
@@ -60,9 +75,23 @@ data "aws_iam_policy_document" "orchestrator" {
   }
 
   statement {
-    sid       = "CoordinateJobs"
-    actions   = ["dynamodb:PutItem", "dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:Scan"]
-    resources = [aws_dynamodb_table.jobs.arn]
+    sid = "CoordinateJobs"
+    actions = [
+      "dynamodb:PutItem",
+      "dynamodb:GetItem",
+      "dynamodb:UpdateItem",
+      "dynamodb:Scan",
+    ]
+    resources = [aws_dynamodb_table.jobs.arn, aws_dynamodb_table.budget.arn]
+  }
+
+  dynamic "statement" {
+    for_each = local.shared_worker_publish ? [1] : []
+    content {
+      sid       = "VerifyProjectCacheClosure"
+      actions   = ["lambda:InvokeFunction"]
+      resources = [aws_lambda_function.shared_worker_publisher[0].arn]
+    }
   }
 
   statement {
@@ -171,13 +200,15 @@ resource "aws_lambda_function" "orchestrator" {
   runtime          = "python3.13"
   filename         = data.archive_file.orchestrator.output_path
   source_code_hash = data.archive_file.orchestrator.output_base64sha256
-  timeout          = 120
+  timeout          = 900
 
   environment {
     variables = {
       PROJECT_NAME       = var.project_name
       CACHE_URL          = "https://${aws_cloudfront_distribution.cache.domain_name}"
+      CACHE_VERIFIER_ARN = try(aws_lambda_function.shared_worker_publisher[0].arn, "")
       JOBS_TABLE         = aws_dynamodb_table.jobs.name
+      BUDGET_TABLE       = aws_dynamodb_table.budget.name
       KMS_KEY_ID         = aws_kms_key.runner_config.key_id
       INSTANCE_PROFILE   = aws_iam_instance_profile.local_runner.name
       SECURITY_GROUP_ID  = aws_security_group.runner.id
@@ -298,19 +329,53 @@ resource "aws_sfn_state_machine" "build" {
         Type = "Choice"
         Choices = [
           { Variable = "$.deduplicated", BooleanEquals = true, Next = "DuplicateChoice" },
+          {
+            And = [
+              { Variable = "$.error.kind", IsPresent = true },
+              { Variable = "$.error.kind", StringEquals = "resource_mismatch" },
+            ]
+            Next = "ResourceRejectedChoice"
+          },
           { Variable = "$.reserved", BooleanEquals = false, Next = "BudgetChoice" },
         ]
         Default = "PrepareAttempt"
       }
       DuplicateChoice = {
-        Type    = "Choice"
-        Choices = [{ Variable = "$.github", IsPresent = true, Next = "ReportChoice" }]
-        Default = "Succeeded"
+        Type = "Choice"
+        Choices = [
+          { Variable = "$.github", IsPresent = true, Next = "ReportChoice" },
+          { Variable = "$.deduplicated_state", StringEquals = "completed", Next = "DuplicateSucceeded" },
+          { Variable = "$.deduplicated_state", StringEquals = "failed", Next = "DuplicateFailed" },
+        ]
+        Default = "DuplicateActive"
+      }
+      DuplicateFailed = {
+        Type  = "Fail"
+        Error = "DuplicateBuildFailed"
+        Cause = "An equivalent earlier build did not produce a verified cache result"
+      }
+      DuplicateActive = {
+        Type  = "Fail"
+        Error = "DuplicateBuildActive"
+        Cause = "An equivalent build is already active; inspect the originating execution"
+      }
+      DuplicateSucceeded = {
+        Type = "Succeed"
       }
       BudgetChoice = {
         Type    = "Choice"
         Choices = [{ Variable = "$.github", IsPresent = true, Next = "ReportChoice" }]
         Default = "BudgetRejected"
+      }
+      ResourceRejectedChoice = {
+        Type    = "Choice"
+        Choices = [{ Variable = "$.github", IsPresent = true, Next = "ReportChoice" }]
+        Default = "ResourceRejected"
+      }
+      ResourceRejected = {
+        Type      = "Fail"
+        Error     = "BuildResourceMismatch"
+        CausePath = "$.error.message"
       }
       InfrastructureFailed = {
         Type       = "Pass"
@@ -456,7 +521,7 @@ resource "aws_sfn_state_machine" "build" {
         Choices = [{ And = [
           { Variable = "$.state", IsPresent = true },
           { Variable = "$.state", StringEquals = "completed" },
-          { Variable = "$.deduplicated", BooleanEquals = false },
+          { Variable = "$.cache_verified", BooleanEquals = true },
         ], Next = "Succeeded" }]
         Default = "Failed"
       }

@@ -123,9 +123,13 @@ def test_public_git_cancellation_keeps_slot_until_confirmed_stop(queue, reason):
     plan["expression_sha256"] = hashlib.sha256((json.dumps(plan, sort_keys=True) + "\n").encode()).hexdigest()
     plan["trusted_hosts"] = ["host-a"]
     job = shared_workers.digest("execution-1")
+    with pytest.raises(Rejected, match="bounded fixture or closure jobs"):
+        launch(coordinator, clock[0], execution_policy="shared-closure", worker_plan=plan, commit=plan["commit"],
+               source_ref="https://github.com/example/project.git", target=f".#{plan['attribute']}",
+               ttl_seconds=86401, max_attempts=1)
     launch(coordinator, clock[0], execution_policy="shared-closure", worker_plan=plan, commit=plan["commit"],
            source_ref="https://github.com/example/project.git", target=f".#{plan['attribute']}",
-           ttl_seconds=43200, max_attempts=1)
+           ttl_seconds=86400, max_attempts=1)
     worker = enroll(coordinator)
     grant = coordinator.claim("host-a", worker, "session", True, plan["protocol"], job)
     lease = grant["lease"]
@@ -145,6 +149,102 @@ def test_public_git_cancellation_keeps_slot_until_confirmed_stop(queue, reason):
     with pytest.raises(Rejected, match="cannot transfer"):
         coordinator.closure_transfer("host-a", worker, lease, "session", stage, receipt)
     assert coordinator.release("host-a", worker, lease, "session", True) == {"state": "cancelled"}
+
+
+@pytest.mark.parametrize("scenario", ["progress", "stalled", "cancel", "deadline", "publish", "capacity", "oversize"])
+def test_adaptive_hybrid_review_preserves_assignment_until_confirmed_stop(queue, scenario):
+    _, clock, coordinator = queue
+    plan = {
+        "protocol": "public-git-v1", "repository": "example/project",
+        "commit": "a" * 40, "attribute": "packages.x86_64-linux.large", "system": "x86_64-linux",
+        "source_nar_hash": "sha256-" + "A" * 43 + "=",
+        "drv_path": f"/nix/store/{'a' * 32}-large.drv", "store_path": f"/nix/store/{'b' * 32}-large",
+    }
+    plan["expression_sha256"] = hashlib.sha256((json.dumps(plan, sort_keys=True) + "\n").encode()).hexdigest()
+    plan["trusted_hosts"] = ["host-a"]
+    job = shared_workers.digest("execution-1")
+    key = f"job#{job}"
+    sizing = {"guest_cpus": 8, "guest_memory_mib": 48 * 1024, "guest_disk_bytes": 240 * 2**30,
+              "result_disk_bytes": 4 * 2**30}
+    launch(coordinator, clock[0], execution_policy="shared-closure", worker_plan=plan, commit=plan["commit"],
+           source_ref="https://github.com/example/project.git", target=f".#{plan['attribute']}",
+           ttl_seconds=2400, review_seconds=300, max_attempts=1, resources=sizing)
+    worker = enroll(coordinator)
+    assert coordinator.claim("host-a", worker, "session", True, plan["protocol"], job) == {"state": "idle"}
+    if scenario == "capacity":
+        mismatch = sizing | {"result_disk_bytes": 2 * 2**30}
+        assert coordinator.claim("host-a", worker, "session", True, plan["protocol"], job, adaptive=True,
+                                 capacity=mismatch) == {"state": "resource_mismatch"}
+        assert status(coordinator)["state"] == "failed"
+        assert status(coordinator)["attempt"] == 0
+        assert "lease" not in coordinator.store.get("host#host-a")[1]
+        return
+    grant = coordinator.claim("host-a", worker, "session", True, plan["protocol"], job, adaptive=True, capacity=sizing)
+    lease = grant["lease"]
+    assert grant["adaptive"] is True
+    stage = shared_workers.S3Staging(Mock(), "stage", clock=lambda: clock[0])
+
+    def renew(number=None):
+        clock[0] += 30
+        return coordinator.renew("host-a", worker, lease, "session",
+                                 observation={"ninja": number} if number else {})
+
+    if scenario == "publish":
+        receipt = {"size": 3 * 2**30, "sha256": "c" * 64}
+        s3 = Mock()
+        s3.head_object.return_value = {"ContentLength": receipt["size"],
+                                       "ChecksumSHA256": base64.b64encode(bytes.fromhex(receipt["sha256"])).decode()}
+        stage = shared_workers.S3Staging(s3, "stage", clock=lambda: clock[0])
+        assert coordinator.closure_transfer("host-a", worker, lease, "session", stage, receipt)["result_ref"] == lease
+        with pytest.raises(Rejected, match="closure size"):
+            coordinator.closure_transfer("host-a", worker, lease, "session", stage, receipt | {"size": 4 * 2**30})
+        assert coordinator.release("host-a", worker, lease, "session", True, result_ref=lease,
+                                   result=receipt, staging=stage)["state"] == "staged"
+        assert coordinator.publication_candidate(key)["publication_window_open"] is True
+        assert coordinator.publication_candidate(key)["result_disk_bytes"] == 4 * 2**30
+        clock[0] += 1500
+        assert coordinator.publication_candidate(key)["publication_window_open"] is False
+        return
+    if scenario == "oversize":
+        outcome = {"reason": "result_too_large", "cache_shutdown": "clean",
+                   "required_bytes": 5 * 2**30, "available_bytes": 4 * 2**30}
+        assert coordinator.release("host-a", worker, lease, "session", True, outcome=outcome)["state"] == "failed"
+        assert status(coordinator)["detail"]["outcome"] == outcome
+        return
+    if scenario == "cancel":
+        coordinator.request_cancel(key)
+        reason = "cancelled"
+        assert renew(20)["drain_reason"] == reason
+    else:
+        for number in range(1, 11):
+            renew(number if scenario != "stalled" else None)
+        detail = status(coordinator)["detail"]
+        if scenario != "stalled":
+            assert detail["review_decision"] == "continue"
+            assert detail["progress"] == 10
+            assert coordinator.store.get("host#host-a")[1]["lease"] == lease
+            assert status(coordinator)["attempt"] == 1
+            if scenario == "progress":
+                return
+            reason = "build_deadline"
+        else:
+            assert detail["review_decision"] == "progress_unverified"
+            reason = "build_deadline"
+        for _ in range(9):
+            assert "drain_reason" not in renew()
+        assert renew()["drain_reason"] == reason
+    with pytest.raises(Rejected, match="cannot transfer"):
+        coordinator.closure_transfer("host-a", worker, lease, "session", stage)
+    assert coordinator.store.get("host#host-a")[1]["lease"] == lease
+    clock[0] += 61
+    with pytest.raises(Rejected, match="owning session"):
+        coordinator.release("host-a", worker, lease, "different-session", True)
+    assert coordinator.store.get("host#host-a")[1]["lease"] == lease
+    outcome = {"reason": reason, "cache_shutdown": "clean"}
+    expected = "cancelled" if scenario == "cancel" else "failed"
+    assert coordinator.release("host-a", worker, lease, "session", True, outcome=outcome)["state"] == expected
+    assert status(coordinator)["detail"]["outcome"] == outcome
+    assert "lease" not in coordinator.store.get("host#host-a")[1]
     assert coordinator.claim("host-a", worker, "next", True, plan["protocol"], job) == {"state": "idle"}
 
 

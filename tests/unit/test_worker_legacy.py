@@ -1,13 +1,18 @@
 import hashlib
 import json
+import os
+import struct
 import subprocess
-from unittest.mock import Mock
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
 from nix_aws import worker_legacy
 from nix_aws.cli import main
 from nix_aws.worker_legacy import verify_v1_limits
+from nix_aws.worker_vm import OfflineBuild, VmLimits
 
 
 def test_build_contained_takes_compiler_cache_policy_from_operator(tmp_path, monkeypatch):
@@ -79,6 +84,236 @@ def test_qmp_read_resumes_after_timeout_and_checks_startup_guard(monkeypatch, tm
     ]
     assert [call.args[0] for call in guard.call_args_list].count("greeting") >= 3
     assert [call.args[0] for call in guard.call_args_list].count("cont") >= 3
+
+
+@pytest.mark.parametrize(("events", "exit_code", "confirmed"), [
+    ([{"event": "SHUTDOWN", "data": {"guest": True, "reason": "guest-shutdown"}}], 0, True),
+    ([{"event": "SHUTDOWN", "data": {"guest": True, "reason": "guest-shutdown"}}], 1, False),
+    ([{"event": "SHUTDOWN", "data": {"guest": False, "reason": "host-signal"}}], 0, False),
+    ([{"event": "SHUTDOWN", "data": {"guest": True, "reason": "guest-reset"}}], 0, False),
+    ([{"event": "POWERDOWN"}], 0, False),
+    ([], 0, False),
+])
+def test_qmp_powerdown_requires_guest_shutdown_event_and_normal_exit(
+    monkeypatch, tmp_path, events, exit_code, confirmed,
+):
+    control = MagicMock()
+    control.__enter__.return_value = control
+    replies = [{"QMP": {}}, {"id": "qmp_capabilities", "return": {}},
+               {"id": "system_powerdown", "return": {}}, *events]
+    control.recv.side_effect = [(json.dumps(reply) + "\r\n").encode() for reply in replies] + [b""]
+    monkeypatch.setattr(worker_legacy.socket, "socket", Mock(return_value=control))
+    guest = Mock(returncode=exit_code)
+    guest.poll.return_value = exit_code
+
+    assert worker_legacy._poweroff_guest(tmp_path / "control.sock", guest, Mock()) is confirmed
+    assert [json.loads(call.args[0])["execute"] for call in control.sendall.call_args_list] == [
+        "qmp_capabilities", "system_powerdown",
+    ]
+
+
+def test_qmp_unresponsive_monitor_obeys_grace_period(monkeypatch, tmp_path):
+    control = MagicMock()
+    control.__enter__.return_value = control
+    control.recv.side_effect = TimeoutError
+    monkeypatch.setattr(worker_legacy.socket, "socket", Mock(return_value=control))
+    clock = Mock(side_effect=[0, 0, 1, worker_legacy.SHUTDOWN_GRACE_SECONDS])
+    monkeypatch.setattr(worker_legacy, "time", SimpleNamespace(monotonic=clock))
+
+    assert not worker_legacy._poweroff_guest(tmp_path / "control.sock", Mock(), Mock())
+    assert control.recv.call_count == 1
+
+
+def test_drain_reason_only_accepts_bounded_operator_file(tmp_path):
+    path = tmp_path / "drain-reason"
+    assert worker_legacy._read_drain_reason(path) is None
+    path.write_text("  cancelled\n")
+    path.chmod(0o600)
+    assert worker_legacy._read_drain_reason(path) == "cancelled"
+    path.chmod(0o622)
+    assert worker_legacy._read_drain_reason(path) is None
+    path.chmod(0o600)
+    path.write_text("lease_lost" + " " * 56)
+    assert worker_legacy._read_drain_reason(path) is None
+    path.write_text("startup_failed")
+    assert worker_legacy._read_drain_reason(path) is None
+    path.unlink()
+    target = tmp_path / "other"
+    target.write_text("cancelled")
+    path.symlink_to(target)
+    assert worker_legacy._read_drain_reason(path) is None
+    path.unlink()
+    os.mkfifo(path)
+    assert worker_legacy._read_drain_reason(path) is None
+
+
+@pytest.mark.parametrize(("state", "features", "unmounted"), [
+    (1, 0, True), (1, 4, False), (3, 0, False), (0, 0, False),
+])
+def test_cache_requires_clean_ext4_without_journal_recovery(tmp_path, state, features, unmounted):
+    disk = tmp_path / "cache.raw"
+    data = bytearray(2048)
+    struct.pack_into("<HH", data, 1024 + 56, 0xEF53, state)
+    struct.pack_into("<I", data, 1024 + 96, features)
+    disk.write_bytes(data)
+    with disk.open("rb") as source:
+        assert worker_legacy._cache_unmounted(source.fileno()) is unmounted
+
+
+@pytest.fixture
+def contained_run(monkeypatch, tmp_path):
+    image = tmp_path / "image.raw"
+    image.write_bytes(b"fixture")
+    expression = tmp_path / "default.nix"
+    expression.write_text("fixture")
+    output = tmp_path / "output.nar"
+    lease = tmp_path / "lease-deadline"
+    lease.write_text("180")
+    outcome = tmp_path / "outcome.json"
+    build = OfflineBuild(
+        expression, hashlib.sha256(expression.read_bytes()).hexdigest(), output, 4096,
+        "/nix/store/" + "0" * 32 + "-fixture",
+    )
+    limits = VmLimits(1, 1024, 512 * 2**20, 2**20, 64, 120, 2**20)
+    dev = tmp_path.stat().st_dev
+    device = f"{os.major(dev)}:{os.minor(dev)}"
+    guest = MagicMock(pid=42, returncode=None)
+    guest.poll.side_effect = lambda: guest.returncode
+    guest.kill.side_effect = lambda: setattr(guest, "returncode", -9)
+    clock = SimpleNamespace(now=0)
+
+    def sleep(seconds):
+        clock.now += seconds
+
+    monkeypatch.setattr(worker_legacy, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
+    health = SimpleNamespace(under_pressure=False, services_healthy=True, memory_critical=False)
+    monkeypatch.setattr(worker_legacy, "ProcHostHealth", Mock(return_value=lambda: health))
+    monkeypatch.setattr(worker_legacy, "_process_status", Mock(return_value={"CapEff": "0", "NoNewPrivs": "1"}))
+    monkeypatch.setattr(worker_legacy, "verify_v1_limits", Mock(return_value={"memory_bytes": 1024 * 2**20}))
+    monkeypatch.setattr(worker_legacy, "_guest_memory", Mock(return_value=(256 * 1024, 0)))
+    list_dir = Path.iterdir
+    monkeypatch.setattr(Path, "iterdir", lambda self: iter([self / "lo"]) if self == Path("/sys/class/net")
+                        else list_dir(self))
+    statvfs = os.statvfs
+    monkeypatch.setattr(os, "statvfs", lambda path: SimpleNamespace(f_flag=os.ST_RDONLY)
+                        if path == image else statvfs(path))
+    monkeypatch.setattr(worker_legacy.resource, "setrlimit", Mock())
+    monkeypatch.setattr(subprocess, "run", Mock())
+
+    def popen(command, **_kwargs):
+        socket_arg = command[command.index("-qmp") + 1]
+        Path(socket_arg.removeprefix("unix:").split(",")[0]).touch()
+        return guest
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    resume = Mock()
+    poweroff = Mock()
+    monkeypatch.setattr(worker_legacy, "_resume_guest", resume)
+    monkeypatch.setattr(worker_legacy, "_poweroff_guest", poweroff)
+
+    def run():
+        return worker_legacy.run_contained_offline(
+            image, hashlib.sha256(image.read_bytes()).hexdigest(), tmp_path, limits, device,
+            256, 128, build, lease_file=lease, outcome_file=outcome,
+        )
+
+    return SimpleNamespace(
+        run=run, outcome=outcome, output=output, lease=lease, guest=guest, clock=clock,
+        health=health, resume=resume, poweroff=poweroff,
+    )
+
+
+@pytest.mark.parametrize(("reason", "clean"), [
+    ("cancelled", True), ("progress_unverified", False), ("build_deadline", True), ("lease_lost", True),
+])
+def test_contained_stop_preserves_reason_and_kills_if_unconfirmed(contained_run, reason, clean):
+    job = contained_run
+
+    def trigger(*_):
+        if reason == "build_deadline":
+            job.clock.now = 121
+        elif reason == "lease_lost":
+            job.lease.write_text("0")
+        else:
+            drain = job.lease.with_name("drain-reason")
+            drain.write_text(reason + "\n")
+            drain.chmod(0o600)
+
+    def poweroff(_, guest, _check_health):
+        if clean:
+            guest.returncode = 0
+        return clean
+
+    job.resume.side_effect = trigger
+    job.poweroff.side_effect = poweroff
+    # Confirm that atomic publication replaces, rather than follows, a link.
+    job.output.write_text("prior result")
+    job.outcome.symlink_to(job.output)
+    with pytest.raises(ValueError):
+        job.run()
+
+    job.poweroff.assert_called_once()
+    assert job.guest.kill.call_count == int(not clean)
+    assert json.loads(job.outcome.read_text()) == {
+        "reason": reason, "phase": "build", "cache_shutdown": "clean" if clean else "unconfirmed",
+    }
+    assert job.output.read_text() == "prior result"
+    assert not job.outcome.is_symlink()
+
+
+@pytest.mark.parametrize("during_grace", [False, True])
+def test_host_health_preempts_grace(contained_run, during_grace):
+    job = contained_run
+
+    def trigger(*_):
+        drain = job.lease.with_name("drain-reason")
+        drain.write_text("cancelled")
+        drain.chmod(0o600)
+        if not during_grace:
+            job.health.memory_critical = True
+
+    def poweroff(_, _guest, check_health):
+        job.health.memory_critical = True
+        check_health()
+
+    job.resume.side_effect = trigger
+    job.poweroff.side_effect = poweroff
+    with pytest.raises(ValueError, match="host reserve"):
+        job.run()
+    assert job.poweroff.call_count == int(during_grace)
+    job.guest.kill.assert_called_once()
+    assert json.loads(job.outcome.read_text()) == {
+        "reason": "host_pressure", "phase": "build", "cache_shutdown": "unconfirmed",
+    }
+
+
+@pytest.mark.parametrize(("terminal", "reason", "phase"), [
+    ("startup", "startup_failed", "startup"), ("build", "build_failed", "build"),
+    ("export", "export_failed", "export"), ("success", "success", "export"),
+])
+def test_contained_natural_export_and_failure_phases(contained_run, terminal, reason, phase):
+    job = contained_run
+    result = b"fixture NAR"
+
+    def resume(path, _):
+        if terminal == "startup":
+            raise ValueError("Monitor startup failed")
+        job.guest.returncode = 1 if terminal == "build" else 0
+        if terminal == "success":
+            path.with_name("result.raw").write_bytes(struct.pack(">8sQ", b"NIXNAR01", len(result)) + result)
+
+    job.resume.side_effect = resume
+    if terminal == "success":
+        assert job.run()["memory_lock"] == "verified_before_boot"
+        assert job.output.read_bytes() == result
+    else:
+        with pytest.raises(ValueError):
+            job.run()
+        assert not job.output.exists()
+    job.poweroff.assert_not_called()
+    assert json.loads(job.outcome.read_text()) == {
+        "reason": reason, "phase": phase, "cache_shutdown": "unconfirmed",
+    }
 
 
 def test_legacy_readback_checks_membership_and_exact_backing_device(tmp_path):

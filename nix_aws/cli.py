@@ -516,6 +516,28 @@ class App:
         )
         return result.returncode == 0
 
+    def verified_cache_closure(self, cache_url: str, path: str) -> bool:
+        """Verify signatures and contents of the full runtime closure."""
+        try:
+            policy = self.provisioner_config().get("build_job_cache_policy")
+            keys = (policy or {}).get("trusted_public_keys")
+            if not isinstance(keys, list) or not keys or not all(isinstance(key, str) for key in keys):
+                return False
+            result = subprocess.run(
+                ["nix", "store", "verify", "--store", cache_url, "--recursive",
+                 "--sigs-needed", "1", "--option", "trusted-public-keys", " ".join(keys),
+                 "--option", "extra-trusted-public-keys", "",
+                 "--option", "narinfo-cache-negative-ttl", "0", path],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=600,
+            )
+        except (OSError, NixAwsError, ValueError, subprocess.CalledProcessError,
+                subprocess.TimeoutExpired):
+            return False
+        return result.returncode == 0
+
     def filter_public_paths(self, paths: Iterable[str]) -> list[str]:
         """Drop output paths an upstream public substituter already serves."""
         substituters = self.public_substituters()
@@ -767,6 +789,7 @@ class App:
                 "max_jobs": 1 if workload == "memory-heavy" else profile.max_jobs,
                 "cores": 8 if workload == "memory-heavy" else profile.cores,
                 "total_time_limit_hours": profile.ttl_hours,
+                "ec2_profile_ebs_gib": profile.volume_gb,
                 "spot_hourly_cap_usd": profile.job_spot_hourly_cap,
                 "reserved_estimate_usd": round(
                     (profile.job_spot_hourly_cap + 0.10) * profile.ttl_hours, 2
@@ -1584,7 +1607,7 @@ class App:
         state_file = self.job_state_file(job_id)
         if state_file.exists():
             state = json.loads(state_file.read_text(encoding="utf-8"))
-            if state.get("cached") and state.get("result_path"):
+            if state.get("cached") and state.get("cache_verified") and state.get("result_path"):
                 return {
                     "job_id": job_id, "state": "completed", "cached": True,
                     "result_path": state["result_path"], "deduplicated": True,
@@ -1594,7 +1617,7 @@ class App:
         except (NixAwsError, subprocess.CalledProcessError, json.JSONDecodeError):
             return None
         marker_state = marker.get("state")
-        if marker_state == "completed" and marker.get("result_path"):
+        if marker_state == "completed" and marker.get("cache_verified") is True and marker.get("result_path"):
             return {
                 "job_id": job_id, "state": "completed", "cached": True,
                 "result_path": marker["result_path"], "deduplicated": True,
@@ -1610,6 +1633,7 @@ class App:
             "job_id": job_id, "system": system, "profile": profile_name,
             "installable": installable, "result_path": out_path,
             "state": "completed", "cached": True,
+            "cache_verified": True,
             "status_parameter": f"/{self.project}/jobs/{job_id}/status",
         }
         state_file = self.job_state_file(job_id)
@@ -1636,6 +1660,7 @@ class App:
         config: dict[str, Any],
         out_path: str,
         drv_path: str,
+        spot_disk: dict[str, int] | None = None,
     ) -> str:
         workload = self.job_workload(profile_name)
         state_machine_arn = config.get("build_state_machine_arn")
@@ -1654,6 +1679,8 @@ class App:
             "workload": workload,
             "execution_policy": "aws-spot", "trust_domain": "local-operator",
         }
+        if spot_disk is not None:
+            job_input["spot_disk"] = spot_disk
         execution = self.aws_json(
             "stepfunctions", "start-execution",
             "--state-machine-arn", str(state_machine_arn),
@@ -1713,11 +1740,12 @@ class App:
         )
 
     def job_start(
-        self, installable: str, system: str, profile_name: str, allow_budget_override: bool
+        self, installable: str, system: str, profile_name: str, allow_budget_override: bool,
+        *, spot_disk: dict[str, int] | None = None,
     ) -> str:
         """Submit to the cloud orchestrator and disconnect (agent-oriented path)."""
         return self._job_submit(
-            installable, system, profile_name, allow_budget_override, orchestrated=True
+            installable, system, profile_name, allow_budget_override, orchestrated=True, spot_disk=spot_disk
         )
 
     def job_start_public_git(self, installable: str, plan_file: pathlib.Path, profile: str) -> str:
@@ -1751,6 +1779,10 @@ class App:
             "max_attempts": policy.get("public_git_max_attempts", 2),
             "profile": profile, "workload": workload, "worker_plan": worker_plan,
         }
+        if policy.get("public_git_review_seconds") is not None:
+            request["review_seconds"] = policy["public_git_review_seconds"]
+        if policy.get("public_git_resources") is not None:
+            request["resources"] = policy["public_git_resources"]
         response = self.aws_json(
             "stepfunctions", "start-execution", "--state-machine-arn", config["build_state_machine_arn"],
             "--name", f"{job_id}-{uuid.uuid4().hex[:8]}", "--input", json.dumps(request, separators=(",", ":")),
@@ -1770,12 +1802,13 @@ class App:
         allow_budget_override: bool,
         *,
         orchestrated: bool,
+        spot_disk: dict[str, int] | None = None,
     ) -> str:
         job_id, _drv_path, out_path = self.resolve_target(installable)
         self.require_operator_identity()
         config = self.provisioner_config()
         cache_url = str(config["cache_url"])
-        if self.path_in_store(cache_url, out_path):
+        if self.verified_cache_closure(cache_url, out_path):
             return self.job_record_cached(job_id, system, profile_name, installable, out_path)
         if orchestrated:
             legacy = self.job_existing(job_id)
@@ -1783,14 +1816,21 @@ class App:
                 raise NixAwsError(f"Unscoped job {job_id} is still active. Check its status before resubmitting.")
             identity = [job_id, system, profile_name, self.job_workload(profile_name),
                         "aws-spot", "local-operator"]
+            if spot_disk is not None:
+                identity.append(spot_disk)
             job_id = "op-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:40]
         existing = self.job_existing(job_id)
+        if existing is not None and existing.get("state") == "completed":
+            # The fresh closure verification above already failed. Never let a
+            # stale local/SSM success marker turn that into a cache hit.
+            existing = None
         if existing is not None:
             print(json.dumps(existing, indent=2))
             return job_id
         if orchestrated:
             return self.job_start_orchestrated(
-                job_id, installable, system, profile_name, config, out_path, _drv_path
+                job_id, installable, system, profile_name, config, out_path, _drv_path,
+                **({"spot_disk": spot_disk} if spot_disk is not None else {}),
             )
         lock_table = str(config["build_lock_table"])
         profile = PROFILES[(system, profile_name)]
@@ -1909,10 +1949,25 @@ class App:
             if status == "SUCCEEDED" and shared.get("state") == "published":
                 return {"job_id": job_id, "state": "completed", "result_path": shared["store_path"],
                         "attempt": shared["attempt"], "cached": shared["attempt"] == 0}
+            detail = {}
+            try:
+                history = self.aws_json(
+                    "stepfunctions", "get-execution-history", "--execution-arn", state["execution_arn"],
+                    "--reverse-order", "--max-items", "30",
+                )
+                for event in history.get("events", []):
+                    output = event.get("lambdaFunctionSucceededEventDetails", {}).get("output")
+                    if output:
+                        candidate = json.loads(output)
+                        if isinstance(candidate, dict) and isinstance(candidate.get("detail"), dict):
+                            detail = candidate["detail"]
+                            break
+            except (NixAwsError, subprocess.CalledProcessError, ValueError):
+                pass
             return {"job_id": job_id, "state": "running" if status == "RUNNING" else "failed",
                     "execution_status": status, "execution_arn": state["execution_arn"],
-                    "error": execution.get("error")}
-        if state.get("cached") and state.get("result_path"):
+                    "error": execution.get("error"), **({"worker": detail} if detail else {})}
+        if state.get("cached") and state.get("cache_verified") and state.get("result_path"):
             return {
                 "job_id": job_id, "state": "completed", "cached": True,
                 "result_path": state["result_path"],
@@ -1925,6 +1980,31 @@ class App:
             and marker.get("state") not in ("completed", "failed")
         ):
             status = self.execution_status(state["execution_arn"])
+            if status == "SUCCEEDED":
+                try:
+                    execution = self.aws_json(
+                        "stepfunctions", "describe-execution",
+                        "--execution-arn", state["execution_arn"],
+                    )
+                    payload = json.loads(execution.get("output") or "{}")
+                except (NixAwsError, subprocess.CalledProcessError, ValueError):
+                    payload = {}
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("state") == "completed"
+                    and payload.get("cache_verified") is True
+                    and payload.get("result_path")
+                ):
+                    return {
+                        "job_id": job_id,
+                        "state": "completed",
+                        "cached": bool(
+                            payload.get("cached")
+                            or payload.get("deduplicated_state") == "completed"
+                        ),
+                        "cache_verified": True,
+                        "result_path": payload["result_path"],
+                    }
             if status in ("FAILED", "TIMED_OUT", "ABORTED"):
                 result["state"] = "failed"
                 result["error"] = {
@@ -2010,6 +2090,10 @@ def parser() -> argparse.ArgumentParser:
     plan_cmd = commands.add_parser(
         "plan", help="estimate cache coverage, build time and remote cost before building"
     )
+    sizing = plan_cmd.add_mutually_exclusive_group()
+    sizing.add_argument("--result-store-path", help="measure the exact output closure if already available")
+    sizing.add_argument("--result-reference", help="estimate result capacity from an existing related closure")
+    plan_cmd.add_argument("--result-store", default="local", help="store to query for result size metadata")
     plan_cmd.add_argument("installable")
     plan_cmd.add_argument("nix_args", nargs=argparse.REMAINDER)
     plan_cmd.add_argument(
@@ -2036,6 +2120,7 @@ def parser() -> argparse.ArgumentParser:
     legacy_build = worker_commands.add_parser("build-contained", help="run a pinned offline job in a v1 container")
     legacy_build.add_argument("--request", required=True, type=pathlib.Path)
     legacy_build.add_argument("--lease-file", type=pathlib.Path)
+    legacy_build.add_argument("--outcome-file", type=pathlib.Path, help="write the supervisor's terminal status")
     legacy_build.add_argument("--worker-plan", type=pathlib.Path)
     legacy_build.add_argument("--closure-inputs", type=pathlib.Path)
     legacy_build.add_argument("--https-proxy", type=pathlib.Path,
@@ -2055,6 +2140,10 @@ def parser() -> argparse.ArgumentParser:
     prepare_offline.add_argument("--cache")
     prepare_offline.add_argument("--cache-public-key", type=pathlib.Path)
     inspect_offline = worker_commands.add_parser("inspect-offline", help="measure the input set against pilot limits")
+    size_result = worker_commands.add_parser("size-result", help="size a realized or comparable closure without building")
+    size_result.add_argument("store_path")
+    size_result.add_argument("--store", default="local")
+    size_result.add_argument("--reference", action="store_true", help="treat metadata as an estimate for a related build")
     inspect_offline.add_argument("--repository", required=True, type=pathlib.Path)
     inspect_offline.add_argument("--commit", required=True)
     inspect_offline.add_argument("--attribute", required=True)
@@ -2079,6 +2168,8 @@ def parser() -> argparse.ArgumentParser:
     contained_lease.add_argument("--control", required=True, type=pathlib.Path)
     contained_lease.add_argument("--nar", required=True, type=pathlib.Path)
     contained_lease.add_argument("--wait", required=True, type=float)
+    contained_lease.add_argument("--console", type=pathlib.Path, help="read the guest's bounded progress log")
+    contained_lease.add_argument("--capacity", type=pathlib.Path, help="operator-verified worker profile")
     lease_source = contained_lease.add_mutually_exclusive_group()
     lease_source.add_argument("--worker-plan", type=pathlib.Path)
     lease_source.add_argument("--public-git", action="store_true", help="accept a public Git plan from the lease")
@@ -2110,6 +2201,8 @@ def parser() -> argparse.ArgumentParser:
     job_start.add_argument("--allow-budget-override", action="store_true")
     job_start.add_argument("--public-git-plan", type=pathlib.Path,
                            help="submit an evaluator-pinned public Git target to the shared worker route only")
+    job_start.add_argument("--spot-disk", type=pathlib.Path,
+                           help="approved JSON workspace_gib, result_gib and max_ebs_gib for EC2")
     job_status = job_commands.add_parser("status")
     job_status.add_argument("job_id")
     job_cancel = job_commands.add_parser("cancel", help="request a leased shared job to stop and release its worker")
@@ -2180,6 +2273,11 @@ def run(args: argparse.Namespace) -> int:
                                         args.bucket, args.account, args.aws_region)
             print(json.dumps({"approval_key": key}))
             return 0
+        if args.worker_command == "size-result":
+            from .worker_bundle import size_result
+
+            print(json.dumps(size_result(args.store_path, args.store, reference=args.reference), indent=2))
+            return 0
         if args.worker_command == "inspect-offline":
             from .worker_bundle import inspect_offline_inputs
 
@@ -2211,7 +2309,9 @@ def run(args: argparse.Namespace) -> int:
             client = WorkerClient.from_endpoint(credential["endpoint"], credential["host"], credential["token"])
             plan = json.loads(args.worker_plan.read_text()) if args.worker_plan else None
             result = run_contained_lease(client, args.job, args.control, args.nar,
-                                         wait_seconds=args.wait, worker_plan=plan, public_git=args.public_git)
+                                         wait_seconds=args.wait, worker_plan=plan, public_git=args.public_git,
+                                         console=args.console,
+                                         capacity=json.loads(args.capacity.read_text()) if args.capacity else None)
             print(json.dumps(result, indent=2))
             return 0 if result["state"] == "staged" else 1
         if args.worker_command == "enroll":
@@ -2256,6 +2356,7 @@ def run(args: argparse.Namespace) -> int:
                 lease_file=args.lease_file, compiler_cache_policy=compiler_cache_policy, https_proxy=args.https_proxy,
                 disk_bytes=request.get("guest_disk_bytes"),
                 console_log=pathlib.Path(request["console_log"]) if "console_log" in request else None,
+                outcome_file=args.outcome_file,
             )
             print(json.dumps(report, indent=2))
             return 0
@@ -2337,6 +2438,12 @@ def run(args: argparse.Namespace) -> int:
         return 0
     if args.command == "plan":
         result = app.plan(args.installable, args.system, args.profile, args.nix_args)
+        if result_path := args.result_store_path or args.result_reference:
+            from .worker_bundle import size_result
+
+            result["result_capacity"] = size_result(result_path, args.result_store, reference=bool(args.result_reference))
+        else:
+            result["result_capacity"] = {"source": "unknown", "note": "No realized or comparable closure was supplied"}
         print(json.dumps(result, indent=2))
         return 0
     if args.command == "job":
@@ -2345,11 +2452,21 @@ def run(args: argparse.Namespace) -> int:
             return 0
         if args.job_command == "start":
             if args.public_git_plan is not None:
-                if args.system != "x86_64-linux" or args.allow_budget_override:
+                if args.system != "x86_64-linux" or args.allow_budget_override or args.spot_disk:
                     raise NixAwsError("Public Git shared jobs require x86_64 and have no EC2 fallback")
                 app.job_start_public_git(args.installable, args.public_git_plan, args.profile)
             else:
-                app.job_start(args.installable, args.system, args.profile, args.allow_budget_override)
+                options = {}
+                if args.spot_disk:
+                    sizing = json.loads(args.spot_disk.read_text())
+                    if (not isinstance(sizing, dict) or set(sizing) != {"workspace_gib", "result_gib", "max_ebs_gib"}
+                            or any(type(value) is not int or not 1 <= value <= 1024 for value in sizing.values())):
+                        raise NixAwsError("Invalid EC2 disk envelope")
+                    demand = sizing["workspace_gib"] + 2 * sizing["result_gib"] + 16
+                    if max(demand, PROFILES[(args.system, args.profile)].volume_gb) > sizing["max_ebs_gib"]:
+                        raise NixAwsError("EC2 disk demand exceeds the approved maximum")
+                    options["spot_disk"] = sizing
+                app.job_start(args.installable, args.system, args.profile, args.allow_budget_override, **options)
             return 0
         if args.job_command == "status":
             print(json.dumps(app.job_status(args.job_id), indent=2))

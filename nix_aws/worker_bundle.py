@@ -19,8 +19,41 @@ MAX_INPUT_PATHS = 4096
 SHARED_INPUT_BYTES = 512 * 1024**2
 GIT_PROTOCOL = "public-git-v1"
 PUBLIC_REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
-PUBLIC_RESULT_LIMIT = 2 * 1024**3
-PUBLIC_GIT_TTL_LIMIT = 12 * 3600
+PUBLIC_RESULT_LIMIT = 4 * 1024**3
+PUBLIC_GIT_TTL_LIMIT = 24 * 3600
+
+
+def size_result(store_path: str, store: str, *, reference: bool = False) -> dict:
+    """Measure an existing closure without realizing outputs or substituting paths."""
+    if not STORE_PATH.fullmatch(store_path) or store_path.endswith(".drv"):
+        raise ValueError("A realized output store path is required")
+    command = ["nix", "--extra-experimental-features", "nix-command", "path-info",
+               "--store", store, "--json", "--recursive", store_path]
+    try:
+        query = subprocess.run(command, capture_output=True, text=True, timeout=180, check=False)
+    except subprocess.TimeoutExpired:
+        query = None
+    if query is None or query.returncode:
+        return {"source": "unknown", "store_path": store_path,
+                "publisher_limit_bytes": PUBLIC_RESULT_LIMIT,
+                "note": "The closure is absent or unreadable from the selected store"}
+    paths = json.loads(query.stdout)
+    if not isinstance(paths, dict) or store_path not in paths:
+        raise ValueError("Nix path-info did not return the requested closure")
+    nar_bytes = 0
+    for path, metadata in paths.items():
+        if not STORE_PATH.fullmatch(path) or type(metadata.get("narSize")) is not int or metadata["narSize"] < 1:
+            raise ValueError("Incomplete NAR size metadata")
+        nar_bytes += metadata["narSize"]
+    # Include framing and headroom. A similar build is only a capacity estimate.
+    margin = max(64 * 2**20, (nar_bytes + 3) // 4) if reference else 64 * 2**20
+    result_disk = ((nar_bytes + margin + 16 + 511) // 512) * 512
+    return {
+        "source": "comparable_closure" if reference else "measured_nar_metadata",
+        "store_path": store_path, "closure_paths": len(paths), "nar_bytes": nar_bytes,
+        "suggested_result_disk_bytes": result_disk, "result_exchange_host_bytes": 2 * result_disk,
+        "publisher_limit_bytes": PUBLIC_RESULT_LIMIT, "fits_current_publisher": result_disk <= PUBLIC_RESULT_LIMIT,
+    }
 
 
 def nix_lines(*args: str) -> list[str]:

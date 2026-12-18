@@ -19,9 +19,10 @@ exact submitted commit. A successful submission is an acknowledgement.
    `github_checks_key_secret_arn` in the deployment variables. Both values are
    required to enable this integration. The Actions runner and the EC2 worker
    receive no App private key.
-3. Deploy the reviewed infrastructure and rebuild both AMIs. The orchestrated
-   GitHub worker requires the `BuildJobProtocol=3` AMI tag. Coordinate the
-   rollout after active executions finish.
+3. Deploy the reviewed infrastructure and rebuild both AMIs. Deploy AMIs with
+   the `BuildJobProtocol=4` tag before enabling a disk envelope. Jobs without
+   a disk envelope can also use protocol 3. Coordinate the rollout after
+   active executions finish.
 4. Read `tofu -chdir=infra output -json github_job_submission`. For each repository,
    set `NIX_AWS_JOB_ROLE_ARN` to its `role_arn` and `NIX_AWS_JOB_SUBMIT_ARN`
    to its `function_arn` in the matching GitHub environment. Each role can invoke
@@ -208,8 +209,22 @@ route. It has no EC2 fallback. Use `job status`, `job consume` and
 `job cancel` with the CLI submission ID. Cancellation requests a lease stop.
 An assigned slot stays fenced until the worker confirms cleanup.
 
-The public Git route accepts a static x86_64 output and a closure export up to
-2 GiB. The worker's individual profile may impose a tighter limit. The
+For an enrolled public-Git worker with progress reporting, set
+`public_git_review_seconds` in the repository's closure policy. The first
+review checks fresh Ninja progress. The coordinator can continue the same
+attempt, keep observing when progress is uncertain, or request a drain on
+cancellation or the build deadline. Each adaptive submission allows one attempt.
+`public_git_ttl_seconds` caps the whole job. Adaptive jobs reserve the last
+30 minutes for delivery and cleanup. The worker's independent resource
+limits and renewable lease still apply. The CLI status and final GitHub
+Check surface the worker's structured reason when available.
+
+The public Git route accepts a static x86_64 output. Existing projects use a
+2 GiB result limit. An adaptive project can declare `public_git_resources`
+with `guest_cpus`, `guest_memory_mib`, `guest_disk_bytes` and
+`result_disk_bytes`. The latter includes the exchange header and can be up
+to 4 GiB with the updated guest, worker, coordinator and publisher. The
+worker advertises a profile that fits its host reserve before claiming. The
 publisher verifies the attempt, archive digest and result closure, then
 publishes NARs before their narinfo records. The signed cache check runs before
 queueing a new worker.
@@ -218,6 +233,28 @@ Preflight each configured substituter through the worker's HTTPS proxy.
 If a cache responds with a redirect, include its exact approved backend
 hostname in the proxy policy and verify a signed path through that route.
 Keep the cache endpoint and signing key in the Nix configuration.
+
+## Plan disk for build and delivery
+
+Use the exact realized output when available, or choose a related output with
+the same architecture, feature set, debug options and lock for a lower-confidence
+estimate. For example, before the installable argument in `nix-aws plan` set
+`--result-reference /nix/store/… --result-store https://cache.nixos.org`.
+`--result-store-path` measures the exact known output. `nix-aws worker size-result`
+can run the storage check by itself. It reports uncompressed closure size and
+the result disk estimate with headroom. Unknown closure size needs an
+operator-approved bounded policy or a worker route with a suitable transfer backend.
+
+For managed EC2 builds, configure `github_spot_disks` by repository or give
+`nix-aws job start --spot-disk sizing.json` the same three integer GiB fields.
+Use `workspace_gib` for peak build and inputs excluding the delivered closure,
+`result_gib` for closure and publication capacity, and `max_ebs_gib` for the
+approved EBS maximum. The orchestrator budgets at least the existing profile
+volume and adds space for two copies of the result and 16 GiB for the base
+image and reserve. A request outside the permitted size fails before the
+reservation. A provisioned protocol-4 worker checks the actual mounted file
+systems before starting Nix and measures the realized result before publication.
+The Spot price cap and approved build window are separate controls.
 
 The reusable workflow supports GitHub.com public flake repositories, trusted
 `workflow_dispatch` and `push` events, and single-result targets. Private source
@@ -246,6 +283,19 @@ lease independently.
 The heavy guest image can expand its root disk and mount a persistent compiler
 cache. Run `scripts/run-contained-public-git.sh` as a detached service with
 the exact job key and operator-provided host profile, image, cache and egress
-policies. The script keeps the guest console and broker log under the job key
+policies. Before triggering a job, run this check on the worker with the
+expression digest from the evaluator approval:
+
+```bash
+sudo bash /path/to/supervisor.sh --check-compiler-cache \
+  /path/to/runtime /path/to/worker-state "$expression_sha256"
+```
+
+The check uses the pinned runtime and the same cache policy and volume checks
+as the guest launcher. When rotating the image, approve its exact digest for
+the existing scope and rerun the check before submission. The supervisor
+rechecks after assignment before it starts the guest.
+
+The script keeps the guest console and broker log under the job key
 on the worker. Step Functions shows orchestration phases and GitHub Checks
 reports the terminal result.

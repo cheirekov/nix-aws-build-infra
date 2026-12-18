@@ -6,6 +6,7 @@ modules and load the orchestrator against them. No AWS calls are made.
 
 import datetime as dt
 import importlib.util
+import io
 import json
 import pathlib
 import sys
@@ -31,7 +32,9 @@ def orch(monkeypatch):
         "PROJECT_NAME": "proj",
         "AWS_REGION": "eu-central-1",
         "CACHE_URL": "https://cache.example.test",
+        "CACHE_VERIFIER_ARN": "arn:aws:lambda:eu-central-1:123:function:publisher",
         "JOBS_TABLE": "proj-jobs",
+        "BUDGET_TABLE": "proj-budget",
         "KMS_KEY_ID": "key-1",
         "INSTANCE_PROFILE": "proj-local-runner",
         "SECURITY_GROUP_ID": "sg-1",
@@ -44,23 +47,30 @@ def orch(monkeypatch):
     clients = {
         "ec2": mock.MagicMock(), "ssm": mock.MagicMock(),
         "sns": mock.MagicMock(), "dynamodb": mock.MagicMock(),
+        "lambda": mock.MagicMock(),
     }
     boto3_mod = types.ModuleType("boto3")
-    boto3_mod.client = mock.MagicMock(side_effect=lambda service, region_name=None: clients[service])
+    boto3_mod.client = mock.MagicMock(
+        side_effect=lambda service, region_name=None, **_kwargs: clients[service]
+    )
     ddb_resource = mock.MagicMock()
     ddb_client = clients["dynamodb"]
     ddb_resource.meta.client = ddb_client
     table = mock.MagicMock()
+    table.get_item.return_value = {}
     ddb_resource.Table.return_value = table
     boto3_mod.resource = mock.MagicMock(return_value=ddb_resource)
 
     botocore_mod = types.ModuleType("botocore")
+    config_mod = types.ModuleType("botocore.config")
+    config_mod.Config = lambda **kwargs: kwargs
     exceptions_mod = types.ModuleType("botocore.exceptions")
     exceptions_mod.ClientError = FakeClientError
     exceptions_mod.BotoCoreError = type("FakeBotoCoreError", (Exception,), {})
     botocore_mod.exceptions = exceptions_mod
     monkeypatch.setitem(sys.modules, "boto3", boto3_mod)
     monkeypatch.setitem(sys.modules, "botocore", botocore_mod)
+    monkeypatch.setitem(sys.modules, "botocore.config", config_mod)
     monkeypatch.setitem(sys.modules, "botocore.exceptions", exceptions_mod)
 
     spec = importlib.util.spec_from_file_location("orchestrator_under_test", ORCHESTRATOR_PATH)
@@ -68,6 +78,9 @@ def orch(monkeypatch):
     spec.loader.exec_module(mod)
     mod.ddb = ddb_client
     mod.table = table
+    mod.lambda_client = clients["lambda"]
+    mod.verify_result_closure_impl = mod.verify_result_closure
+    mod.verify_result_closure = lambda _path: True
     mod._now = lambda: 10_000
     return mod, clients, ddb_client, table
 
@@ -148,39 +161,131 @@ def _response(status):
 
 def test_check_cache_hit(orch, monkeypatch):
     mod = orch[0]
-    monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, **k: _response(200))
+    monkeypatch.setattr(mod, "verify_result_closure", lambda path: path == "/nix/store/out123-x")
     result = mod.check_cache(_job())
     assert result["cached"] is True
+    assert result["cache_verified"] is True
     assert result["state"] == "completed"
     assert result["result_path"] == "/nix/store/out123-x"
 
 
 def test_check_cache_miss(orch, monkeypatch):
     mod = orch[0]
-
-    def raise_404(*_a, **_k):
-        raise mod.urllib.error.HTTPError("url", 404, "Not Found", {}, None)
-
-    monkeypatch.setattr(mod.urllib.request, "urlopen", raise_404)
+    monkeypatch.setattr(mod, "verify_result_closure", lambda _path: False)
     result = mod.check_cache(_job())
     assert result["cached"] is False
 
 
+def test_check_cache_requires_the_trusted_verifier(orch, monkeypatch):
+    mod = orch[0]
+    monkeypatch.setattr(mod, "verify_result_closure", lambda _path: False)
+    result = mod.check_cache(_job())
+    assert result["cached"] is False
+    assert "cache_verified" not in result
+
+
+def test_verifier_errors_and_function_errors_are_not_cache_hits(orch):
+    mod, clients, _ddb, _table = orch
+    clients["lambda"].invoke.side_effect = FakeClientError({"Error": {"Code": "AccessDenied"}})
+    assert mod.verify_result_closure_impl("/nix/store/out123-x") is False
+
+    clients["lambda"].invoke.side_effect = None
+    clients["lambda"].invoke.return_value = {
+        "FunctionError": "Unhandled",
+        "Payload": io.BytesIO(b'{"errorMessage":"boom"}'),
+    }
+    assert mod.verify_result_closure_impl("/nix/store/out123-x") is False
+
+    clients["lambda"].invoke.return_value = {
+        "Payload": io.BytesIO(b'{"state":"published","store_path":"/nix/store/out123-x"}'),
+    }
+    assert mod.verify_result_closure_impl("/nix/store/out123-x") is True
+
+
+def test_budget_opening_imports_legacy_spend_once(orch):
+    mod, _clients, ddb, _table = orch
+    ddb.get_item.return_value = {}
+    ddb.get_paginator.return_value.paginate.return_value = [{
+        "Items": [
+            {"cost_usd": {"N": "20.25"}},
+            {"cost_usd": {"S": "1.75"}},
+            {"cost_usd": {"N": "not-a-number"}},
+        ],
+    }]
+    assert mod._budget_snapshot("2026-12") == (22_000_000, 0, False)
+    scan = ddb.get_paginator.return_value.paginate.call_args.kwargs
+    assert scan["TableName"] == "proj-jobs"
+    assert "attribute_not_exists(budget_month)" in scan["FilterExpression"]
+
+    ddb.get_item.return_value = {"Item": {"month": {"S": "2026-12"}}}
+    assert mod._budget_snapshot("2026-12") == (0, 0, True)
+
+
+def test_first_reservation_includes_legacy_spend(orch, monkeypatch):
+    mod, _clients, ddb, _table = orch
+    monkeypatch.setattr(mod, "_budget_snapshot", lambda _month: (24_000_000, 0, False))
+    result = mod.reserve(_job())
+    assert result["reserved"] is False
+    assert result["state"] == "failed"
+    ddb.transact_write_items.assert_not_called()
+
+    monkeypatch.setattr(mod, "_budget_snapshot", lambda _month: (20_000_000, 0, False))
+    result = mod.reserve(_job())
+    assert result["reserved"] is True
+    update = ddb.transact_write_items.call_args.kwargs["TransactItems"][1]["Update"]
+    assert update["ConditionExpression"] == "attribute_not_exists(#month)"
+    assert update["ExpressionAttributeValues"][":opening"] == {"N": "20000000"}
+
+
+def test_budget_ledger_iam_allows_transactions(orch):
+    mod = orch[0]
+    definition = (pathlib.Path(mod.__file__).parent.parent / "jobs.tf").read_text()
+    policy = definition.split('sid = "CoordinateJobs"', 1)[1].split("dynamic", 1)[0]
+    assert all(f'"dynamodb:{action}Item"' in policy for action in ("Put", "Update", "Get"))
+    assert "aws_dynamodb_table.budget.arn" in policy
+
+
 def test_reserve_new_job(orch, monkeypatch):
     mod, _clients, ddb, _table = orch
-    monkeypatch.setattr(mod, "_monthly_cost", lambda: 0.0)
-    ddb.put_item.return_value = {}
+    ddb.transact_write_items.return_value = {}
     result = mod.reserve(_job())
     assert result["reserved"] is True
     assert result["deduplicated"] is False
     assert result["attempts"] == 0
-    assert ddb.put_item.call_args.kwargs["ConditionExpression"]
+    items = ddb.transact_write_items.call_args.kwargs["TransactItems"]
+    assert len(items) == 2
+    assert items[0]["Put"]["Item"]["job_id"] == {"S": "abc123"}
+    assert items[1]["Update"]["TableName"] == "proj-budget"
+    assert result["budget_reserved_micros"] > 0
+
+
+def test_spot_disk_is_bounded_before_cost_reservation_and_provision(orch, monkeypatch):
+    mod, clients, ddb, _table = orch
+    disk = {"workspace_gib": 180, "result_gib": 24, "max_ebs_gib": 200}
+    refused = mod.reserve(_job() | {"spot_disk": disk})
+    assert refused["error"]["kind"] == "resource_mismatch"
+    assert "244 GiB" in refused["error"]["message"]
+    ddb.transact_write_items.assert_not_called()
+    clients["ec2"].create_fleet.assert_not_called()
+
+    job = mod.reserve(_job() | {"spot_disk": disk | {"max_ebs_gib": 250}})
+    assert job["volume_gib"] == 244
+    item = ddb.transact_write_items.call_args.kwargs["TransactItems"][0]["Put"]["Item"]
+    assert float(item["cost_usd"]["N"]) > 4 * (0.35 + 0.10)
+    _mock_provision(orch)
+    clients["ec2"].create_fleet.return_value = {
+        "FleetId": "fleet-1", "Instances": [{"InstanceIds": ["i-1"]}],
+    }
+    assert mod.provision(mod.prepare_attempt(job))["state"] == "building"
+    assert clients["ec2"].describe_images.call_args.kwargs["Filters"][0]["Values"] == ["4"]
+    launch = clients["ec2"].create_launch_template.call_args.kwargs["LaunchTemplateData"]
+    assert launch["BlockDeviceMappings"][0]["Ebs"]["VolumeSize"] == 244
+    assert _worker_config(clients["ssm"])["required_free_gib"] == 228
 
 
 def test_reserve_dedup_active(orch, monkeypatch):
     mod, _clients, ddb, table = orch
-    monkeypatch.setattr(mod, "_monthly_cost", lambda: 0.0)
-    ddb.put_item.side_effect = FakeClientError({"Error": {"Code": "ConditionalCheckFailedException"}})
+    ddb.transact_write_items.side_effect = FakeClientError({"Error": {"Code": "TransactionCanceledException"}})
     table.get_item.return_value = {"Item": {"state": "building", "result_path": ""}}
     result = mod.reserve(_job())
     assert result["reserved"] is False
@@ -189,20 +294,108 @@ def test_reserve_dedup_active(orch, monkeypatch):
 
 
 def test_reserve_budget_ceiling(orch, monkeypatch):
-    mod = orch[0]
-    monkeypatch.setattr(mod, "_monthly_cost", lambda: 1000.0)
+    mod, _clients, ddb, _table = orch
+    monkeypatch.setattr(mod, "_budget_snapshot", lambda _month: (19_000_000, 5_000_000, True))
     result = mod.reserve(_job())
     assert result["reserved"] is False
     assert result["state"] == "failed"
     assert result["error"]["kind"] == "infra"
+    ddb.transact_write_items.assert_not_called()
+
+
+def test_reserve_retries_against_changed_budget_snapshot(orch, monkeypatch):
+    mod, _clients, ddb, _table = orch
+    snapshots = iter([(19_000_000, 3_000_000, True), (19_000_000, 5_000_000, True)])
+    monkeypatch.setattr(mod, "_budget_snapshot", lambda _month: next(snapshots))
+    ddb.transact_write_items.side_effect = FakeClientError({
+        "Error": {"Code": "TransactionCanceledException"},
+        "CancellationReasons": [{"Code": "None"}, {"Code": "ConditionalCheckFailed"}],
+    })
+    with pytest.raises(FakeClientError):
+        mod.reserve(_job())
+    update = ddb.transact_write_items.call_args.kwargs["TransactItems"][1]["Update"]
+    assert update["ConditionExpression"] == "spent_micros = :opening AND reserved_micros = :held"
+    assert update["ExpressionAttributeValues"][":held"] == {"N": "3000000"}
+    assert mod.reserve(_job())["reserved"] is False
+    ddb.transact_write_items.assert_called_once()
+
+
+def test_reserve_budget_transaction_refusal_creates_no_job(orch, monkeypatch):
+    mod, _clients, ddb, _table = orch
+    ddb.transact_write_items.side_effect = FakeClientError({"Error": {"Code": "TransactionCanceledException"}})
+    monkeypatch.setattr(mod, "_budget_admission", lambda projected: (_ for _ in ()).throw(mod.BudgetExceeded()))
+    result = mod.reserve(_job())
+    assert result["reserved"] is False
+    assert result["state"] == "failed"
+    assert "budget_reserved_micros" not in result
+    ddb.transact_write_items.assert_not_called()
+
+
+def test_dedup_active_is_not_success(orch):
+    mod, _clients, ddb, _table = orch
+    ddb.transact_write_items.side_effect = FakeClientError({"Error": {"Code": "TransactionCanceledException"}})
+    _table.get_item.return_value = {"Item": {"state": "building", "result_path": "", "execution_id": "other"}}
+    result = mod.reserve(_job())
+    assert result["deduplicated"] is True
+    assert result["deduplicated_state"] == "building"
+    assert result["state"] == "building"
+    definition = (pathlib.Path(__file__).resolve().parents[2] / "infra" / "jobs.tf").read_text()
+    assert 'Variable = "$.deduplicated_state", StringEquals = "completed", Next = "DuplicateSucceeded"' in definition
+    assert 'Variable = "$.deduplicated_state", StringEquals = "failed", Next = "DuplicateFailed"' in definition
+    assert "Default = \"DuplicateActive\"" in definition
+
+
+def test_dedup_completed_rechecks_the_signed_closure(orch, monkeypatch):
+    mod, _clients, ddb, _table = orch
+    ddb.transact_write_items.side_effect = FakeClientError({"Error": {"Code": "TransactionCanceledException"}})
+    _table.get_item.return_value = {"Item": {
+        "state": "completed", "result_path": "/nix/store/out123-x",
+        "cache_verified": True, "execution_id": "other", "cleanup_pending": "pending",
+    }}
+    monkeypatch.setattr(mod, "verify_result_closure", lambda _path: False)
+    result = mod.reserve(_job())
+    assert result["deduplicated_state"] == "failed"
+    assert result["state"] == "failed"
+    assert result["cache_verified"] is False
+
+    monkeypatch.setattr(mod, "verify_result_closure", lambda path: path == "/nix/store/out123-x")
+    result = mod.reserve(_job())
+    assert result["deduplicated_state"] == "completed"
+    assert result["state"] == "completed"
+    assert result["cache_verified"] is True
 
 
 def test_reserve_replay_does_not_double_count_budget(orch, monkeypatch):
     mod, _clients, ddb, table = orch
     table.get_item.return_value = {"Item": {"execution_id": "execution-1", "build_deadline": 14_000}}
-    monkeypatch.setattr(mod, "_monthly_cost", lambda: pytest.fail("reservation already exists"))
     assert mod.reserve(_job())["build_deadline"] == 14_000
-    ddb.put_item.assert_not_called()
+    ddb.transact_write_items.assert_not_called()
+
+
+def test_terminal_replay_does_not_start_another_build(orch, monkeypatch):
+    mod, _clients, ddb, table = orch
+    table.get_item.return_value = {"Item": {
+        "execution_id": "execution-1", "state": "failed", "build_deadline": 14_000,
+        "budget_month": "2026-12", "budget_reserved_micros": {"N": "1000000"},
+    }}
+    result = mod.reserve(_job())
+    assert result["state"] == "failed"
+    assert result["reserved"] is False
+    assert result["deduplicated"] is True
+    assert result["deduplicated_state"] == "failed"
+    ddb.transact_write_items.assert_not_called()
+
+    monkeypatch.setattr(mod, "CACHE_VERIFIER_ARN", "")
+    table.get_item.return_value = {"Item": {
+        "execution_id": "execution-1", "state": "completed", "build_deadline": 14_000,
+        "result_path": "/nix/store/out123-x", "cache_verified": True,
+        "budget_month": "2026-12", "budget_reserved_micros": {"N": "1000000"},
+    }}
+    result = mod.reserve(_job())
+    assert result["state"] == "completed"
+    assert result["deduplicated_state"] == "completed"
+    assert result["cache_verified"] is True
+    ddb.transact_write_items.assert_not_called()
 
 
 def test_provision_launches_worker(orch):
@@ -254,7 +447,7 @@ def test_spot_capacity_retry_cleans_up_and_keeps_build_profile(orch, error_as_ex
     assert job["error"]["kind"] == "spot_capacity"
     assert job["attempts"] == 1
     mod._now = lambda: 10_012
-    assert mod.cleanup(job).get("worker_seconds", 0) == 0
+    assert mod.cleanup(job).get("worker_seconds") is None
     if not error_as_exception:
         ec2.delete_fleets.assert_called_once_with(FleetIds=["fleet-empty"], TerminateInstances=True)
     ec2.delete_launch_template.assert_called_once_with(LaunchTemplateId="lt-1")
@@ -456,7 +649,8 @@ def test_check_status_timeout(orch):
 def test_finalize_completed_notifies(orch, monkeypatch):
     mod, clients, ddb, _table = orch
     monkeypatch.setattr(mod, "NOTIFY_TOPIC_ARN", "arn:topic")
-    result = mod.finalize(_job(build_state="completed", started_at=1, result_path="/nix/store/out123-x"))
+    result = mod.finalize(_job(build_state="completed", started_at=1, result_path="/nix/store/out123-x",
+                               result_cache_verified=True))
     assert result["state"] == "completed"
     clients["sns"].publish.assert_called_once()
     ddb.update_item.assert_called_once()
@@ -478,7 +672,7 @@ def test_cleanup_terminates_and_deletes(orch):
 
 def test_handler_dispatches_action(orch, monkeypatch):
     mod = orch[0]
-    monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, **k: _response(200))
+    monkeypatch.setattr(mod, "verify_result_closure", lambda _path: True)
     result = mod.handler({"action": "check_cache", "job": _job()}, None)
     assert result["cached"] is True
 
@@ -524,10 +718,88 @@ def test_finalize_writes_status_marker(orch, monkeypatch):
 def test_finalize_stores_cost_as_number(orch, monkeypatch):
     mod, _clients, ddb, _table = orch
     monkeypatch.setattr(mod, "NOTIFY_TOPIC_ARN", "")
-    mod.finalize(_job(build_state="completed", started_at=1, result_path="/nix/store/out123-x"))
+    ddb.get_item.return_value = {}
+    mod.finalize(_job(build_state="completed", started_at=1, result_path="/nix/store/out123-x",
+                      result_cache_verified=True, budget_month="2026-12",
+                      budget_reserved_micros=1_000_000, execution_id="execution-1"))
     cost_cell = ddb.update_item.call_args.kwargs["ExpressionAttributeValues"][":cost_usd"]
     assert "N" in cost_cell
     assert "S" not in cost_cell
+    items = ddb.transact_write_items.call_args.kwargs["TransactItems"]
+    assert items[0]["Update"]["TableName"] == "proj-budget"
+    assert items[1]["Update"]["TableName"] == "proj-jobs"
+    assert set(items[0]["Update"]["ExpressionAttributeValues"]) == {":reserved", ":spent"}
+
+
+def test_finalize_does_not_settle_budget_twice(orch, monkeypatch):
+    mod, _clients, ddb, _table = orch
+    monkeypatch.setattr(mod, "NOTIFY_TOPIC_ARN", "")
+    ddb.get_item.return_value = {"Item": {
+        "budget_released_micros": {"N": "1000000"},
+        "budget_settled_cost_micros": {"N": "500000"},
+    }}
+    result = mod.finalize(_job(
+        build_state="completed", result_path="/nix/store/out123-x", result_cache_verified=True,
+        budget_month="2026-12", budget_reserved_micros=1_000_000, execution_id="execution-1",
+    ))
+    assert result["state"] == "completed"
+    assert result["budget_released_micros"] == 1_000_000
+    assert result["budget_settlement_pending"] is False
+    ddb.transact_write_items.assert_not_called()
+
+
+def test_finalize_concurrent_settlement_preserves_committed_cost(orch, monkeypatch):
+    mod, _clients, ddb, _table = orch
+    monkeypatch.setattr(mod, "NOTIFY_TOPIC_ARN", "")
+    ddb.get_item.side_effect = [{}, {"Item": {
+        "budget_released_micros": {"N": "1000000"},
+        "budget_settled_cost_micros": {"N": "500000"},
+    }}]
+    ddb.transact_write_items.side_effect = FakeClientError({
+        "Error": {"Code": "TransactionCanceledException"},
+    })
+    result = mod.finalize(_job(
+        build_state="completed", result_path="/nix/store/out123-x",
+        budget_month="2026-12", budget_reserved_micros=1_000_000,
+    ))
+    assert result["cost_usd"] == 0.5
+    fields = ddb.update_item.call_args.kwargs["ExpressionAttributeValues"]
+    assert ":budget_released_micros" not in fields
+    assert fields[":cache_verified"] == {"BOOL": True}
+    assert fields[":budget_settlement_pending"] == {"BOOL": False}
+
+
+def test_finalize_cache_failure_still_releases_budget(orch, monkeypatch):
+    mod, _clients, ddb, _table = orch
+    monkeypatch.setattr(mod, "NOTIFY_TOPIC_ARN", "")
+    monkeypatch.setattr(mod, "verify_result_closure", lambda _path: False)
+    ddb.get_item.return_value = {}
+    result = mod.finalize(_job(
+        build_state="completed", result_path="/nix/store/out123-x",
+        budget_month="2026-12", budget_reserved_micros=1_000_000, execution_id="execution-1",
+    ))
+    assert result["state"] == "failed"
+    assert result["cache_verified"] is False
+    assert result["error"]["kind"] == "cache"
+    assert result["budget_settlement_pending"] is False
+    ddb.transact_write_items.assert_called_once()
+
+
+def test_worker_verified_closure_is_enough_without_a_separate_verifier(orch, monkeypatch):
+    mod, _clients, _ddb, _table = orch
+    monkeypatch.setattr(mod, "CACHE_VERIFIER_ARN", "")
+    assert mod.verify_result_closure_impl("/nix/store/out123-x") is False
+    result = mod.finalize(_job(
+        build_state="completed", result_path="/nix/store/out123-x", result_cache_verified=True,
+    ))
+    assert result["state"] == "completed"
+    assert result["cache_verified"] is True
+
+    result = mod.finalize(_job(
+        build_state="completed", result_path="/nix/store/out123-x", result_cache_verified=False,
+    ))
+    assert result["state"] == "failed"
+    assert result["cache_verified"] is False
 
 
 def test_provision_sets_build_deadline_not_ttl(orch):
@@ -756,7 +1028,7 @@ def test_github_build_requires_verification_capable_ami(orch):
     )
     mod.provision(mod.prepare_attempt(job))
     args = clients["ec2"].describe_images.call_args.kwargs
-    assert args["Filters"] == [{"Name": "tag:BuildJobProtocol", "Values": ["3"]}]
+    assert args["Filters"] == [{"Name": "tag:BuildJobProtocol", "Values": ["4"]}]
     config = _worker_config(clients["ssm"])
     assert config["commit"] == "a" * 40
     assert config["verification"] == "scripts/verify.sh"

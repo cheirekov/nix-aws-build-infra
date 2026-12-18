@@ -138,7 +138,11 @@ run "publisher_records_verified_result_before_success" {
     condition = (
       aws_lambda_function.shared_worker_publisher[0].package_type == "Image" &&
       one([for choice in local.shared_worker_states.SharedStatusChoice.Choices : choice.Next if choice.StringEquals == "staged"]) == "SharedCandidate" &&
-      local.shared_publication_states.SharedCandidate.Next == "SharedPublish" &&
+      local.shared_publication_states.SharedCandidate.Next == "SharedPublicationWindow" &&
+      local.shared_publication_states.SharedPublicationWindow.Choices[0].Next == "SharedPublish" &&
+      local.shared_publication_states.SharedPublicationWindow.Choices[1].Next == "SharedAdaptivePublish" &&
+      local.shared_publication_states.SharedPublicationWindow.Default == "SharedDeliveryWindowExpired" &&
+      local.shared_publication_states.SharedAdaptivePublish.Next == "SharedRecordPublication" &&
       local.shared_publication_states.SharedPublish.Next == "SharedRecordPublication" &&
       local.shared_publication_states.SharedRecordPublication.Parameters.action == "mark_published" &&
       local.shared_publication_states.SharedPublished.Type == "Succeed"
@@ -196,7 +200,22 @@ run "offline_closure_checks_cache_before_queueing" {
     github_checks_app_id          = "12345"
     github_checks_key_secret_arn  = "arn:aws:secretsmanager:eu-central-1:123456789012:secret:fixture"
     github_closure_projects = {
-      nix-aws-build-infra = { project = "fixture", trusted_hosts = ["worker-a"], ttl_seconds = 900 }
+      nix-aws-build-infra = {
+        project                   = "fixture"
+        trusted_hosts             = ["worker-a"]
+        public_git_ttl_seconds    = 86400
+        public_git_review_seconds = 43200
+        public_git_max_attempts   = 1
+        public_git_resources = {
+          guest_cpus        = 8
+          guest_memory_mib  = 49152
+          guest_disk_bytes  = 257698037760
+          result_disk_bytes = 4294967296
+        }
+      }
+    }
+    github_spot_disks = {
+      nix-aws-build-infra = { workspace_gib = 180, result_gib = 24, max_ebs_gib = 250 }
     }
   }
   assert {
@@ -207,7 +226,9 @@ run "offline_closure_checks_cache_before_queueing" {
       local.shared_publication_states.SharedReportPublished.Parameters["execution_policy.$"] == "$.execution_policy" &&
       aws_apigatewayv2_route.shared_workers["closure-inputs"].route_key == "POST /closure-inputs" &&
       aws_apigatewayv2_route.shared_workers["closure-result"].route_key == "POST /closure-result" &&
-      aws_lambda_function.shared_worker_publisher[0].ephemeral_storage[0].size == 2048
+      jsondecode(aws_lambda_function.github_submit["nix-aws-build-infra"].environment[0].variables.HYBRID_CLOSURE_POLICY).public_git_resources.result_disk_bytes == 4294967296 &&
+      jsondecode(aws_lambda_function.github_submit["nix-aws-build-infra"].environment[0].variables.SPOT_DISK_POLICY).max_ebs_gib == 250 &&
+      aws_lambda_function.shared_worker_publisher[0].ephemeral_storage[0].size == 10240
     )
     error_message = "An approved closure must verify the cache before queueing, report on GitHub, and have bounded transfer and publisher resources."
   }

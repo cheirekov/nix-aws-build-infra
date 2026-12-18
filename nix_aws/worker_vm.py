@@ -20,6 +20,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+class ResultCapacityExceeded(ValueError):
+    def __init__(self, required_bytes: int, available_bytes: int):
+        super().__init__(f"Guest closure requires at least {required_bytes} bytes including the exchange header; "
+                         f"result disk provides {available_bytes} bytes")
+        self.required_bytes = required_bytes
+        self.available_bytes = available_bytes
+
+
 @dataclass(frozen=True)
 class VmLimits:
     cpus: int
@@ -141,7 +149,26 @@ class OfflineBuild:
                 devices += ["-fw_cfg", f"name=opt/nix-aws/cache-policy,file={policy_path}"]
         return devices
 
+    def result_header(self, directory: Path) -> tuple[bytes, int]:
+        try:
+            with (directory / "result.raw").open("rb") as source:
+                header = source.read(16)
+        except FileNotFoundError:
+            return b"", 0
+        return struct.unpack(">8sQ", header) if len(header) == 16 else (b"", 0)
+
+    def check_result_capacity(self, directory: Path) -> None:
+        magic, length = self.result_header(directory)
+        if self.is_closure and magic == b"NIXBIG01" and length > self.result_limit:
+            raise ResultCapacityExceeded(length, self.result_limit)
+
+    def result_committed(self, directory: Path) -> bool:
+        magic, length = self.result_header(directory)
+        expected_magic = b"NIXCLS01" if self.is_closure else b"NIXNAR01"
+        return magic == expected_magic and 0 < length <= self.result_limit - 16
+
     def collect(self, directory: Path, reserve_disk_bytes: int) -> None:
+        self.check_result_capacity(directory)
         with (directory / "result.raw").open("rb") as source:
             header = source.read(16)
             if len(header) != 16:

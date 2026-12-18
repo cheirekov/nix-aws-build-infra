@@ -89,7 +89,18 @@ _GIT_PROTOCOL = "public-git-v1"
 _CLOSURE_PROTOCOLS = (_CLOSURE_PROTOCOL, _GIT_PROTOCOL)
 _CLOSURE_RESULT_LIMIT = 128 * 1024**2
 _GIT_RESULT_LIMIT = 2 * 1024**3
-_GIT_TTL_LIMIT = 12 * 3600
+_MAX_GIT_RESULT_LIMIT = 4 * 1024**3
+_RESOURCE_FIELDS = ("guest_cpus", "guest_memory_mib", "guest_disk_bytes", "result_disk_bytes")
+_GIT_TTL_LIMIT = 24 * 3600
+_DELIVERY_RESERVE = 1800
+_MIN_PUBLICATION_WINDOW = 960  # Deployed closure Lambda timeout (900 s) plus coordination.
+_OBSERVATION_WINDOW = 300
+_PROGRESS_WINDOW = 900
+_ATTEMPT_REASONS = frozenset({
+    "build_deadline", "progress_unverified", "cancelled", "lease_lost",
+    "startup_failed", "build_failed", "export_failed", "host_pressure",
+    "shutdown_unconfirmed", "worker_failed", "transfer_failed", "result_too_large", "guest_memory_unverified",
+})
 
 
 def closure_plan(job):
@@ -255,11 +266,26 @@ class Coordinator:
         target = job.get("target")
         git = is_closure and worker_plan["protocol"] == _GIT_PROTOCOL
         max_attempts = job.get("max_attempts", 2)
+        review_seconds = job.get("review_seconds")
+        resources = job.get("resources")
         ttl_limit = _GIT_TTL_LIMIT if git else 1800 if is_closure else 900
         if (system not in ("x86_64-linux", "aarch64-linux") or (not is_closure and target != ".#fixture")
                 or type(ttl) is not int or not 1 <= ttl <= ttl_limit or type(max_attempts) is not int
                 or max_attempts not in ((1, 2) if git else (2,))):
             raise Rejected("Shared execution accepts bounded fixture or closure jobs")
+        if review_seconds is not None and (
+            not git or max_attempts != 1 or type(review_seconds) is not int
+            or not 300 <= review_seconds < ttl - _DELIVERY_RESERVE
+        ):
+            raise Rejected("Adaptive review requires a bounded public Git window and delivery reserve")
+        if resources is not None and (
+            not git or review_seconds is None or not isinstance(resources, dict)
+            or set(resources) != set(_RESOURCE_FIELDS)
+            or any(type(value) is not int or value < 1 for value in resources.values())
+            or not 4096 <= resources["result_disk_bytes"] <= _MAX_GIT_RESULT_LIMIT
+            or resources["result_disk_bytes"] % 512 or resources["guest_disk_bytes"] % 512
+        ):
+            raise Rejected("Invalid hybrid job resource envelope")
         deadline = int(datetime.fromisoformat(start).timestamp()) + ttl
         scope = f"{project}/{system}"
         version, row = self.store.get(key)
@@ -268,9 +294,12 @@ class Coordinator:
                 "scope": scope, "target": target, "deadline": deadline,
                 "state": "queued", "attempt": 0, "max_attempts": max_attempts,
                 "staging_manifest_sha256": manifest_digest,
-            } | ({"worker_plan": worker_plan} if worker_plan is not None else {})))
+            } | ({"worker_plan": worker_plan} if worker_plan is not None else {})
+              | ({"review_seconds": review_seconds} if review_seconds is not None else {})
+              | ({"resources": resources} if resources is not None else {})))
         elif (row["scope"], row["deadline"], row.get("staging_manifest_sha256"), row.get("worker_plan"),
-              row.get("max_attempts", 2)) != (scope, deadline, manifest_digest, worker_plan, max_attempts):
+              row.get("max_attempts", 2), row.get("review_seconds"), row.get("resources")) != (
+                  scope, deadline, manifest_digest, worker_plan, max_attempts, review_seconds, resources):
             raise Rejected("Execution already has different inputs")
         return self.status(key)
 
@@ -282,6 +311,14 @@ class Coordinator:
         status = {"state": state, "attempt": row["attempt"], "result_ref": row.get("result_ref")}
         if state == "published":
             status["store_path"] = row["published_store_path"]
+        if row.get("review_seconds") or row.get("outcome"):
+            status["detail"] = {
+                name: row[name] for name in (
+                    "worker_host", "deadline", "last_heartbeat_at", "last_progress_at",
+                    "progress", "review_at", "review_decision", "drain_reason", "outcome", "resources", "capacity",
+                ) if name in row
+            }
+            status["detail"]["cleanup"] = "pending" if row["state"] == "assigned" else "released"
         return status
 
     def request_cancel(self, key):
@@ -308,6 +345,10 @@ class Coordinator:
              if row.get("staging_manifest_sha256") else {})
         if row.get("result_sha256"):
             candidate.update({field: row[field] for field in ("worker_plan", "worker_host", "result_sha256", "result_bytes")})
+        if row.get("review_seconds"):
+            candidate["publication_window_open"] = self.clock() + _MIN_PUBLICATION_WINDOW <= row["deadline"]
+        if row.get("resources"):
+            candidate["result_disk_bytes"] = row["resources"]["result_disk_bytes"]
         return candidate
 
     def mark_published(self, key, receipt):
@@ -380,13 +421,19 @@ class Coordinator:
         return {"state": "assigned", "lease": row["lease"], "job": key.removeprefix("job#"),
                 "target": row["target"], "valid_for_seconds": max(0, int(row["expires"] - self.clock()))} | (
                     {"worker_plan": row["worker_plan"]} if "worker_plan" in row else {}
-                )
+                ) | ({"adaptive": True} if row.get("review_seconds") else {}) | (
+                    {"resources": row["resources"]} if row.get("resources") else {})
 
-    def claim(self, host, token, session, ready, protocol=None, job=None):
+    def claim(self, host, token, session, ready, protocol=None, job=None, adaptive=False, capacity=None):
         host_key, host_version, worker = self._worker(host, token)
         identifier(session)
-        if type(ready) is not bool:
+        if type(ready) is not bool or type(adaptive) is not bool:
             raise Rejected("Readiness must be boolean")
+        if capacity is not None and (
+            not isinstance(capacity, dict) or set(capacity) != set(_RESOURCE_FIELDS)
+            or any(type(value) is not int or value < 1 for value in capacity.values())
+        ):
+            raise Rejected("Invalid worker capacity")
         if protocol not in (None, *_CLOSURE_PROTOCOLS) or (job is not None and not re.fullmatch(r"[a-f0-9]{64}", job)):
             raise Rejected("Invalid requested job or worker protocol")
         now = int(self.clock())
@@ -409,6 +456,24 @@ class Coordinator:
                     or row["deadline"] <= now or plan.get("protocol") != protocol
                     or (protocol in _CLOSURE_PROTOCOLS and host not in plan["trusted_hosts"])):
                 continue
+            if row.get("review_seconds"):
+                stop_at = row["deadline"] - _DELIVERY_RESERVE
+                if not adaptive or now + 60 >= stop_at:
+                    continue
+                if (resources := row.get("resources")) and (
+                    capacity is None or any(resources[resource] > capacity[resource] for resource in _RESOURCE_FIELDS)
+                ):
+                    if job is not None:
+                        if capacity is not None and plan["trusted_hosts"] == [host]:
+                            row.update(state="failed", worker_host=host, capacity=capacity,
+                                       outcome={"reason": "resource_mismatch"})
+                            self.store.write((key, version, row))
+                        return {"state": "resource_mismatch"}
+                    continue
+                row["review_at"] = min(stop_at, now + row["review_seconds"])
+                for field in ("progress", "last_progress_at", "outcome", "review_decision",
+                              "drain_reason", "drain_until"):
+                    row.pop(field, None)
             row.update(state="assigned", session=session, lease=secrets.token_hex(24),
                        expires=min(row["deadline"], now + 60), attempt=row["attempt"] + 1, worker_host=host)
             worker.update(job=key, lease=row["lease"])
@@ -425,16 +490,55 @@ class Coordinator:
             raise QueueConflict("Worker changed while reading its active assignment")
         return key, version, row
 
-    def renew(self, host, token, lease, session):
+    def renew(self, host, token, lease, session, observation=None):
         host_key, host_version, worker = self._worker(host, token)
         key, version, row = self._active(worker, lease)
         now = int(self.clock())
-        if (row["session"] != session or row["expires"] <= now or row.get("cancel_requested")
+        adaptive = bool(row.get("review_seconds"))
+        if (row["session"] != session or row["expires"] <= now or (row.get("cancel_requested") and not adaptive)
                 or worker["mode"] not in ("enabled", "draining")):
             raise Rejected("Lease cannot be renewed")
         row["expires"] = min(row["deadline"], now + 60)
+        reply = {}
+        if adaptive:
+            row["last_heartbeat_at"] = now
+            self.review_progress(row, now, observation)
+            if "drain_reason" in row:
+                row["expires"] = min(row["expires"], row["drain_until"])
+                reply["drain_reason"] = row["drain_reason"]
         self.store.write((host_key, host_version, worker), (key, version, row))
-        return {"valid_for_seconds": max(0, int(row["expires"] - self.clock()))}
+        return reply | {"valid_for_seconds": max(0, int(row["expires"] - self.clock()))}
+
+    @staticmethod
+    def review_progress(row, now, observation):
+        if "drain_reason" in row:
+            return
+        observation = observation or {}
+        if (not isinstance(observation, dict) or set(observation) - {"ninja", "result_ready"}
+                or type(observation.get("result_ready", False)) is not bool):
+            raise Rejected("Invalid worker observation")
+        if (ninja := observation.get("ninja")) is not None:
+            if type(ninja) is not int or not 1 <= ninja <= 10_000_000:
+                raise Rejected("Invalid worker progress")
+            if ninja > row.get("progress", 0):
+                row.update(progress=ninja, last_progress_at=now)
+        stop_at = row["deadline"] - _DELIVERY_RESERVE
+        reason = None
+        if row.get("cancel_requested"):
+            reason = "cancelled"
+        elif observation.get("result_ready"):
+            row["review_decision"] = "transferring"
+        elif now >= stop_at:
+            reason = "build_deadline"
+        elif now >= row["review_at"]:
+            if now - row.get("last_progress_at", -_PROGRESS_WINDOW) <= _PROGRESS_WINDOW:
+                row.update(review_decision="continue", review_at=min(stop_at, now + 3600))
+            else:
+                # Quiet linking and some build systems provide no Ninja counters.
+                # Missing progress is not positive evidence of a stalled build.
+                row.update(review_decision="progress_unverified", review_at=min(stop_at, now + _OBSERVATION_WINDOW))
+        if reason:
+            row.update(drain_reason=reason, drain_until=now + 50, review_decision="drain")
 
     def upload_grant(self, host, token, lease, session, store_hash, staging):
         _, _, worker = self._worker(host, token)
@@ -456,6 +560,7 @@ class Coordinator:
         plan = row.get("worker_plan", {})
         protocol = plan.get("protocol")
         if (row["session"] != session or row["expires"] - self.clock() < 2 or row.get("cancel_requested")
+                or row.get("drain_reason")
                 or worker["mode"] not in ("enabled", "draining") or protocol not in _CLOSURE_PROTOCOLS
                 or row.get("worker_host") != host or host not in plan["trusted_hosts"]):
             raise Rejected("Lease cannot transfer this closure")
@@ -464,12 +569,13 @@ class Coordinator:
                 raise Rejected("Public Git closures do not require staged input bytes")
             return staging.closure_inputs(plan, row["expires"])
         if protocol == _GIT_PROTOCOL:
+            limit = row["resources"]["result_disk_bytes"] - 16 if row.get("resources") else _GIT_RESULT_LIMIT
             return staging.closure_grant(key.removeprefix("job#"), row["attempt"], lease,
-                                         result["size"], result["sha256"], row["expires"], limit=_GIT_RESULT_LIMIT)
+                                         result["size"], result["sha256"], row["expires"], limit=limit)
         return staging.closure_grant(key.removeprefix("job#"), row["attempt"], lease,
                                      result["size"], result["sha256"], row["expires"])
 
-    def release(self, host, token, lease, session, stopped, result_ref=None, result=None, staging=None):
+    def release(self, host, token, lease, session, stopped, result_ref=None, result=None, staging=None, outcome=None):
         host_key, host_version, worker = self._worker(host, token)
         identifier(lease)
         if stopped is not True:
@@ -479,12 +585,30 @@ class Coordinator:
         key, version, row = self._active(worker, lease)
         now = int(self.clock())
         live = row["expires"] > now and worker["mode"] in ("enabled", "draining")
-        if live and row["session"] != session:
-            raise Rejected("Only the owning session can release a live lease")
+        if (live or row.get("review_seconds")) and row["session"] != session:
+            raise Rejected("Only the owning session can confirm worker cleanup")
+        if outcome is not None and row["session"] == session:
+            if (not isinstance(outcome, dict)
+                    or set(outcome) - {"reason", "cache_shutdown", "required_bytes", "available_bytes"}
+                    or outcome.get("reason") not in _ATTEMPT_REASONS
+                    or outcome.get("cache_shutdown") not in ("clean", "unconfirmed")):
+                raise Rejected("Invalid worker outcome")
+            if outcome["reason"] == "result_too_large":
+                required = outcome.get("required_bytes")
+                available = outcome.get("available_bytes")
+                if (type(required) is not int or type(available) is not int
+                        or not 4096 <= available < required < 2**63 or available > _MAX_GIT_RESULT_LIMIT
+                        or (row.get("resources") and available != row["resources"]["result_disk_bytes"])):
+                    raise Rejected("Invalid result capacity observation")
+            elif set(outcome) != {"reason", "cache_shutdown"}:
+                raise Rejected("Unexpected result capacity observation")
+            row["outcome"] = outcome
+        elif row.get("review_seconds") and result_ref is None:
+            row["outcome"] = {"reason": row.get("drain_reason", "worker_failed"), "cache_shutdown": "unconfirmed"}
         state = "failed"
         if row.get("cancel_requested"):
             state = "cancelled"
-        elif live and result_ref is not None:
+        elif live and result_ref is not None and not row.get("drain_reason"):
             plan = row.get("worker_plan", {})
             is_closure = plan.get("protocol") in _CLOSURE_PROTOCOLS
             if (is_closure or row.get("staging_manifest_sha256")) and result_ref != lease:
@@ -493,6 +617,8 @@ class Coordinator:
                 if staging is None or not isinstance(result, dict) or row.get("worker_host") != host:
                     raise Rejected("Closure result requires a staged receipt from the worker")
                 limits = {"limit": _GIT_RESULT_LIMIT} if plan["protocol"] == _GIT_PROTOCOL else {}
+                if row.get("resources"):
+                    limits["limit"] = row["resources"]["result_disk_bytes"] - 16
                 staging.confirm_closure(key.removeprefix("job#"), row["attempt"], lease,
                                         result["size"], result["sha256"], **limits)
                 if row["expires"] <= self.clock():
@@ -502,7 +628,7 @@ class Coordinator:
             state = "staged"
         elif row["deadline"] <= now:
             state = "expired"
-        elif row["attempt"] < row.get("max_attempts", 2):
+        elif not row.get("review_seconds") and row["attempt"] < row.get("max_attempts", 2):
             state = "queued"
         row["state"] = state
         for field in ("lease", "session", "expires"):
@@ -594,9 +720,11 @@ def worker_http(coordinator, event, staging=None):
             session = identifier(request["session"])
             if route == "POST /claim":
                 reply = coordinator.claim(host, token, session, ready=request["ready"],
-                                          protocol=request.get("protocol"), job=request.get("job"))
+                                          protocol=request.get("protocol"), job=request.get("job"),
+                                          adaptive=request.get("adaptive", False), capacity=request.get("capacity"))
             elif route == "POST /renew":
-                reply = coordinator.renew(host, token, identifier(request["lease"]), session)
+                reply = coordinator.renew(host, token, identifier(request["lease"]), session,
+                                          observation=request.get("observation"))
             elif route == "POST /upload":
                 reply = coordinator.upload_grant(
                     host, token, identifier(request["lease"]), session, request["store_hash"], staging,
@@ -609,7 +737,8 @@ def worker_http(coordinator, event, staging=None):
             else:
                 reply = coordinator.release(host, token, identifier(request["lease"]), session,
                                             stopped=request["stopped"],
-                                            result_ref=request.get("result_ref"), result=request.get("result"), staging=staging)
+                                            result_ref=request.get("result_ref"), result=request.get("result"), staging=staging,
+                                            outcome=request.get("outcome"))
     except Unauthorized:
         return _response(403, {"error": "worker_authentication_failed"})
     except Rejected:

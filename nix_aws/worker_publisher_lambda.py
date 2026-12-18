@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import tempfile
 from pathlib import Path
 from subprocess import CalledProcessError
@@ -85,7 +86,14 @@ def _publish_closure(candidate, s3, bucket, workspace, cache, signing_key, publi
     size = candidate["result_bytes"]
     sha256 = candidate["result_sha256"]
     git = wire["protocol"] == GIT_PROTOCOL
-    limit = PUBLIC_RESULT_LIMIT if git else 128 * 1024**2
+    result_disk = candidate.get("result_disk_bytes", 2 * 1024**3)
+    if "result_disk_bytes" in candidate and (not git or type(result_disk) is not int
+                                             or not 4096 <= result_disk <= PUBLIC_RESULT_LIMIT
+                                             or result_disk % 512):
+        raise PublicationRejected("Invalid result exchange capacity")
+    limit = result_disk - 16 if git and "result_disk_bytes" in candidate else (
+        2 * 1024**3 if git else 128 * 1024**2
+    )
     if (candidate["state"] != "staged" or candidate["system"] != "x86_64-linux"
             or not re.fullmatch(r"[a-f0-9]{64}", job) or type(attempt) is not int or attempt not in (1, 2)
             or not re.fullmatch(r"[a-f0-9]{48}", reference) or not re.fullmatch(r"[a-f0-9]{64}", sha256)
@@ -109,12 +117,15 @@ def _publish_closure(candidate, s3, bucket, workspace, cache, signing_key, publi
     if plan["system"] != candidate["system"] or candidate["target"] != f".#{plan['attribute']}":
         raise PublicationRejected("Result disagrees with the approved worker plan")
 
+    if "result_disk_bytes" in candidate and shutil.disk_usage(workspace).free < 2 * size + 2**30:
+        raise PublicationRejected("Publisher lacks space for the archive, import and safety reserve")
     response = s3.get_object(Bucket=bucket, Key=f"attempts/{job}/{attempt}/{reference}/closure.export")
     archive = workspace / "closure.export"
     with response["Body"] as body, archive.open("xb") as output:
         if response["ContentLength"] != size or copy_and_hash(body, output, size) != (size, sha256):
             raise PublicationRejected("Staged closure disagrees with the accepted receipt")
-    return publish_trusted_closure(plan, archive, size, cache, signing_key, public_key)
+    return publish_trusted_closure(plan, archive, size, cache, signing_key, public_key,
+                                   consume_verified_archive="result_disk_bytes" in candidate)
 
 
 def publish_candidate(candidate, s3, secrets, config):

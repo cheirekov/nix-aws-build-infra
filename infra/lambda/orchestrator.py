@@ -8,21 +8,23 @@ under its own instance role, so no agent credentials are needed during a build.
 """
 
 import base64
+import calendar
 import json
 import os
 import shlex
 import time
-import urllib.error
-import urllib.request
 import uuid
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 PROJECT = os.environ["PROJECT_NAME"]
 REGION = os.environ["AWS_REGION"]
 CACHE_URL = os.environ["CACHE_URL"].rstrip("/")
+CACHE_VERIFIER_ARN = os.environ.get("CACHE_VERIFIER_ARN", "")
 JOBS_TABLE = os.environ["JOBS_TABLE"]
+BUDGET_TABLE = os.environ.get("BUDGET_TABLE", "")
 KMS_KEY_ID = os.environ["KMS_KEY_ID"]
 INSTANCE_PROFILE = os.environ["INSTANCE_PROFILE"]
 SECURITY_GROUP_ID = os.environ["SECURITY_GROUP_ID"]
@@ -39,6 +41,10 @@ MIN_RETRY_SECONDS = STARTUP_GRACE_SECONDS + 60
 RETRYABLE_FAILURES = {"oom", "heartbeat_lost", "spot_interruption"}
 SPOT_STATE_REASONS = {"Server.SpotInstanceTermination", "Server.SpotInstanceShutdown"}
 STOPPED_STATES = {"terminated", "absent"}
+
+
+class BudgetExceeded(RuntimeError):
+    """The atomic monthly reservation did not fit the approved budget."""
 
 
 class CleanupIncomplete(RuntimeError):
@@ -82,16 +88,16 @@ MEMORY_HEAVY_INSTANCE_TYPES = {
 ec2 = boto3.client("ec2", region_name=REGION)
 ssm = boto3.client("ssm", region_name=REGION)
 sns = boto3.client("sns", region_name=REGION)
+lambda_client = boto3.client(
+    "lambda", region_name=REGION,
+    config=Config(connect_timeout=10, read_timeout=900),
+)
 dynamodb = boto3.resource("dynamodb", region_name=REGION)
 table = dynamodb.Table(JOBS_TABLE)
 # A dedicated low-level client. The resource meta.client still carries the
 # DynamoDB document-transformation handler, which would re-type the explicit
 # {"N": ...} attribute values below into maps and break the expressions.
 ddb = boto3.client("dynamodb", region_name=REGION)
-
-
-def _store_hash(path):
-    return path.removeprefix("/nix/store/").split("-", 1)[0]
 
 
 def _now():
@@ -106,65 +112,228 @@ def _ignore_not_found(fn, *codes):
             raise
 
 
-def check_cache(job):
-    """A result already served by the cache needs no builder."""
-    out_path = job["out_path"]
-    url = f"{CACHE_URL}/{_store_hash(out_path)}.narinfo"
-    cached = False
+def verify_result_closure(store_path):
+    """Ask the trusted cache publisher to verify signatures and NAR contents."""
+    if not CACHE_VERIFIER_ARN:
+        return False
     try:
-        with urllib.request.urlopen(url, timeout=10) as response:
-            cached = response.status == 200
-    except (urllib.error.HTTPError, urllib.error.URLError):
-        cached = False
+        response = lambda_client.invoke(
+            FunctionName=CACHE_VERIFIER_ARN,
+            InvocationType="RequestResponse",
+            Payload=json.dumps({"action": "probe_closure_cache", "store_path": store_path}).encode(),
+        )
+        payload = json.loads(response["Payload"].read())
+    except (ClientError, BotoCoreError, ValueError, KeyError, TypeError) as exc:
+        print(f"[orchestrator] cache verification failed: {type(exc).__name__}: {exc}"[:600])
+        return False
+    if not isinstance(response, dict) or response.get("FunctionError") or not isinstance(payload, dict):
+        return False
+    return payload.get("state") == "published" and payload.get("store_path") == store_path
+
+
+def check_cache(job):
+    """A result is reusable only after the trusted verifier accepts its closure."""
+    out_path = job["out_path"]
+    cached = verify_result_closure(out_path)
     job["cached"] = cached
     if cached:
         job["result_path"] = out_path
         job["state"] = "completed"
+        job["cache_verified"] = True
+        job["deduplicated"] = False
     return job
 
 
-def _month_start():
-    now = time.gmtime()
-    return int(time.mktime((now.tm_year, now.tm_mon, 1, 0, 0, 0, 0, 0, 0)))
+def _budget_month(now=None):
+    value = time.gmtime(now)
+    return f"{value.tm_year:04d}-{value.tm_mon:02d}"
 
 
-def _monthly_cost():
+def _micros(value):
+    return round(float(value) * 1_000_000)
+
+
+def _stored_number(item, field):
+    value = item.get(field, 0)
+    if isinstance(value, dict):
+        value = value.get("N", 0)
+    return int(value or 0)
+
+
+def _budget_already_settled(job):
+    if int(job.get("budget_released_micros", 0)):
+        return True
+    existing = ddb.get_item(
+        TableName=JOBS_TABLE, Key={"job_id": {"S": job["job_id"]}}, ConsistentRead=True,
+    ).get("Item", {})
+    released = _stored_number(existing, "budget_released_micros")
+    if released:
+        job["budget_released_micros"] = released
+        job["budget_settled_cost_micros"] = _stored_number(existing, "budget_settled_cost_micros")
+    return bool(released)
+
+
+def _budget_admission(projected):
+    """Atomically reserve a slice of the monthly budget for one active job."""
+    amount = _micros(projected)
+    budget = _micros(MONTHLY_BUDGET_USD)
+    if amount > budget:
+        raise BudgetExceeded("monthly budget ceiling reached")
+    return amount, budget
+
+
+def _month_start(year, month):
+    return int(calendar.timegm((year, month, 1, 0, 0, 0, 0, 0, 0)))
+
+
+def _legacy_monthly_cost(month):
+    """Read pre-ledger spend once, before the first reservation of a month."""
+    year, month_number = (int(value) for value in month.split("-"))
+    start = _month_start(year, month_number)
+    end = _month_start(year + (month_number == 12), 1 if month_number == 12 else month_number + 1)
     total = 0.0
     paginator = ddb.get_paginator("scan")
     for page in paginator.paginate(
         TableName=JOBS_TABLE,
-        FilterExpression="created_at >= :start",
-        ExpressionAttributeValues={":start": {"N": str(_month_start())}},
+        FilterExpression="created_at >= :start AND created_at < :end AND attribute_not_exists(budget_month)",
+        ExpressionAttributeValues={":start": {"N": str(start)}, ":end": {"N": str(end)}},
+        ConsistentRead=True,
     ):
         for item in page.get("Items", []):
             cost_cell = item.get("cost_usd", {})
-            if "N" in cost_cell:
-                total += float(cost_cell["N"])
-            elif "S" in cost_cell:
-                try:
-                    total += float(cost_cell["S"])
-                except ValueError:
-                    pass
+            try:
+                total += float(cost_cell.get("N", cost_cell.get("S", 0)))
+            except (TypeError, ValueError):
+                pass
     return total
+
+
+def _budget_snapshot(month):
+    existing = ddb.get_item(
+        TableName=BUDGET_TABLE, Key={"month": {"S": month}}, ConsistentRead=True,
+    ).get("Item")
+    if existing:
+        return _stored_number(existing, "spent_micros"), _stored_number(existing, "reserved_micros"), True
+    return _micros(_legacy_monthly_cost(month)), 0, False
+
+
+def _release_budget(job, actual_cost):
+    """Release this job's reservation and record its measured cost exactly once."""
+    amount = int(job.get("budget_reserved_micros", 0))
+    month = job.get("budget_month")
+    if not amount or not month:
+        return
+    settled = _micros(actual_cost)
+    ddb.transact_write_items(
+        TransactItems=[
+            {"Update": {
+                "TableName": BUDGET_TABLE,
+                "Key": {"month": {"S": month}},
+                "UpdateExpression": (
+                    "SET reserved_micros = reserved_micros - :reserved "
+                    "ADD spent_micros :spent"
+                ),
+                "ConditionExpression": "reserved_micros >= :reserved",
+                "ExpressionAttributeValues": {
+                    ":reserved": {"N": str(amount)},
+                    ":spent": {"N": str(settled)},
+                },
+            }},
+            {"Update": {
+                "TableName": JOBS_TABLE,
+                "Key": {"job_id": {"S": job["job_id"]}},
+                "UpdateExpression": "SET budget_released_micros = :reserved, budget_settled_cost_micros = :spent",
+                "ConditionExpression": (
+                    "execution_id = :owner AND "
+                    "(attribute_not_exists(budget_released_micros) OR budget_released_micros = :zero)"
+                ),
+                "ExpressionAttributeValues": {
+                    ":owner": {"S": job["execution_id"]},
+                    ":reserved": {"N": str(amount)},
+                    ":spent": {"N": str(settled)},
+                    ":zero": {"N": "0"},
+                },
+            }},
+        ],
+    )
+    job["budget_released_micros"] = amount
+    job["budget_settled_cost_micros"] = settled
+
+
+def _spot_disk(job, profile):
+    sizing = job.get("spot_disk")
+    if sizing is None:
+        return profile["volume_gb"], 0
+    fields = {"workspace_gib", "result_gib", "max_ebs_gib"}
+    if (not isinstance(sizing, dict) or set(sizing) != fields
+            or any(type(value) is not int or not 1 <= value <= 1024 for value in sizing.values())):
+        raise ValueError("Invalid EC2 disk envelope")
+    # One result in the Nix store plus up to one result's worth of upload
+    # scratch. Space for the base image and free-space reserve is separate.
+    required = sizing["workspace_gib"] + 2 * sizing["result_gib"]
+    volume = max(profile["volume_gb"], required + 16)
+    if volume > sizing["max_ebs_gib"]:
+        raise ValueError(f"EC2 needs {volume} GiB EBS, approved maximum is {sizing['max_ebs_gib']} GiB")
+    return volume, required
+
+
+def _spot_overhead(volume, profile):
+    # Same conservative gp3 estimate as the CLI within the approved envelope.
+    return 0.10 + (volume - profile["volume_gb"]) * 0.10 / 730
+
+
+def _existing_reservation(job, existing):
+    """Reconstruct the terminal state when a Lambda response was lost."""
+    job.update(
+        reserved=True, deduplicated=False, attempts=0,
+        build_deadline=int(existing["build_deadline"]),
+        budget_month=existing.get("budget_month"),
+        budget_reserved_micros=_stored_number(existing, "budget_reserved_micros"),
+        result_path=existing.get("result_path", ""),
+    )
+    state = existing.get("state")
+    if state not in {"completed", "failed"}:
+        return job
+    verified = state == "completed" and existing.get("cache_verified") is True
+    if verified:
+        verified = (existing.get("result_path") == job["out_path"]
+                    and verify_result_closure(existing["result_path"]))
+    job.update(
+        reserved=False, deduplicated=True, state=state if verified else "failed",
+        cache_verified=verified,
+        deduplicated_state=state if verified else "failed",
+    )
+    if state == "completed" and not verified:
+        job["error"] = {"kind": "cache", "message": "the earlier result is not verified in the project cache"}
+    return job
 
 
 def reserve(job):
     """Deduplicate active jobs and admit one profile time window."""
+    profile = PROFILES[(job["system"], job["profile"])]
+    try:
+        volume, _ = _spot_disk(job, profile)
+    except ValueError as exc:
+        job.update(reserved=False, deduplicated=False, state="failed",
+                   error={"kind": "resource_mismatch", "message": str(exc)})
+        return job
     existing = table.get_item(Key={"job_id": job["job_id"]}, ConsistentRead=True).get("Item", {})
     if existing.get("execution_id") == job["execution_id"]:
         # A Lambda response may be lost after the conditional write succeeded.
-        job.update(reserved=True, deduplicated=False, attempts=0,
-                   build_deadline=int(existing["build_deadline"]))
-        return job
-    profile = PROFILES[(job["system"], job["profile"])]
-    # Allow for EBS and IPv4 in the estimate. The EC2 bid cap applies to Spot only.
-    projected = profile["ttl_hours"] * (profile["spot_hourly_cap"] + 0.10)
-    if _monthly_cost() + projected > MONTHLY_BUDGET_USD:
-        job.update(reserved=False, deduplicated=False, state="failed")
-        job["error"] = {"kind": "infra", "message": "monthly budget ceiling reached"}
-        return job
+        return _existing_reservation(job, existing)
+    projected = profile["ttl_hours"] * (profile["spot_hourly_cap"] + _spot_overhead(volume, profile))
     now = _now()
     deadline = now + profile["ttl_hours"] * 3600
+    month = _budget_month(now)
+    spent, held, initialized = _budget_snapshot(month)
+    try:
+        amount, budget = _budget_admission(projected)
+        if spent + held + amount > budget:
+            raise BudgetExceeded("monthly budget ceiling reached")
+    except BudgetExceeded:
+        job.update(reserved=False, deduplicated=False, state="failed",
+                   error={"kind": "infra", "message": "monthly budget ceiling reached"})
+        return job
     item = {
         "job_id": {"S": job["job_id"]},
         "state": {"S": "provisioning"},
@@ -175,33 +344,85 @@ def reserve(job):
         "out_path": {"S": job.get("out_path", "")},
         "attempts": {"N": "0"},
         "cost_usd": {"N": str(round(projected, 4))},
+        "budget_month": {"S": month},
+        "budget_reserved_micros": {"N": str(amount)},
+        "cache_verified": {"BOOL": False},
         "build_deadline": {"N": str(deadline)},
         "created_at": {"N": str(now)},
         "expires_at": {"N": str(now + 93 * 86400)},
     }
     try:
-        ddb.put_item(
-            TableName=JOBS_TABLE,
-            Item=item,
-            ConditionExpression=(
-                "attribute_not_exists(job_id) OR "
-                "(#s IN (:completed, :failed) AND attribute_not_exists(cleanup_pending))"
-            ),
-            ExpressionAttributeNames={"#s": "state"},
-            ExpressionAttributeValues={
-                ":completed": {"S": "completed"}, ":failed": {"S": "failed"},
-            },
+        ddb.transact_write_items(
+            TransactItems=[
+                {"Put": {
+                    "TableName": JOBS_TABLE,
+                    "Item": item,
+                    "ConditionExpression": (
+                        "attribute_not_exists(job_id) OR ("
+                        "#s IN (:completed, :failed) AND attribute_not_exists(cleanup_pending) AND "
+                        "(attribute_not_exists(budget_month) OR budget_released_micros > :zero))"
+                    ),
+                    "ExpressionAttributeNames": {"#s": "state"},
+                    "ExpressionAttributeValues": {
+                        ":completed": {"S": "completed"}, ":failed": {"S": "failed"},
+                        ":zero": {"N": "0"},
+                    },
+                }},
+                {"Update": {
+                    "TableName": BUDGET_TABLE,
+                    "Key": {"month": {"S": month}},
+                    "UpdateExpression": (
+                        "SET spent_micros = if_not_exists(spent_micros, :opening) "
+                        "ADD reserved_micros :amount"
+                    ),
+                    "ConditionExpression": (
+                        "spent_micros = :opening AND reserved_micros = :held"
+                        if initialized else "attribute_not_exists(#month)"
+                    ),
+                    "ExpressionAttributeValues": {
+                        ":amount": {"N": str(amount)},
+                        ":opening": {"N": str(spent)},
+                        **({":held": {"N": str(held)}} if initialized else {}),
+                    },
+                    **({} if initialized else {"ExpressionAttributeNames": {"#month": "month"}}),
+                }},
+            ],
         )
     except ClientError as exc:
-        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+        if exc.response["Error"]["Code"] not in {
+            "ConditionalCheckFailedException", "TransactionCanceledException",
+        }:
             raise
         existing = table.get_item(Key={"job_id": job["job_id"]}, ConsistentRead=True).get("Item", {})
-        if existing.get("execution_id") != job["execution_id"]:
-            job.update(reserved=False, deduplicated=True, state=existing.get("state", "building"))
-            job["result_path"] = existing.get("result_path", "")
-            return job
-        deadline = int(existing["build_deadline"])
-    job.update(reserved=True, deduplicated=False, attempts=0, build_deadline=deadline)
+        if existing.get("execution_id") == job["execution_id"]:
+            return _existing_reservation(job, existing)
+        state = existing.get("state")
+        blocked = existing and (
+            state not in {"completed", "failed"} or "cleanup_pending" in existing
+            or ("budget_month" in existing and not _stored_number(existing, "budget_released_micros"))
+        )
+        reasons = exc.response.get("CancellationReasons", [])
+        if not blocked and (not reasons or reasons[0].get("Code") != "ConditionalCheckFailed"):
+            # A different job may have updated the monthly counters. Step
+            # Functions retries ClientError with a new, strongly consistent read.
+            raise
+        if not existing:
+            raise
+        result_path = existing.get("result_path", "")
+        verified = (
+            state == "completed" and existing.get("cache_verified") is True
+            and result_path == job["out_path"] and verify_result_closure(result_path)
+        )
+        if state == "completed" and not verified:
+            state = "failed"
+            job["error"] = {"kind": "cache", "message": "the earlier result is not verified in the project cache"}
+        state = state or "building"
+        job.update(reserved=False, deduplicated=True, state=state,
+                   deduplicated_state=state, cache_verified=verified, result_path=result_path)
+        return job
+    job.update(reserved=True, deduplicated=False, attempts=0, build_deadline=deadline,
+               budget_month=month, budget_reserved_micros=amount,
+               volume_gib=volume if job.get("spot_disk") is not None else profile["volume_gb"])
     return job
 
 
@@ -355,9 +576,12 @@ def _update_job(job, **fields):
     names, values, updates = {}, {}, []
     for key, value in fields.items():
         names[f"#{key}"] = key
-        values[f":{key}"] = (
-            {"N": str(value)} if isinstance(value, (int, float)) else {"S": str(value)}
-        )
+        if isinstance(value, bool):
+            values[f":{key}"] = {"BOOL": value}
+        elif isinstance(value, (int, float)):
+            values[f":{key}"] = {"N": str(value)}
+        else:
+            values[f":{key}"] = {"S": str(value)}
         updates.append(f"#{key} = :{key}")
     names["#owner"] = "execution_id"
     values[":owner"] = {"S": job["execution_id"]}
@@ -408,6 +632,9 @@ def _parallelism(job, profile):
 
 def provision(job):
     profile = PROFILES[(job["system"], job["profile"])]
+    volume, required_free_gib = _spot_disk(job, profile)
+    if required_free_gib and job.get("volume_gib") != volume:
+        return _failed(job, "resource_mismatch", "EC2 disk envelope was not admitted before provisioning")
     deadline = job["build_deadline"]
     if _now() >= deadline:
         raise RuntimeError("approved build window expired before provisioning")
@@ -433,7 +660,9 @@ def provision(job):
                            "or use a separately approved execution policy.")
     token = job["attempt_token"]
     max_jobs, cores = _parallelism(job, profile)
-    protocol = ["3"] if "github" in job else ["2", "3"]
+    # Protocol 4 is the first worker that verifies the complete signed cache
+    # closure and records that proof in its terminal marker.
+    protocol = ["4"]
     ami_id = ssm.get_parameter(Name=f"/{PROJECT}/ami/{system}")["Parameter"]["Value"]
     compatible = ec2.describe_images(
         ImageIds=[ami_id], Owners=["self"],
@@ -452,6 +681,8 @@ def provision(job):
     }
     if "github" in job:
         run_config.update(commit=job["commit"], verification=job["verification"])
+    if required_free_gib:
+        run_config.update(required_free_gib=required_free_gib, result_gib=job["spot_disk"]["result_gib"])
     marker = {
         "state": "provisioning", "attempts": job["attempts"],
         "capacity_retries": job.get("capacity_retries", 0),
@@ -463,7 +694,7 @@ def provision(job):
         Name=parameter_name, Type="SecureString", KeyId=KMS_KEY_ID,
         Value=json.dumps(run_config), Overwrite=True,
     )
-    launch_data = _launch_data(job, profile, ami_id, parameter_name, deadline)
+    launch_data = _launch_data(job, profile | {"volume_gb": volume}, ami_id, parameter_name, deadline)
     template = ec2.create_launch_template(
         ClientToken=token,
         LaunchTemplateName=f"{PROJECT}-job-{token}",
@@ -564,6 +795,10 @@ def _read_attempt_result(job):
         build_state=marker["state"], result_path=marker.get("result_path", ""),
         error=marker.get("error"),
     )
+    if marker["state"] == "completed":
+        job["result_cache_verified"] = marker.get("cache_verified") is True
+    else:
+        job["result_cache_verified"] = False
     if "metrics" in marker:
         job.setdefault("attempt_metrics", {})[str(job["attempts"])] = marker["metrics"]
     return True
@@ -649,13 +884,37 @@ def finalize(job):
     if not job.get("reserved"):
         job["state"] = "failed"
         return job
-    completed = job.get("build_state") == "completed" and not job.get("cleanup_error")
+    cache_verified = bool(job.get("build_state") == "completed" and job.get("result_path")
+                          and (not job.get("out_path") or job["result_path"] == job["out_path"]))
+    if cache_verified:
+        cache_verified = (
+            verify_result_closure(job["result_path"])
+            if CACHE_VERIFIER_ARN else job.get("result_cache_verified") is True
+        )
+    job["cache_verified"] = cache_verified
+    completed = cache_verified and not job.get("cleanup_error")
     job["state"] = "completed" if completed else "failed"
+    if job.get("build_state") == "completed" and not cache_verified:
+        job["error"] = {"kind": "cache", "message": "result is not verified in the project cache"}
     now = _now()
     profile = PROFILES[(job["system"], job["profile"])]
-    # Approximation at the bid cap plus storage/IPv4, summed across attempts.
-    elapsed = job.get("worker_seconds", 0)
-    cost = round(elapsed / 3600 * (profile["spot_hourly_cap"] + 0.10), 4)
+    # Include elapsed time even if cleanup failed before worker_seconds was written.
+    elapsed = int(job.get("worker_seconds", 0))
+    if job.get("started_at") and not job.get("budget_released_micros"):
+        elapsed = max(elapsed, max(0, now - int(job["started_at"])))
+    cost = round(elapsed / 3600 * (profile["spot_hourly_cap"] + _spot_overhead(
+        job.get("volume_gib", profile["volume_gb"]), profile,
+    )), 4)
+    if job.get("budget_month") and int(job.get("budget_reserved_micros", 0)):
+        if not _budget_already_settled(job):
+            try:
+                _release_budget(job, cost)
+            except ClientError as exc:
+                if (exc.response["Error"]["Code"] != "TransactionCanceledException"
+                        or not _budget_already_settled(job)):
+                    raise
+        cost = job["budget_settled_cost_micros"] / 1_000_000
+        job["budget_settlement_pending"] = False
     job["cost_usd"] = cost
     error = job.get("error")
     if isinstance(error, dict) and "Error" in error:
@@ -667,6 +926,8 @@ def finalize(job):
         "error": json.dumps(error),
         "attempt_metrics": json.dumps(job.get("attempt_metrics", {})),
         "attempt_diagnostics": json.dumps(job.get("attempt_diagnostics", {})),
+        "cache_verified": cache_verified,
+        "budget_settlement_pending": bool(job.get("budget_settlement_pending")),
     }
     if "cleanup_error" in job:
         job["cleanup_error"] = str(job["cleanup_error"])[:350]
@@ -674,7 +935,7 @@ def finalize(job):
     marker = {
         "state": job["state"], "result_path": job.get("result_path", ""),
         "error": error, "attempts": job["attempts"], "exit_code": 0 if completed else 1,
-        "capacity_retries": job.get("capacity_retries", 0),
+        "capacity_retries": job.get("capacity_retries", 0), "cache_verified": cache_verified,
     }
     for field in ("attempt_failure", "retry_skipped", "cleanup_error"):
         if field in job:
@@ -759,8 +1020,8 @@ def cleanup(job):
         _ignore_not_found(
             lambda name=name: ssm.delete_parameter(Name=name), "ParameterNotFound",
         )
-    if instances:
-        job["worker_seconds"] = job.get("worker_seconds", 0) + max(0, _now() - job["started_at"])
+    if instances and job.get("started_at"):
+        job["worker_seconds"] = int(job.get("worker_seconds", 0)) + max(0, _now() - int(job["started_at"]))
     return job
 
 

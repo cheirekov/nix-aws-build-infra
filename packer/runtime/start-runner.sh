@@ -222,7 +222,23 @@ if [[ "${run_mode}" == "build-job" ]]; then
   installable="$(jq -er .installable <<<"${run_config}")"
   source_kind="$(jq -er .source_kind <<<"${run_config}")"
   source_ref="$(jq -er .source_ref <<<"${run_config}")"
+  required_free_gib="$(jq -er '.required_free_gib // 0' <<<"${run_config}")"
+  estimated_result_gib="$(jq -er '.result_gib // 0' <<<"${run_config}")"
+  available_disk_bytes() {
+    df -B1 --output=avail "$1" | tail -n 1
+  }
   job_dir=/run/nix-aws-job
+  if ((required_free_gib > 0)); then
+    job_dir=/nix/var/nix/nix-aws-job
+    available="$(available_disk_bytes /nix/store)"
+    if [[ "$(stat -c %d /nix/store)" != "$(stat -c %d /tmp)" ]] ||
+        ((available < required_free_gib * 2**30)); then
+      marker="$(jq -cn --argjson needed "$required_free_gib" --argjson available "$available" '
+        {state:"failed", error:{kind:"resource_mismatch",message:"EC2 build filesystems cannot provide the approved disk capacity",
+          required_free_gib:$needed, available_bytes:$available}}')"
+      exit 1
+    fi
+  fi
   install -d -m 0755 "${job_dir}"
   src="${job_dir}/src"
   if [[ "${source_kind}" == "s3" ]]; then
@@ -279,6 +295,8 @@ if [[ "${run_mode}" == "build-job" ]]; then
   kind=build
   if ((build_status != 0 && "$(oom_kills)" > oom_before)); then
     kind=oom
+  elif ((build_status != 0)) && grep -Fq 'No space left on device' "${build_log}"; then
+    kind=disk_space
   fi
   if ((build_status == 0)) && [[ "${source_kind}" == "github" ]]; then
     verification="$(jq -r '.verification // ""' <<<"${run_config}")"
@@ -298,24 +316,50 @@ if [[ "${run_mode}" == "build-job" ]]; then
       fi
       kind=verification
     fi
+  fi
+  if ((build_status == 0)); then
+    kind=cache
+    log "job ${job_id} phase=cache_publish"
+    verify_flags=(--recursive)
+    verify_timeout=300
+    if ((required_free_gib > 0)); then
+      # Report the realized closure now that Nix knows its exact paths.
+      if stats="$("${nix_bin_dir}/nix" path-info --json --recursive "${result_path}" |
+        jq -ce '[.[] | .narSize] | select(length > 0 and all(.[]; type == "number")) |
+          {nar_bytes:add,largest_nar_bytes:max}')"; then
+        log "job ${job_id} phase=cache_publish estimated_result_gib=${estimated_result_gib} closure=${stats}"
+        largest="$(jq -er .largest_nar_bytes <<<"${stats}")"
+        if (( $(available_disk_bytes "${job_dir}") < largest + 128*2**20 )); then
+          kind=disk_space
+          printf 'Publication requires scratch for a %s byte NAR and the disk reserve\n' "${largest}" | tee -a "${build_log}"
+          build_status=1
+        fi
+      else
+        printf 'Unable to measure the realized closure for delivery\n' | tee -a "${build_log}"
+        build_status=1
+      fi
+    fi
     if ((build_status == 0)); then
-      kind=cache
-      log "job ${job_id} phase=cache_publish"
       # The post-build hook is best effort. Require the complete closure here,
       # even when nix build reused an already substituted output.
       (
         [[ "${result_path}" == /nix/store/* ]] &&
-          "${nix_bin_dir}/nix" copy --to "${cache_store_url}" "${result_path}" &&
-          aws_retry timeout 15s "${nix_bin_dir}/nix" store verify --store "${cache_url}" \
-            --no-contents --sigs-needed 1 --option narinfo-cache-negative-ttl 0 "${result_path}"
+          TMPDIR="${job_dir}" "${nix_bin_dir}/nix" copy --to "${cache_store_url}" "${result_path}" &&
+          aws_retry timeout "${verify_timeout}s" "${nix_bin_dir}/nix" store verify --store "${cache_url}" \
+            --sigs-needed 1 --option narinfo-cache-negative-ttl 0 "${verify_flags[@]}" "${result_path}"
       ) 2>&1 | tee -a "${build_log}" || build_status=1
       if ((build_status == 0)); then
         log "job ${job_id} phase=cache_verified result=${result_path}"
       fi
     fi
   fi
+  cache_verified=false
+  if ((build_status == 0)) && [[ "${kind}" == cache ]] && [[ "${result_path}" == /nix/store/* ]]; then
+    cache_verified=true
+  fi
   if ((build_status == 0)); then
-    marker="$(jq -cn --arg state completed --arg result "${result_path}" --argjson code 0 '{state:$state,result_path:$result,exit_code:$code}')"
+    marker="$(jq -cn --arg state completed --arg result "${result_path}" --argjson code 0 --argjson verified "${cache_verified}" \
+      '{state:$state,result_path:$result,exit_code:$code,cache_verified:$verified}')"
   else
     excerpt="$(tail -n 40 "${build_log}" | tail -c 1900)"
     message="$(tail -n 1 "${build_log}" | tail -c 200)"

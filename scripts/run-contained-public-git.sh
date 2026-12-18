@@ -3,6 +3,41 @@
 set -eEuo pipefail
 umask 077
 
+check_compiler_cache() {
+  local runtime_dir=$1 state=$2 plan_sha=$3 policy_dir image_sha runtime python
+  [[ "$plan_sha" =~ ^[0-9a-f]{64}$ ]] || { printf 'Invalid compiler cache plan digest\n' >&2; return 1; }
+  policy_dir=$(jq -er .compiler_cache_directory "$runtime_dir/host.json")
+  image_sha=$(jq -er .guest_sha256 "$runtime_dir/host.json")
+  runtime=$(jq -er .runtime "$runtime_dir/host.json")
+  python=$(jq -er .python "$runtime_dir/host.json")
+  [[ $(docker image inspect "$runtime" --format '{{.Id}}') == "$(jq -er .runtime_id "$runtime_dir/host.json")" ]]
+  [[ $(findmnt -rn -T "$state" -o MAJ:MIN) == "$(findmnt -rn -T "$policy_dir" -o MAJ:MIN)" ]]
+  docker run --rm -i --pull=never --read-only --network=none --user 0:0 --cap-drop=ALL \
+    --security-opt=no-new-privileges --pids-limit=32 --memory=128m \
+    --env PYTHONDONTWRITEBYTECODE=1 --env PYTHONPATH=/code \
+    --mount "type=bind,source=$runtime_dir/code,target=/code,readonly" \
+    --mount "type=bind,source=$policy_dir,target=/compiler-cache" \
+    --entrypoint "$python" "$runtime" - /compiler-cache /compiler-cache "$plan_sha" "$image_sha" <<'PYTHON'
+import sys
+from pathlib import Path
+
+from nix_aws.compiler_cache import open_cache_volume
+
+directory, state, plan, image = sys.argv[1:]
+try:
+    with open_cache_volume(Path(directory) / (plan + ".json"), Path(state), plan, image):
+        print("Compiler cache preflight passed")
+except (OSError, ValueError) as error:
+    raise SystemExit(f"Compiler cache preflight failed: {error}") from None
+PYTHON
+}
+
+if [[ ${1:-} == --check-compiler-cache ]]; then
+  [[ $# == 4 ]] || exit 2
+  check_compiler_cache "$2" "$3" "$4"
+  exit
+fi
+
 runtime_dir=$1
 job=$2
 state=$3
@@ -27,22 +62,25 @@ mark() {
   printf '%s\n' "$1" > "$work/control/.completed"
   mv "$work/control/.completed" "$work/control/completed"
 }
+container_absent() {
+  local matches
+  matches=$(docker ps -a --filter "name=^/$1$" --format '{{.Names}}') && [[ -z "$matches" ]]
+}
 clean() {
   trap - EXIT
   if [[ -n "$monitor_pid" ]]; then kill "$monitor_pid" 2>/dev/null || true; wait "$monitor_pid" 2>/dev/null || true; fi
   docker rm -f "$builder" "$proxy" >/dev/null 2>&1 || true
   if [[ -n "$proxy_pid" ]]; then wait "$proxy_pid" 2>/dev/null || true; fi
   if [[ -n "$broker_pid" ]]; then
-    if ! docker inspect "$builder" >/dev/null 2>&1 && [[ -s "$work/control/lease-deadline" && ! -e "$work/control/completed" ]]; then
+    if container_absent "$builder" && [[ -s "$work/control/lease-deadline" && ! -e "$work/control/completed" ]]; then
       mark failed
       timeout 22 tail --pid="$broker_pid" -f /dev/null || true
     fi
     docker rm -f "$broker" >/dev/null 2>&1 || true
     wait "$broker_pid" 2>/dev/null || true
   fi
-  docker info --format '{{.ServerVersion}}' >/dev/null || return 1
   for name in "$builder" "$broker" "$proxy"; do
-    if docker inspect "$name" >/dev/null 2>&1; then return 1; fi
+    container_absent "$name" || return 1
   done
   rm -r -- "$work"
 }
@@ -89,6 +127,26 @@ healthy() {
 }
 healthy
 
+# Advertise only capacity that fits the approved VM, exchange, result copy and host reserve.
+python3 - "$profile" "$work/capacity.json" "$(stat -c %s "$runtime_dir/guest.raw")" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+profile = json.loads(Path(sys.argv[1]).read_text())
+limits = profile["limits"]
+guest_disk = profile.get("guest_disk_bytes", int(sys.argv[3]))
+result_disk = profile["output"]["max_bytes"]
+if (guest_disk < int(sys.argv[3]) or guest_disk + 2 * result_disk + 3 * 2**20 > limits["disk_bytes"]
+        or (profile["guest_memory_mib"] + 384) > limits["memory_mib"]
+        or not 4096 <= result_disk <= 4 * 2**30 or result_disk % 512):
+    raise SystemExit("VM, result exchange or memory does not fit the approved worker profile")
+Path(sys.argv[2]).write_text(json.dumps({
+    "guest_cpus": limits["cpus"], "guest_memory_mib": profile["guest_memory_mib"],
+    "guest_disk_bytes": guest_disk, "result_disk_bytes": result_disk,
+}))
+PY
+
 common=(--rm --pull=never --read-only --user 0:0 --cap-drop=ALL --security-opt=no-new-privileges
   --env PYTHONDONTWRITEBYTECODE=1 --env PYTHONPATH=/code --env "PATH=$qemu"
   --mount "type=bind,source=$runtime_dir/code,target=/code,readonly" --entrypoint "$python")
@@ -96,8 +154,10 @@ auth=$(jq -er .credential_directory "$config")
 docker run "${common[@]}" --name "$broker" --network=host --memory=256m --pids-limit=32 --cpus=1 \
   --mount "type=bind,source=$auth,target=/auth,readonly" \
   --mount "type=bind,source=$work/control,target=/control" --mount "type=bind,source=$work,target=/result,readonly" \
+  --mount "type=bind,source=$logs,target=/logs,readonly" \
   "$runtime" -m nix_aws worker serve-contained-lease --public-git --job "$job" \
   --credential /auth/worker-auth.json --control /control --nar /result/closure.export --wait "$lease_seconds" \
+  --console /logs/guest.log --capacity /result/capacity.json \
   > "$logs/broker.log" 2>&1 &
 broker_pid=$!
 for ((i=0;i<120;i++)); do
@@ -122,10 +182,13 @@ request.update(
     expression="/work/control/plan.json", expression_sha256=hashlib.sha256(raw).hexdigest(),
 )
 request["output"].update(store_path=result)
+resources = w / "control/resources.json"
+if resources.is_file():
+    request["output"]["max_bytes"] = json.loads(resources.read_text())["result_disk_bytes"]
 (w / "request.json").write_text(json.dumps(request))
 PY
 plan_sha=$(sha256sum "$work/control/plan.json" | cut -d ' ' -f1)
-test -s "$policy_dir/$plan_sha.json"
+check_compiler_cache "$runtime_dir" "$work" "$plan_sha"
 
 mapfile -t permit < <(jq -er '.egress_hosts[]' "$config")
 egress=()
@@ -161,6 +224,7 @@ fi
   while sleep 5; do
     if ! healthy; then
       printf '%s\n' 'Existing service check failed; stopping the isolated job.'
+      printf '%s\n' '{"reason":"host_pressure","cache_shutdown":"unconfirmed"}' > "$work/.host-stop"
       docker stop -t 2 "$builder" >/dev/null 2>&1 || true
       exit 1
     fi
@@ -168,16 +232,21 @@ fi
 ) &
 monitor_pid=$!
 outcome=failed
-if timeout --kill-after=5 "$((seconds + 15))" docker run "${common[@]}" "${opts[@]}" "$runtime" \
+if timeout --kill-after=5 "$((seconds + 45))" docker run "${common[@]}" "${opts[@]}" "$runtime" \
     -m nix_aws worker build-contained --request /work/request.json --lease-file /work/control/lease-deadline \
-    --worker-plan /work/control/plan.json --compiler-cache-policy-dir /compiler-policy --https-proxy /egress/proxy.sock; then
+    --worker-plan /work/control/plan.json --compiler-cache-policy-dir /compiler-policy \
+    --https-proxy /egress/proxy.sock --outcome-file /work/outcome.json; then
   outcome=success
 fi
-if docker inspect "$builder" >/dev/null 2>&1; then
+if ! container_absent "$builder"; then
   docker rm -f "$builder" >/dev/null
   outcome=failed
 fi
-if docker inspect "$builder" >/dev/null 2>&1; then exit 1; fi
+container_absent "$builder" || exit 1
+if [[ -f "$work/.host-stop" ]]; then
+  mv "$work/.host-stop" "$work/outcome.json"
+  outcome=failed
+fi
 mark "$outcome"
 broker_rc=0
 wait "$broker_pid" || broker_rc=$?

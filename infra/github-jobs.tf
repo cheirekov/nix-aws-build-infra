@@ -28,14 +28,39 @@ variable "github_hybrid_recipes" {
   default = {}
 }
 
+variable "github_spot_disks" {
+  description = "Approved EC2 build, result and maximum EBS GiB by repository."
+  type = map(object({
+    workspace_gib = number
+    result_gib    = number
+    max_ebs_gib   = number
+  }))
+  default = {}
+  validation {
+    condition = alltrue([
+      for spec in values(var.github_spot_disks) :
+      alltrue([for value in values(spec) : value >= 1 && value <= 1024 && value == floor(value)]) &&
+      spec.workspace_gib + 2 * spec.result_gib + 16 <= spec.max_ebs_gib
+    ])
+    error_message = "EC2 disk envelopes must fit the declared maximum, including the result, upload and base image."
+  }
+}
+
 variable "github_closure_projects" {
   description = "Repositories allowed to submit an evaluator-approved offline closure to explicitly trusted workers."
   type = map(object({
-    project                 = string
-    trusted_hosts           = set(string)
-    ttl_seconds             = optional(number, 900)
-    public_git_ttl_seconds  = optional(number)
-    public_git_max_attempts = optional(number, 2)
+    project                   = string
+    trusted_hosts             = set(string)
+    ttl_seconds               = optional(number, 900)
+    public_git_ttl_seconds    = optional(number)
+    public_git_max_attempts   = optional(number, 2)
+    public_git_review_seconds = optional(number)
+    public_git_resources = optional(object({
+      guest_cpus        = number
+      guest_memory_mib  = number
+      guest_disk_bytes  = number
+      result_disk_bytes = number
+    }))
   }))
   default = {}
   validation {
@@ -46,15 +71,35 @@ variable "github_closure_projects" {
       policy.ttl_seconds == floor(policy.ttl_seconds) && policy.ttl_seconds >= 1 && policy.ttl_seconds <= 1800 &&
       (policy.public_git_ttl_seconds == null ? true : (
         policy.public_git_ttl_seconds == floor(policy.public_git_ttl_seconds) &&
-        policy.public_git_ttl_seconds >= 1 && policy.public_git_ttl_seconds <= 43200
+        policy.public_git_ttl_seconds >= 1 && policy.public_git_ttl_seconds <= 86400
       )) &&
-      contains([1, 2], policy.public_git_max_attempts)
+      contains([1, 2], policy.public_git_max_attempts) &&
+      (policy.public_git_review_seconds == null ? true : (
+        policy.public_git_max_attempts == 1 &&
+        policy.public_git_review_seconds == floor(policy.public_git_review_seconds) &&
+        policy.public_git_review_seconds >= 300 &&
+        policy.public_git_review_seconds + 1800 < coalesce(policy.public_git_ttl_seconds, 0)
+      )) &&
+      (policy.public_git_resources == null ? true : (
+        policy.public_git_review_seconds != null &&
+        alltrue([for value in values(policy.public_git_resources) : value >= 1 && value == floor(value)]) &&
+        policy.public_git_resources.result_disk_bytes >= 4096 &&
+        policy.public_git_resources.result_disk_bytes <= 4294967296 &&
+        policy.public_git_resources.result_disk_bytes % 512 == 0 &&
+        policy.public_git_resources.guest_disk_bytes % 512 == 0
+      ))
     ])
     error_message = "Closure projects need explicit trusted hosts and bounded deadlines and attempts."
   }
 }
 
 locals {
+  github_closure_policies = {
+    for repo, policy in var.github_closure_projects : repo => {
+      for key, value in policy : key => value
+      if !contains(["public_git_review_seconds", "public_git_resources"], key) || value != null
+    }
+  }
   github_jobs_enabled    = var.github_checks_app_id != "" && var.github_checks_key_secret_arn != ""
   github_job_repos       = local.github_jobs_enabled ? var.allowed_repositories : {}
   github_hybrid_enabled  = local.github_jobs_enabled && local.shared_worker_publish && length(var.github_hybrid_recipes) > 0
@@ -145,16 +190,18 @@ resource "aws_lambda_function" "github_submit" {
   timeout          = 30
 
   environment {
-    variables = {
+    variables = merge({
       REPOSITORY              = "${var.github_owner}/${each.key}"
       REPOSITORY_ID           = tostring(each.value)
       BUILD_STATE_MACHINE_ARN = aws_sfn_state_machine.build.arn
       SUBMISSIONS_TABLE       = aws_dynamodb_table.github_submissions[0].name
       HYBRID_RECIPE           = jsonencode(try(var.github_hybrid_recipes[each.key], null))
-      HYBRID_CLOSURE_POLICY   = jsonencode(try(var.github_closure_projects[each.key], null))
+      HYBRID_CLOSURE_POLICY   = jsonencode(try(local.github_closure_policies[each.key], null))
       HYBRID_STAGING_BUCKET   = local.github_hybrid_enabled || local.github_closure_enabled ? aws_s3_bucket.shared_worker_staging[0].bucket : ""
       GITHUB_PROOF_ROLE_ARN   = aws_iam_role.github_submit[each.key].arn
-    }
+      }, contains(keys(var.github_spot_disks), each.key) ? {
+      SPOT_DISK_POLICY = jsonencode(var.github_spot_disks[each.key])
+    } : {})
   }
   lifecycle {
     precondition {

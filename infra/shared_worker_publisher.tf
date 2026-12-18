@@ -154,7 +154,40 @@ locals {
       ResultPath = "$.shared_candidate"
       Retry      = local.shared_worker_retry
       Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.shared_worker_error", Next = "SharedInfrastructureFailed" }]
-      Next       = "SharedPublish"
+      Next       = "SharedPublicationWindow"
+    }
+    SharedPublicationWindow = {
+      Type = "Choice"
+      Choices = [
+        {
+          Variable  = "$.shared_candidate.publication_window_open"
+          IsPresent = false
+          Next      = "SharedPublish"
+        },
+        {
+          Variable      = "$.shared_candidate.publication_window_open"
+          BooleanEquals = true
+          Next          = "SharedAdaptivePublish"
+        },
+      ]
+      Default = "SharedDeliveryWindowExpired"
+    }
+    SharedAdaptivePublish = {
+      Type       = "Task"
+      Resource   = one(aws_lambda_function.shared_worker_publisher[*].arn)
+      InputPath  = "$.shared_candidate"
+      ResultPath = "$.shared_receipt"
+      Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.shared_publish_error", Next = "SharedPublishFailed" }]
+      Next       = "SharedRecordPublication"
+    }
+    SharedDeliveryWindowExpired = {
+      Type = "Pass"
+      Result = {
+        state  = "cache_failed"
+        detail = { outcome = { reason = "delivery_deadline" } }
+      }
+      ResultPath = "$.shared_worker"
+      Next       = local.shared_failure_next
     }
     SharedPublish = {
       Type       = "Task"
@@ -206,6 +239,7 @@ locals {
         "shared_attempt.$"   = "$.shared_worker.attempt"
         state                = "completed"
         deduplicated         = false
+        cache_verified       = true
         "execution_policy.$" = "$.execution_policy"
         github_authorization = {
           "execution_arn.$" = "$$.Execution.Id"

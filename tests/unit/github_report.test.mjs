@@ -60,6 +60,18 @@ test("reports the exact SHA and updates the same Check on delivery retry", async
   assert.equal(writes[1].method, "PATCH");
   assert.ok(writes[1].url.endsWith("/13"));
   await publish({ github, execution_policy: "shared-closure", state: "completed",
-    shared_attempt: 0, result_path: "/nix/store/result" }, "42", privateKey);
+    shared_attempt: 0, cache_verified: true, result_path: "/nix/store/result" }, "42", privateKey);
   assert.equal(writes[2].payload.output.summary, "Reused signed result /nix/store/result");
+  await publish({ github, state: "completed", cache_verified: false,
+    result_path: "/nix/store/result" }, "42", privateKey);
+  assert.equal(writes[3].payload.conclusion, "failure");
+  await publish({ github, state: "completed", cache_verified: true, deduplicated: true,
+    deduplicated_state: "completed", result_path: "/nix/store/result" }, "42", privateKey);
+  assert.equal(writes[4].payload.conclusion, "success");
+  assert.equal(writes[4].payload.output.summary, "Reused signed result /nix/store/result");
+  await publish({ github, state: "failed", deduplicated: true,
+    deduplicated_state: "failed", error: { kind: "cache", message: "missing closure" } }, "42", privateKey);
+  assert.equal(writes[5].payload.conclusion, "failure");
+  assert.equal(writes[5].payload.output.summary,
+    "The result could not be published and read from the cache.");
 });

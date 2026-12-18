@@ -140,7 +140,10 @@ def approved_closure(event, repository_id, workload):
         "target": f".#{identity['attribute']}", "project": policy["project"],
         "ttl_seconds": (policy.get("public_git_ttl_seconds") if public_git else None) or policy["ttl_seconds"],
         "worker_plan": {field: values[field] for field in fields} | {"trusted_hosts": policy["trusted_hosts"]},
-    } | ({"max_attempts": policy.get("public_git_max_attempts", 2)} if public_git else {})
+    } | ({"max_attempts": policy.get("public_git_max_attempts", 2)} if public_git else {}) | (
+        {field: policy[f"public_git_{field}"] for field in ("review_seconds", "resources")
+         if public_git and policy.get(f"public_git_{field}") is not None}
+    )
 
 
 def record_submission(table, execution_arn, job):
@@ -207,6 +210,9 @@ def handler(event, _context):
         identity += [policy, recipe]
     elif closure is not None:
         identity += [policy, closure]
+    spot_disk = json.loads(os.environ["SPOT_DISK_POLICY"]) if policy == "aws-spot" and "SPOT_DISK_POLICY" in os.environ else None
+    if spot_disk is not None:
+        identity.append(spot_disk)
     job_id = "ci-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:40]
     # Include the target so matrix jobs in the same GitHub run stay independent.
     name = f"{job_id}-{run_id}-{run_attempt}"
@@ -240,6 +246,8 @@ def handler(event, _context):
     elif closure is not None:
         job.update(closure)
         job["execution_policy"] = "shared-closure"
+    elif spot_disk is not None:
+        job["spot_disk"] = spot_disk
     record_submission(os.environ["SUBMISSIONS_TABLE"], execution_arn, job)
     try:
         states.start_execution(stateMachineArn=machine, name=name, input=json.dumps(job))

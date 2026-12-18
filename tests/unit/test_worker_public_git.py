@@ -1,6 +1,8 @@
 import asyncio
 import hashlib
+import json
 import socket
+from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
@@ -8,7 +10,7 @@ import pytest
 from nix_aws import worker_egress
 from nix_aws.worker_bundle import git_plan_bytes
 from nix_aws.worker_client import run_contained_lease
-from nix_aws.worker_vm import OfflineBuild, VmLimits
+from nix_aws.worker_vm import OfflineBuild, ResultCapacityExceeded, VmLimits
 
 
 def plan():
@@ -42,6 +44,11 @@ def test_public_git_snapshot_is_digest_bound_and_has_no_input_device(tmp_path):
     payload = b"closure!"
     (tmp_path / "result.raw").write_bytes(b"NIXCLS01" + len(payload).to_bytes(8, "big") + payload)
     build.collect(tmp_path, limits.reserve_disk_bytes)
+    assert result.read_bytes() == payload
+    (tmp_path / "result.raw").write_bytes(b"NIXBIG01" + (8192).to_bytes(8, "big"))
+    with pytest.raises(ResultCapacityExceeded) as error:
+        build.collect(tmp_path, limits.reserve_disk_bytes)
+    assert (error.value.required_bytes, error.value.available_bytes) == (8192, 4096)
     assert result.read_bytes() == payload
 
 
@@ -77,6 +84,47 @@ def test_public_git_pickup_uses_only_the_lease_plan(tmp_path, monkeypatch, valid
         call("/release", lease="lease-1", stopped=True),
     ]
     client.download_closure_inputs.assert_not_called()
+
+
+@pytest.mark.parametrize("completion", ["failed", "success"])
+def test_adaptive_git_worker_reports_progress_and_waits_for_confirmed_drain(tmp_path, monkeypatch, completion):
+    approved = plan()
+    pin = hashlib.sha256(git_plan_bytes(approved)).hexdigest()
+    tick = [0.0]
+    job = "a" * 64
+    client = Mock()
+    outcome = {"cache_shutdown": "clean", "reason": "build_deadline"}
+    client.request.side_effect = [
+        {"state": "assigned", "job": job, "lease": "lease-1", "valid_for_seconds": 60, "adaptive": True,
+         "worker_plan": approved | {"expression_sha256": pin, "trusted_hosts": ["worker-1"]}},
+        {"valid_for_seconds": 60},
+        {"valid_for_seconds": 50, "drain_reason": "build_deadline"},
+        {"state": "failed"},
+    ]
+    console = tmp_path / "guest.log"
+
+    def sleep(seconds):
+        tick[0] += seconds
+        if tick[0] == 10:
+            console.write_text("test-app> [123/500] CXX obj/example.o\n")
+        if tick[0] == 60:
+            assert (tmp_path / "drain-reason").read_text() == "build_deadline"
+            assert client.request.call_count == 3
+            (tmp_path / "outcome.json").write_text(json.dumps(
+                outcome | ({"reason": "success"} if completion == "success" else {}),
+            ))
+            (tmp_path / "completed").write_text(completion)
+
+    monkeypatch.setattr("nix_aws.worker_client.time", SimpleNamespace(monotonic=lambda: tick[0], sleep=sleep))
+    assert run_contained_lease(client, job, tmp_path, tmp_path / "closure.export",
+                               wait_seconds=300, public_git=True, console=console) == {"job": job, "state": "failed"}
+    assert client.request.call_args_list == [
+        call("/claim", ready=True, protocol="public-git-v1", adaptive=True, job=job),
+        call("/renew", lease="lease-1", observation={"result_ready": False, "ninja": 123}),
+        call("/renew", lease="lease-1", observation={"result_ready": False, "ninja": 123}),
+        call("/release", lease="lease-1", stopped=True, outcome=outcome),
+    ]
+    client.upload_closure.assert_not_called()
 
 
 @pytest.mark.parametrize("destination", ["cache.nixos.org:80", "169.254.169.254:443", "codeload.github.com:443"])

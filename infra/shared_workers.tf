@@ -198,6 +198,7 @@ locals {
         "workload.$"         = "$.workload"
         state                = "failed"
         "worker_status.$"    = "$.shared_worker.state"
+        "shared_worker.$"    = "$.shared_worker"
         "execution_policy.$" = "$.execution_policy"
         github_authorization = {
           "execution_arn.$" = "$$.Execution.Id"
@@ -214,6 +215,7 @@ locals {
         { Variable = "$.shared_worker.state", StringEquals = "expired", Next = "SharedExpired" },
         { Variable = "$.shared_worker.state", StringEquals = "cache_failed", Next = "SharedCacheFailed" },
         { Variable = "$.shared_worker.state", StringEquals = "infrastructure_failed", Next = "SharedInfrastructureFailure" },
+        { Variable = "$.shared_worker.detail.outcome.reason", IsPresent = true, Next = "SharedWorkerReason" },
       ]
       Default = "SharedFailed"
     }
@@ -245,6 +247,10 @@ locals {
     SharedFailed = {
       Type  = "Fail"
       Error = "SharedWorkerAttemptLimit"
+    }
+    SharedWorkerReason = {
+      Type      = "Fail"
+      ErrorPath = "$.shared_worker.detail.outcome.reason"
     }
     SharedUnexpectedStatus = {
       Type  = "Fail"
