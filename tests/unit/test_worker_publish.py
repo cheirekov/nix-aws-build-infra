@@ -117,7 +117,15 @@ def test_closure_publisher_binds_the_result_to_the_trusted_attempt(fixture, tmp_
     with pytest.raises(PublicationRejected, match="accepted receipt"):
         worker_publisher_lambda._publish_closure(candidate, s3, "stage", tmp_path, cache, key, public)
     key.assert_not_called()
-    (tmp_path / "closure.export").unlink()
+    s3.get_object.side_effect = [{"Body": BytesIO(raw)}, {"Body": BytesIO(archive), "ContentLength": len(archive)}]
+    # A syntactically valid export with a different authenticated digest must
+    # also be rejected before reading the signing key.
+    with pytest.raises(PublicationRejected, match="accepted receipt"):
+        worker_publisher_lambda._publish_closure(
+            candidate | {"result_sha256": "0" * 64}, s3, "stage", tmp_path, cache, key, public,
+        )
+    key.assert_not_called()
+    assert not cache.exists()
     s3.get_object.side_effect = [{"Body": BytesIO(raw)}, {"Body": BytesIO(archive), "ContentLength": len(archive)}]
     assert worker_publisher_lambda._publish_closure(candidate, s3, "stage", tmp_path, cache, key, public) == manifest["root"]
     assert worker_publish.has_verified_closure(cache.as_uri(), manifest["root"], public)

@@ -10,12 +10,12 @@ from pathlib import Path
 from subprocess import CalledProcessError
 
 from .worker_publish import (
-    PublicationRejected,
     _STORE_PATH,
+    PublicationRejected,
     _nix,
     has_verified_closure,
     publish_s3_fixture,
-    publish_trusted_closure,
+    publish_trusted_stream,
 )
 
 
@@ -75,7 +75,6 @@ def _publish_closure(candidate, s3, bucket, workspace, cache, signing_key, publi
     from .worker_bundle import (
         GIT_PROTOCOL,
         PUBLIC_RESULT_LIMIT,
-        copy_and_hash,
         git_plan_bytes,
         validate_plan,
     )
@@ -119,14 +118,12 @@ def _publish_closure(candidate, s3, bucket, workspace, cache, signing_key, publi
         raise PublicationRejected("Result disagrees with the approved worker plan")
 
     if "result_disk_bytes" in candidate and shutil.disk_usage(workspace).free < 2 * size + 2**30:
-        raise PublicationRejected("Publisher lacks space for the archive, import and safety reserve")
+        raise PublicationRejected("Publisher lacks space for the import, signed cache and safety reserve")
     response = s3.get_object(Bucket=bucket, Key=f"attempts/{job}/{attempt}/{reference}/closure.export")
-    archive = workspace / "closure.export"
-    with response["Body"] as body, archive.open("xb") as output:
-        if response["ContentLength"] != size or copy_and_hash(body, output, size) != (size, sha256):
+    with response["Body"] as body:
+        if response["ContentLength"] != size:
             raise PublicationRejected("Staged closure disagrees with the accepted receipt")
-    return publish_trusted_closure(plan, archive, size, cache, signing_key, public_key,
-                                   consume_verified_archive="result_disk_bytes" in candidate)
+        return publish_trusted_stream(plan, body, size, cache, signing_key, public_key, receipt=(size, sha256))
 
 
 def publish_candidate(candidate, s3, secrets, config):
