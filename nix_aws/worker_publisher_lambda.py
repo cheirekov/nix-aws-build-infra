@@ -111,6 +111,7 @@ def _publish_closure(candidate, s3, bucket, workspace, cache, signing_key, publi
         GIT_PROTOCOL,
         PUBLIC_RESULT_LIMIT,
         git_plan_bytes,
+        publisher_workspace_bytes,
         result_parts,
         validate_plan,
     )
@@ -153,7 +154,7 @@ def _publish_closure(candidate, s3, bucket, workspace, cache, signing_key, publi
     if plan["system"] != candidate["system"] or candidate["target"] != f".#{plan['attribute']}":
         raise PublicationRejected("Result disagrees with the approved worker plan")
 
-    if "result_disk_bytes" in candidate and shutil.disk_usage(workspace).free < 2 * size + 2**30:
+    if "result_disk_bytes" in candidate and shutil.disk_usage(workspace).free < publisher_workspace_bytes(size):
         raise PublicationRejected("Publisher lacks space for the import, signed cache and safety reserve")
     prefix = f"attempts/{job}/{attempt}/{reference}"
     if "result_parts" in candidate:

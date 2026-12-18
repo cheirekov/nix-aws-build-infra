@@ -22,12 +22,18 @@ PUBLIC_REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,
 PUBLIC_RESULT_LIMIT = 4 * 1024**3
 PUBLIC_RESULT_PART_BYTES = 256 * 1024**2
 PUBLIC_RESULT_SEGMENT_THRESHOLD = 1024**3
+PUBLISHER_RESERVE_BYTES = 1024**3
 PUBLIC_GIT_TTL_LIMIT = 24 * 3600
 
 
 def result_parts(size):
     for index, offset in enumerate(range(0, size, PUBLIC_RESULT_PART_BYTES)):
         yield index, offset, min(PUBLIC_RESULT_PART_BYTES, size - offset)
+
+
+def publisher_workspace_bytes(result_bytes):
+    """Budget space for the imported store, signed NARs and filesystem overhead."""
+    return 2 * result_bytes + PUBLISHER_RESERVE_BYTES
 
 
 def size_result(store_path: str, store: str, *, reference: bool = False) -> dict:
@@ -59,6 +65,7 @@ def size_result(store_path: str, store: str, *, reference: bool = False) -> dict
         "source": "comparable_closure" if reference else "measured_nar_metadata",
         "store_path": store_path, "closure_paths": len(paths), "nar_bytes": nar_bytes,
         "suggested_result_disk_bytes": result_disk, "result_exchange_host_bytes": 2 * result_disk,
+        "publisher_workspace_bytes": publisher_workspace_bytes(result_disk - 16),
         "publisher_limit_bytes": PUBLIC_RESULT_LIMIT, "fits_current_publisher": result_disk <= PUBLIC_RESULT_LIMIT,
     }
 
