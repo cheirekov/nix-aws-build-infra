@@ -1001,6 +1001,34 @@ def test_spot_heartbeat_loss_checks_exact_cache_before_retry(orch, monkeypatch, 
         assert job["retry_skipped"] == "project cache verification is unavailable"
 
 
+@pytest.mark.parametrize("kind", ["cache", "timeout"])
+@pytest.mark.parametrize("cached", [True, False, None])
+def test_spot_reconciles_publication_without_reprovisioning(orch, monkeypatch, kind, cached):
+    mod, clients, _, _ = orch
+    path = "/nix/store/" + "a" * 32 + "-known-result"
+    lookup = mock.Mock(return_value=cached)
+    monkeypatch.setattr(mod, "verify_result_closure", lookup)
+    job = _attempt(out_path=path, result_path=path, build_state="failed",
+                   error={"kind": kind, "message": "worker failed before confirming publication"})
+    mod.retry_decision(job)
+    lookup.assert_called_once_with(path)
+    assert job["build_state"] == ("completed" if cached is True else "failed")
+    assert not job["retry_build"]
+    clients["ec2"].create_fleet.assert_not_called()
+
+
+def test_spot_reconciliation_does_not_accept_a_different_realized_output(orch, monkeypatch):
+    mod, _, _, _ = orch
+    lookup = mock.Mock(return_value=True)
+    monkeypatch.setattr(mod, "verify_result_closure", lookup)
+    job = _attempt(out_path="/nix/store/" + "a" * 32 + "-expected",
+                   result_path="/nix/store/" + "b" * 32 + "-different", build_state="failed",
+                   error={"kind": "cache", "message": "worker failed before confirmation"})
+    mod.retry_decision(job)
+    lookup.assert_not_called()
+    assert job["build_state"] == "failed" and not job["retry_build"]
+
+
 def test_spot_retry_keeps_parallelism_and_avoids_only_interrupted_pool(orch):
     mod, clients, _, _ = orch
     _mock_provision(orch)

@@ -228,6 +228,9 @@ fi
 
 if [[ "${run_mode}" == "build-job" ]]; then
   installable="$(jq -er .installable <<<"${run_config}")"
+  expires_at="$(jq -er '.expires_at | select(type == "number" and . > 0 and . == floor)' <<<"${run_config}")"
+  # shellcheck source=/dev/null
+  source /opt/nix-aws-build-infra/bin/publish-result.sh
   source_kind="$(jq -er .source_kind <<<"${run_config}")"
   source_ref="$(jq -er .source_ref <<<"${run_config}")"
   required_free_gib="$(jq -er '.required_free_gib // 0' <<<"${run_config}")"
@@ -235,12 +238,11 @@ if [[ "${run_mode}" == "build-job" ]]; then
   available_disk_bytes() {
     df -B1 --output=avail "$1" | tail -n 1
   }
-  job_dir=/run/nix-aws-job
+  job_dir=/nix/var/nix/nix-aws-job
   if ((required_free_gib > 0)); then
-    job_dir=/nix/var/nix/nix-aws-job
     available="$(available_disk_bytes /nix/store)"
     if [[ "$(stat -c %d /nix/store)" != "$(stat -c %d /tmp)" ]] ||
-        ((available < required_free_gib * 2**30)); then
+      ((available < required_free_gib * 2 ** 30)); then
       marker="$(jq -cn --argjson needed "$required_free_gib" --argjson available "$available" '
         {state:"failed", error:{kind:"resource_mismatch",message:"EC2 build filesystems cannot provide the approved disk capacity",
           required_free_gib:$needed, available_bytes:$available}}')"
@@ -336,8 +338,6 @@ if [[ "${run_mode}" == "build-job" ]]; then
     kind=cache
     printf '%s\n' cache_publish >"${phase_file}"
     log "job ${job_id} phase=cache_publish"
-    verify_flags=(--recursive)
-    verify_timeout=300
     if ((required_free_gib > 0)); then
       # Report the realized closure now that Nix knows its exact paths.
       if stats="$("${nix_bin_dir}/nix" path-info --json --recursive "${result_path}" |
@@ -346,8 +346,8 @@ if [[ "${run_mode}" == "build-job" ]]; then
         log "job ${job_id} phase=cache_publish estimated_result_gib=${estimated_result_gib} closure=${stats}"
         largest="$(jq -er .largest_nar_bytes <<<"${stats}")"
         available="$(available_disk_bytes "${job_dir}")"
-        required=$((largest + 128*2**20))
-        if (( available < required )); then
+        required=$((largest + 128 * 2 ** 20))
+        if ((available < required)); then
           kind=disk_space
           disk_failure="$(jq -cn --arg phase cache_publish --argjson free "$available" \
             --argjson required "$required" --argjson closure "$(jq -er .nar_bytes <<<"${stats}")" \
@@ -363,12 +363,12 @@ if [[ "${run_mode}" == "build-job" ]]; then
     if ((build_status == 0)); then
       # The post-build hook is best effort. Require the complete closure here,
       # even when nix build reused an already substituted output.
-      (
-        [[ "${result_path}" == /nix/store/* ]] &&
-          TMPDIR="${job_dir}" "${nix_bin_dir}/nix" copy --to "${cache_store_url}" "${result_path}" &&
-          aws_retry timeout "${verify_timeout}s" "${nix_bin_dir}/nix" store verify --store "${cache_url}" \
-            --sigs-needed 1 --option narinfo-cache-negative-ttl 0 "${verify_flags[@]}" "${result_path}"
-      ) 2>&1 | tee -a "${build_log}" || build_status=1
+      if ! publish_result "${expires_at}" "${nix_bin_dir}/nix" "${cache_store_url}" "${cache_url}" \
+        "${job_dir}" "${result_path}" 2>&1 | tee -a "${build_log}"; then
+        printf 'The worker could not verify the published closure within its approved window\n' |
+          tee -a "${build_log}"
+        build_status=1
+      fi
       if ((build_status == 0)); then
         log "job ${job_id} phase=cache_verified result=${result_path}"
       fi

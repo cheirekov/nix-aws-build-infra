@@ -977,8 +977,11 @@ def retry_decision(job):
     now = _now()
     job["retry_build"] = False
     disk_failure = job.get("build_state") == "failed" and failure.get("kind") in {"disk_space", "resource_mismatch"}
-    interrupted = job.get("build_state") == "failed" and failure.get("kind") in RETRYABLE_FAILURES
-    cached = _probe_retry_result(job) if interrupted or disk_failure else None
+    verify_after_failure = (
+        job.get("build_state") == "failed"
+        and failure.get("kind") in RETRYABLE_FAILURES | {"cache", "timeout"}
+    )
+    cached = _probe_retry_result(job) if verify_after_failure or disk_failure else None
     if cached == "hit":
         return job
     if disk_failure:
@@ -1023,7 +1026,10 @@ def retry_decision(job):
 
 
 def _probe_retry_result(job):
-    result = job.get("out_path") or job.get("result_path")
+    expected, realized = job.get("out_path"), job.get("result_path")
+    if expected and realized and expected != realized:
+        return "unavailable"
+    result = expected or realized
     if not CACHE_VERIFIER_ARN or not isinstance(result, str) or not _STORE_PATH.fullmatch(result):
         return "unavailable"
     cached = verify_result_closure(result)
