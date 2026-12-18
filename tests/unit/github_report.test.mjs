@@ -74,4 +74,8 @@ test("reports the exact SHA and updates the same Check on delivery retry", async
   assert.equal(writes[5].payload.conclusion, "failure");
   assert.equal(writes[5].payload.output.summary,
     "The result could not be published and read from the cache.");
+  await publish({ github, state: "failed", error: { kind: "disk_space", message: "private disk log" },
+    operator_action: { reason: "disk_capacity" } }, "42", privateKey);
+  assert.match(writes[6].payload.output.summary, /Review the disk budget and check the cache/);
+  assert.ok(!JSON.stringify(writes).includes("private disk log"));
 });

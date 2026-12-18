@@ -76,12 +76,15 @@ export async function publish(job, appId, privateKey) {
     || (job.deduplicated && job.deduplicated_state === "completed");
   const deduplicatedActive = job.deduplicated
     && !["completed", "failed"].includes(job.deduplicated_state);
-  const summary = completed
+  const outcome = completed
     ? `${reused ? "Reused signed result" : "Published"} ${job.result_path}`
     : deduplicatedActive
       ? "An equivalent build is already active. See its originating GitHub Actions run."
       : (Object.hasOwn(reasons, reason) ? reasons[reason]
         : "AWS could not complete the build. See the Step Functions execution.");
+  const summary = !completed && job.operator_action?.reason === "disk_capacity"
+    ? `${outcome} Review the disk budget and check the cache before submitting another build.`
+    : outcome;
   const check = {
     name, external_id: execution, status: "completed", conclusion: completed ? "success" : "failure",
     details_url: `https://github.com/${repository}/actions/runs/${runId}`,
