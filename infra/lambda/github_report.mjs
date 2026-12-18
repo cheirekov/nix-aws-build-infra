@@ -66,6 +66,7 @@ export async function publish(job, appId, privateKey) {
     host_pressure: "The worker stopped to protect the host's available resources.",
     shutdown_unconfirmed: "The worker could not confirm an orderly guest shutdown.",
     transfer_failed: "The worker could not transfer the result within the approved window.",
+    delivery_retry: "Delivery could not finish after retrying the retained result.",
     delivery_deadline: "The staged result needs a fresh publication window.",
     result_too_large: "The build finished but the closure exceeded its result disk capacity.",
     guest_memory_unverified: "Guest memory protection could no longer be verified.",
