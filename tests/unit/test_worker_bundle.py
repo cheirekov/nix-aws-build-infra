@@ -19,7 +19,10 @@ def test_result_sizing_reports_reference_headroom_and_unknown_metadata(monkeypat
     assert ref["source"] == "comparable_closure"
     assert 2 * 2**30 < ref["suggested_result_disk_bytes"] < 4 * 2**30
     assert ref["result_exchange_host_bytes"] == 2 * ref["suggested_result_disk_bytes"]
-    assert ref["publisher_workspace_bytes"] == 2 * (ref["suggested_result_disk_bytes"] - 16) + 2**30
+    largest_with_headroom = 1720195400 + (1720195400 + 3) // 4
+    assert ref["publisher_workspace_bytes"] == (
+        ref["suggested_result_disk_bytes"] - 16 + largest_with_headroom + largest_with_headroom // 100 + 2**30
+    )
     assert worker_bundle.size_result(path, "local")["source"] == "unknown"
     assert all(call.args[0][3] == "path-info" for call in runner.call_args_list)
 

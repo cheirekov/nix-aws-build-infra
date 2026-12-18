@@ -215,7 +215,7 @@ run "offline_closure_checks_cache_before_queueing" {
           guest_cpus        = 8
           guest_memory_mib  = 49152
           guest_disk_bytes  = 257698037760
-          result_disk_bytes = 4294967296
+          result_disk_bytes = 8589934592
         }
       }
     }
@@ -232,7 +232,7 @@ run "offline_closure_checks_cache_before_queueing" {
       local.shared_publication_states.SharedReportPublished.Parameters["execution_policy.$"] == "$.execution_policy" &&
       aws_apigatewayv2_route.shared_workers["closure-inputs"].route_key == "POST /closure-inputs" &&
       aws_apigatewayv2_route.shared_workers["closure-result"].route_key == "POST /closure-result" &&
-      jsondecode(aws_lambda_function.github_submit["nix-aws-build-infra"].environment[0].variables.HYBRID_CLOSURE_POLICY).public_git_resources.result_disk_bytes == 4294967296 &&
+      jsondecode(aws_lambda_function.github_submit["nix-aws-build-infra"].environment[0].variables.HYBRID_CLOSURE_POLICY).public_git_resources.result_disk_bytes == 8589934592 &&
       jsondecode(aws_lambda_function.github_submit["nix-aws-build-infra"].environment[0].variables.SPOT_DISK_POLICY).max_ebs_gib == 250 &&
       aws_lambda_function.shared_worker_publisher[0].ephemeral_storage[0].size == 10240
     )

@@ -83,7 +83,7 @@ variable "github_closure_projects" {
         policy.public_git_review_seconds != null &&
         alltrue([for value in values(policy.public_git_resources) : value >= 1 && value == floor(value)]) &&
         policy.public_git_resources.result_disk_bytes >= 4096 &&
-        policy.public_git_resources.result_disk_bytes <= 4294967296 &&
+        policy.public_git_resources.result_disk_bytes <= 8589934592 &&
         policy.public_git_resources.result_disk_bytes % 512 == 0 &&
         policy.public_git_resources.guest_disk_bytes % 512 == 0
       ))

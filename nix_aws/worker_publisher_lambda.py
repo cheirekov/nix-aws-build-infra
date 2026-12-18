@@ -8,11 +8,13 @@ import shutil
 import tempfile
 from pathlib import Path
 from subprocess import CalledProcessError
+from urllib.parse import quote
 
 from .worker_publish import (
     _STORE_PATH,
     PublicationRejected,
     _nix,
+    _verify_cache,
     has_verified_closure,
     publish_s3_fixture,
     publish_trusted_stream,
@@ -75,6 +77,13 @@ def _publish_cache(s3, bucket, cache, root, cache_url, allowed_keys):
     _put_if_missing(s3, bucket, "nix-cache-info", cache / "nix-cache-info")
     for archive in sorted((cache / "nar").iterdir()):
         _put_if_missing(s3, bucket, f"nar/{archive.name}", archive)
+    for path in _dependency_order(source):
+        name = Path(path).name.split("-", 1)[0] + ".narinfo"
+        _put_if_missing(s3, bucket, name, cache / name)
+    _verify_delivered_cache(source, root, cache_url, allowed_keys)
+
+
+def _dependency_order(source):
     pending = dict(source)
     while pending:
         ready = [path for path, meta in pending.items()
@@ -82,10 +91,11 @@ def _publish_cache(s3, bucket, cache, root, cache_url, allowed_keys):
         if not ready:
             raise PublicationRejected("Cache fixture contains a reference cycle")
         for path in ready:
-            name = Path(path).name.split("-", 1)[0] + ".narinfo"
-            _put_if_missing(s3, bucket, name, cache / name)
             del pending[path]
+            yield path
 
+
+def _verify_delivered_cache(source, root, cache_url, allowed_keys):
     remote = ("--store", cache_url, "--option", "narinfo-cache-negative-ttl", "0",
               "--option", "narinfo-cache-positive-ttl", "0", "--option", "download-attempts", "2",
               "--option", "trusted-public-keys", allowed_keys,
@@ -106,10 +116,43 @@ def _publish_cache(s3, bucket, cache, root, cache_url, allowed_keys):
         raise CacheUnavailable("Project cache did not verify the signed closure") from exc
 
 
-def _publish_closure(candidate, s3, bucket, workspace, cache, signing_key, public_key):
+def _deliver_closure(s3, config, source, root, paths, cache, signing_key, public_key):
+    from .worker_bundle import PUBLISHER_RESERVE_BYTES
+
+    cache.mkdir()
+    # Leave room for the largest single compressed NAR, including overhead
+    # for an incompressible input and space for the local filesystem.
+    largest = max(meta["narSize"] for meta in paths.values())
+    if shutil.disk_usage(cache).free < largest + largest // 100 + PUBLISHER_RESERVE_BYTES:
+        raise PublicationRejected("Publisher lacks space for the largest NAR and safety reserve")
+    key_path = signing_key()
+    with key_path.open("rb") as private:
+        if _nix("key", "convert-secret-to-public", stdin=private) != public_key:
+            raise PublicationRejected("Signing key does not match the authorized public key")
+    destination = f"{cache.as_uri()}?secret-key={quote(str(key_path.resolve()), safe='/')}&compression=zstd"
+    bucket = config["PROJECT_CACHE_BUCKET"]
+    for index, path in enumerate(_dependency_order(paths)):
+        _nix("copy", "--from", source, "--to", destination, "--no-recursive", "--no-check-sigs", path)
+        _verify_cache(cache, {path: paths[path]}, public_key)
+        name = Path(path).name.split("-", 1)[0] + ".narinfo"
+        url, = (line[5:] for line in (cache / name).read_text().splitlines() if line.startswith("URL: "))
+        if not re.fullmatch(r"nar/[0-9a-z]+\.nar\.zst", url):
+            raise PublicationRejected("Invalid generated NAR URL")
+        if (cache / url).stat().st_size > 5_000_000_000:
+            raise PublicationRejected("A compressed NAR exceeds the single-object upload limit")
+        if index == 0:
+            _put_if_missing(s3, bucket, "nix-cache-info", cache / "nix-cache-info")
+        _put_if_missing(s3, bucket, url, cache / url)
+        _put_if_missing(s3, bucket, name, cache / name)
+        (cache / url).unlink()
+    _verify_delivered_cache(paths, root, config["PROJECT_CACHE_URL"], config["PROJECT_CACHE_KEYS"])
+
+
+def _publish_closure(candidate, s3, bucket, workspace, cache, signing_key, public_key, *, deliver=None):
     from .worker_bundle import (
         GIT_PROTOCOL,
         PUBLIC_RESULT_LIMIT,
+        PUBLISHER_RESERVE_BYTES,
         git_plan_bytes,
         publisher_workspace_bytes,
         result_parts,
@@ -154,7 +197,8 @@ def _publish_closure(candidate, s3, bucket, workspace, cache, signing_key, publi
     if plan["system"] != candidate["system"] or candidate["target"] != f".#{plan['attribute']}":
         raise PublicationRejected("Result disagrees with the approved worker plan")
 
-    if "result_disk_bytes" in candidate and shutil.disk_usage(workspace).free < publisher_workspace_bytes(size):
+    required = size + PUBLISHER_RESERVE_BYTES if deliver else publisher_workspace_bytes(size)
+    if "result_disk_bytes" in candidate and shutil.disk_usage(workspace).free < required:
         raise PublicationRejected("Publisher lacks space for the import, signed cache and safety reserve")
     prefix = f"attempts/{job}/{attempt}/{reference}"
     if "result_parts" in candidate:
@@ -169,14 +213,16 @@ def _publish_closure(candidate, s3, bucket, workspace, cache, signing_key, publi
             for index, _, length in ranges
         ))
         try:
-            return publish_trusted_stream(plan, stream, size, cache, signing_key, public_key, receipt=(size, sha256))
+            return publish_trusted_stream(plan, stream, size, cache, signing_key, public_key,
+                                          receipt=(size, sha256), deliver=deliver)
         finally:
             stream.close()
     response = s3.get_object(Bucket=bucket, Key=f"{prefix}/closure.export")
     with response["Body"] as body:
         if response["ContentLength"] != size:
             raise PublicationRejected("Staged closure disagrees with the accepted receipt")
-        return publish_trusted_stream(plan, body, size, cache, signing_key, public_key, receipt=(size, sha256))
+        return publish_trusted_stream(plan, body, size, cache, signing_key, public_key,
+                                      receipt=(size, sha256), deliver=deliver)
 
 
 def publish_candidate(candidate, s3, secrets, config):
@@ -196,12 +242,15 @@ def publish_candidate(candidate, s3, secrets, config):
         bucket = config["STAGING_BUCKET"]
         public = config["PUBLISHER_PUBLIC_KEY"]
         if "result_sha256" in candidate:
-            root = _publish_closure(candidate, s3, bucket, workspace, cache, signing_key, public)
+            def deliver(*args):
+                _deliver_closure(s3, config, *args)
+
+            root = _publish_closure(candidate, s3, bucket, workspace, cache, signing_key, public, deliver=deliver)
             receipt["result_sha256"] = candidate["result_sha256"]
         else:
             root = publish_s3_fixture(candidate, s3, bucket, cache, signing_key, public)
-        _publish_cache(s3, config["PROJECT_CACHE_BUCKET"], cache, root,
-                       config["PROJECT_CACHE_URL"], config["PROJECT_CACHE_KEYS"])
+            _publish_cache(s3, config["PROJECT_CACHE_BUCKET"], cache, root,
+                           config["PROJECT_CACHE_URL"], config["PROJECT_CACHE_KEYS"])
     return receipt | {"store_path": root}
 
 

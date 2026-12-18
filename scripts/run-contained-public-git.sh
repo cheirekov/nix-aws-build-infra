@@ -170,7 +170,7 @@ guest_disk = profile.get("guest_disk_bytes", int(sys.argv[3]))
 result_disk = profile["output"]["max_bytes"]
 if (guest_disk < int(sys.argv[3]) or guest_disk + 2 * result_disk + 3 * 2**20 > limits["disk_bytes"]
         or (profile["guest_memory_mib"] + 384) > limits["memory_mib"]
-        or not 4096 <= result_disk <= 4 * 2**30 or result_disk % 512):
+        or not 4096 <= result_disk <= 8 * 2**30 or result_disk % 512):
     raise SystemExit("VM, result exchange or memory does not fit the approved worker profile")
 Path(sys.argv[2]).write_text(json.dumps({
     "guest_cpus": limits["cpus"], "guest_memory_mib": profile["guest_memory_mib"],

@@ -220,11 +220,13 @@ def publish_trusted_closure(plan, archive: Path, max_bytes: int, cache: Path,
 
 
 def publish_trusted_stream(plan, source, max_bytes: int, cache: Path,
-                           secret_key: Path | Callable[[], Path], public_key: str, *, receipt=None) -> str:
+                           secret_key: Path | Callable[[], Path], public_key: str, *, receipt=None,
+                           deliver=None) -> str:
     from .worker_bundle import (
         GIT_PROTOCOL,
         MAX_BUNDLE_BYTES,
         MAX_INPUT_PATHS,
+        PUBLIC_RESULT_LIMIT,
         copy_and_hash,
         validate_git_plan,
         validate_plan,
@@ -232,9 +234,11 @@ def publish_trusted_stream(plan, source, max_bytes: int, cache: Path,
 
     if plan.get("protocol") == GIT_PROTOCOL:
         validate_git_plan(plan)
+        limit = PUBLIC_RESULT_LIMIT
     else:
         validate_plan(plan)
-    if not 1 <= max_bytes <= MAX_BUNDLE_BYTES:
+        limit = MAX_BUNDLE_BYTES
+    if not 1 <= max_bytes <= limit:
         raise PublicationRejected("Invalid trusted result size limit")
     root = plan["store_path"]
     with tempfile.TemporaryDirectory(prefix="nix-worker-closure-") as directory:
@@ -259,7 +263,10 @@ def publish_trusted_stream(plan, source, max_bytes: int, cache: Path,
         _closure({"root": root, "paths": paths}, max_bytes, MAX_INPUT_PATHS)
         _nix("--store", store, "store", "verify", "--no-trust", "--recursive", root)
         compression = "zstd" if max_bytes > 512 * 2**20 else None
-        _publish_verified_store(store, root, paths, cache, secret_key, public_key, compression=compression)
+        if deliver is None:
+            _publish_verified_store(store, root, paths, cache, secret_key, public_key, compression=compression)
+        else:
+            deliver(store, root, paths, cache, secret_key, public_key)
     return root
 
 

@@ -19,7 +19,7 @@ MAX_INPUT_PATHS = 4096
 SHARED_INPUT_BYTES = 512 * 1024**2
 GIT_PROTOCOL = "public-git-v1"
 PUBLIC_REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
-PUBLIC_RESULT_LIMIT = 4 * 1024**3
+PUBLIC_RESULT_LIMIT = 8 * 1024**3
 PUBLIC_RESULT_PART_BYTES = 256 * 1024**2
 PUBLIC_RESULT_SEGMENT_THRESHOLD = 1024**3
 PUBLISHER_RESERVE_BYTES = 1024**3
@@ -31,9 +31,10 @@ def result_parts(size):
         yield index, offset, min(PUBLIC_RESULT_PART_BYTES, size - offset)
 
 
-def publisher_workspace_bytes(result_bytes):
-    """Budget space for the imported store, signed NARs and filesystem overhead."""
-    return 2 * result_bytes + PUBLISHER_RESERVE_BYTES
+def publisher_workspace_bytes(result_bytes, largest_nar_bytes=None):
+    """Budget the imported store, one signed NAR and filesystem overhead."""
+    largest = result_bytes if largest_nar_bytes is None else largest_nar_bytes
+    return result_bytes + largest + largest // 100 + PUBLISHER_RESERVE_BYTES
 
 
 def size_result(store_path: str, store: str, *, reference: bool = False) -> dict:
@@ -53,19 +54,22 @@ def size_result(store_path: str, store: str, *, reference: bool = False) -> dict
     paths = json.loads(query.stdout)
     if not isinstance(paths, dict) or store_path not in paths:
         raise ValueError("Nix path-info did not return the requested closure")
-    nar_bytes = 0
+    nar_sizes = []
     for path, metadata in paths.items():
         if not STORE_PATH.fullmatch(path) or type(metadata.get("narSize")) is not int or metadata["narSize"] < 1:
             raise ValueError("Incomplete NAR size metadata")
-        nar_bytes += metadata["narSize"]
+        nar_sizes.append(metadata["narSize"])
+    nar_bytes, largest = sum(nar_sizes), max(nar_sizes)
     # Include framing and headroom. A similar build is only a capacity estimate.
     margin = max(64 * 2**20, (nar_bytes + 3) // 4) if reference else 64 * 2**20
     result_disk = ((nar_bytes + margin + 16 + 511) // 512) * 512
     return {
         "source": "comparable_closure" if reference else "measured_nar_metadata",
-        "store_path": store_path, "closure_paths": len(paths), "nar_bytes": nar_bytes,
+        "store_path": store_path, "closure_paths": len(paths), "nar_bytes": nar_bytes, "largest_nar_bytes": largest,
         "suggested_result_disk_bytes": result_disk, "result_exchange_host_bytes": 2 * result_disk,
-        "publisher_workspace_bytes": publisher_workspace_bytes(result_disk - 16),
+        "publisher_workspace_bytes": publisher_workspace_bytes(
+            result_disk - 16, largest + (margin if reference else 0),
+        ),
         "publisher_limit_bytes": PUBLIC_RESULT_LIMIT, "fits_current_publisher": result_disk <= PUBLIC_RESULT_LIMIT,
     }
 

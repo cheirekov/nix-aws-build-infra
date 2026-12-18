@@ -229,6 +229,30 @@ def test_segmented_result_imports_and_restores_the_signed_closure(fixture, tmp_p
     assert published == root and len(parts) > 1
     restore(root, cache, public, tmp_path / "restored")
 
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    writes = []
+
+    def put_object(*, Bucket, Key, Body, IfNoneMatch):
+        assert Bucket == "project" and IfNoneMatch == "*"
+        writes.append(Key)
+        if Key.startswith("nar/"):
+            assert len(list(Path(Body.name).parent.iterdir())) == 1
+        target = remote / Key
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(Body.read())
+
+    s3.put_object.side_effect = put_object
+    config = {"STAGING_BUCKET": "stage", "PROJECT_CACHE_BUCKET": "project",
+              "PROJECT_CACHE_URL": remote.as_uri(), "PROJECT_CACHE_KEYS": public,
+              "PUBLISHER_PUBLIC_KEY": public, "PUBLISHER_SECRET_ARN": "fixture"}
+    secrets = Mock()
+    secrets.get_secret_value.return_value = {"SecretString": secret.read_text()}
+    receipt = worker_publisher_lambda.publish_candidate(candidate, s3, secrets, config)
+    assert receipt["store_path"] == root
+    assert writes[-1] == Path(root).name.split("-", 1)[0] + ".narinfo"
+    restore(root, remote, public, tmp_path / "remote-consumer")
+
 
 def test_refuse_tampering_old_stage_and_cross_project(fixture):
     candidate, manifest, staging, cache, secret, public = fixture

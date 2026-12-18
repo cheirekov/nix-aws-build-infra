@@ -223,11 +223,13 @@ The public Git route accepts a static x86_64 output. Existing projects use a
 2 GiB result limit. An adaptive project can declare `public_git_resources`
 with `guest_cpus`, `guest_memory_mib`, `guest_disk_bytes` and
 `result_disk_bytes`. The latter includes the exchange header and can be up
-to 4 GiB with the updated guest, worker, coordinator and publisher. The
+to 8 GiB with the updated worker, coordinator and publisher. The
 worker advertises a profile that fits its host reserve before claiming. The
 publisher verifies the attempt, archive digest and result closure, then
 publishes NARs before their narinfo records. The signed cache check runs before
-queueing a new worker.
+queueing a new worker. The publisher needs space for the unpacked closure,
+its largest individual NAR and a reserve. Check all three before increasing
+a project's exchange budget.
 
 Preflight each configured substituter through the worker's HTTPS proxy.
 If a cache responds with a redirect, include its exact approved backend
