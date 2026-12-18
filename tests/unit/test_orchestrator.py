@@ -960,6 +960,24 @@ def test_build_to_end_checks_cache_cost_and_deadline_before_growing_disk(
         assert job["operator_action"]["proposal"]["state"] == "approval_required"
 
 
+@pytest.mark.parametrize("cached", [True, False, None])
+def test_spot_heartbeat_loss_checks_exact_cache_before_retry(orch, monkeypatch, cached):
+    mod, clients, _, _ = orch
+    path = "/nix/store/" + "a" * 32 + "-known-result"
+    lookup = mock.Mock(return_value=cached)
+    monkeypatch.setattr(mod, "verify_result_closure", lookup)
+    job = _attempt(out_path=path, build_state="failed",
+                   error={"kind": "heartbeat_lost", "message": "worker heartbeat expired"})
+    mod.retry_decision(job)
+    lookup.assert_called_once_with(path)
+    assert job["retry_build"] is (cached is False)
+    clients["ec2"].create_fleet.assert_not_called()
+    if cached is True:
+        assert job["build_state"] == "completed" and job["result_path"] == path
+    if cached is None:
+        assert job["retry_skipped"] == "project cache verification is unavailable"
+
+
 def test_spot_retry_keeps_parallelism_and_avoids_only_interrupted_pool(orch):
     mod, clients, _, _ = orch
     _mock_provision(orch)

@@ -956,7 +956,12 @@ def retry_decision(job):
     )
     now = _now()
     job["retry_build"] = False
-    if job.get("build_state") == "failed" and failure.get("kind") in {"disk_space", "resource_mismatch"}:
+    disk_failure = job.get("build_state") == "failed" and failure.get("kind") in {"disk_space", "resource_mismatch"}
+    interrupted = job.get("build_state") == "failed" and failure.get("kind") in RETRYABLE_FAILURES
+    cached = _probe_retry_result(job) if interrupted or disk_failure else None
+    if cached == "hit":
+        return job
+    if disk_failure:
         job["operator_action"] = {
             "reason": "disk_capacity",
             "next": "review_disk_envelope",
@@ -969,9 +974,15 @@ def retry_decision(job):
         job["retry_skipped"] = "the current disk envelope cannot safely repeat this attempt"
         if (job.get("build_to_end") is True and proposal and proposal["state"] == "approval_required"
                 and job["attempts"] < MAX_ATTEMPTS):
-            _authorize_disk_recovery(job, proposal, now)
+            if cached == "miss":
+                _authorize_disk_recovery(job, proposal, now)
+            else:
+                job["retry_skipped"] = "project cache verification is unavailable or has no exact result path"
         return job
     if eligible:
+        if cached == "unknown":
+            job["retry_skipped"] = "project cache verification is unavailable"
+            return job
         metrics = job.get("attempt_metrics", {}).get(str(job["attempts"]), {})
         observed = metrics.get("seconds")
         if type(observed) is not int or observed < 0:
@@ -991,21 +1002,21 @@ def retry_decision(job):
     return job
 
 
-def _authorize_disk_recovery(job, proposal, now):
+def _probe_retry_result(job):
     result = job.get("out_path") or job.get("result_path")
-    if not isinstance(result, str) or not _STORE_PATH.fullmatch(result):
-        job["retry_skipped"] = "cannot identify an exact result to verify before a disk retry"
-        return
-    cached = verify_result_closure(result) if CACHE_VERIFIER_ARN else None
+    if not CACHE_VERIFIER_ARN or not isinstance(result, str) or not _STORE_PATH.fullmatch(result):
+        return "unavailable"
+    cached = verify_result_closure(result)
     if cached is True:
         job.update(build_state="completed", result_path=result, result_cache_verified=True)
         job.pop("operator_action", None)
         job.pop("retry_skipped", None)
         job.pop("error", None)
-        return
-    if cached is not False:
-        job["retry_skipped"] = "project cache verification is unavailable"
-        return
+        return "hit"
+    return "miss" if cached is False else "unknown"
+
+
+def _authorize_disk_recovery(job, proposal, now):
     observed = max(0, now - int(job.get("started_at", now)))
     required = max(MIN_RETRY_SECONDS, observed + STARTUP_GRACE_SECONDS)
     remaining = job["build_deadline"] - now

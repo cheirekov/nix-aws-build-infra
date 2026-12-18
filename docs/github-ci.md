@@ -300,6 +300,10 @@ the signed cache. A verified hit completes without a new instance. A confirmed
 miss can use the larger measured disk after cleanup if time and reserved
 budget cover a comparable cold attempt. An unverified cache or insufficient
 capacity leaves the proposal in job status for the operator.
+For interrupted attempts with an exact result path, the orchestrator also
+checks the signed cache before spending on a replacement. A hit completes
+through normal worker cleanup. A cache verification error skips an automatic
+retry. A confirmed miss still has to fit the original retry policy.
 
 For a running orchestrated CLI job, use `nix-aws job cancel JOB_ID`.
 The request applies only to that Step Functions execution. The orchestrator
