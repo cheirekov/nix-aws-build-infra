@@ -45,6 +45,8 @@ if [[ "${run_mode}" == "build-job" ]]; then
   fi
   status_parameter="${job_parameter}/status"
   heartbeat_pid=
+  phase_file="/run/nix-aws-job-phase"
+  printf '%s\n' bootstrap >"${phase_file}"
   status_published=false
   # Invoked by the EXIT trap below.
   # shellcheck disable=SC2329
@@ -68,8 +70,14 @@ if [[ "${run_mode}" == "build-job" ]]; then
     (
       trap - EXIT
       while true; do
+        phase="$(cat "${phase_file}" 2>/dev/null || printf bootstrap)"
+        bytes=0
+        if [[ "${phase}" == nix_build ]]; then
+          bytes="$(stat -Lc %s /run/nix-aws-job-build-log 2>/dev/null || printf 0)"
+        fi
+        heartbeat="$(jq -cn --arg phase "${phase}" --argjson bytes "${bytes}" '{phase:$phase,log_bytes:$bytes}')"
         AWS_MAX_ATTEMPTS=2 timeout 15s aws ssm put-parameter --region "${aws_region}" \
-          --name "${job_parameter}/heartbeat" --type String --value alive --overwrite >/dev/null ||
+          --name "${job_parameter}/heartbeat" --type String --value "${heartbeat}" --overwrite >/dev/null ||
           log "could not write worker heartbeat"
         sleep 60
       done
@@ -241,6 +249,7 @@ if [[ "${run_mode}" == "build-job" ]]; then
   fi
   install -d -m 0755 "${job_dir}"
   src="${job_dir}/src"
+  printf '%s\n' source >"${phase_file}"
   if [[ "${source_kind}" == "s3" ]]; then
     aws_retry aws s3 cp "s3://${cache_bucket}/${source_ref}" "${job_dir}/src.tar.zst" --region "${aws_region}"
     install -d -m 0755 "${src}"
@@ -259,6 +268,7 @@ if [[ "${run_mode}" == "build-job" ]]; then
   fi
   log "job ${job_id} building ${installable} (source ${source_kind})"
   build_log="${job_dir}/build.log"
+  ln -sfn "${build_log}" /run/nix-aws-job-build-log
   oom_kills() {
     local service group events
     for service in nix-aws-runner.service nix-daemon.service; do
@@ -284,6 +294,7 @@ if [[ "${run_mode}" == "build-job" ]]; then
     cd "${src}"
   fi
   set +e
+  printf '%s\n' nix_build >"${phase_file}"
   log "job ${job_id} phase=nix_build"
   PATH="${runner_path}" nix build "${nix_flags[@]}" "${installable}" --out-link "${job_dir}/result" </dev/null 2>&1 | tee "${build_log}"
   build_status=${PIPESTATUS[0]}
@@ -299,6 +310,7 @@ if [[ "${run_mode}" == "build-job" ]]; then
     kind=disk_space
   fi
   if ((build_status == 0)) && [[ "${source_kind}" == "github" ]]; then
+    printf '%s\n' verification >"${phase_file}"
     verification="$(jq -r '.verification // ""' <<<"${run_config}")"
     if [[ -n "${verification}" ]]; then
       script="$(realpath -e -- "${src}/${verification}" || true)"
@@ -319,6 +331,7 @@ if [[ "${run_mode}" == "build-job" ]]; then
   fi
   if ((build_status == 0)); then
     kind=cache
+    printf '%s\n' cache_publish >"${phase_file}"
     log "job ${job_id} phase=cache_publish"
     verify_flags=(--recursive)
     verify_timeout=300

@@ -37,6 +37,7 @@ CAPACITY_RETRY_DELAYS = (60, 120, 240)
 CAPACITY_ERROR_CODES = {"UnfulfillableCapacity", "InsufficientInstanceCapacity"}
 STARTUP_GRACE_SECONDS = 8 * 60
 HEARTBEAT_TIMEOUT_SECONDS = 3 * 60
+QUIET_BUILD_SECONDS = 15 * 60
 MIN_RETRY_SECONDS = STARTUP_GRACE_SECONDS + 60
 RETRYABLE_FAILURES = {"oom", "heartbeat_lost", "spot_interruption"}
 SPOT_STATE_REASONS = {"Server.SpotInstanceTermination", "Server.SpotInstanceShutdown"}
@@ -624,7 +625,7 @@ def prepare_attempt(job):
     job["state"] = "provisioning"
     for field in (
         "instance_id", "fleet_id", "launch_template_id", "error", "build_state",
-        "capacity_unavailable", "capacity_wait_seconds",
+        "capacity_unavailable", "capacity_wait_seconds", "worker_activity",
     ):
         job.pop(field, None)
     return job
@@ -816,6 +817,34 @@ def _read_attempt_result(job):
     return True
 
 
+def _observe_worker_activity(job, heartbeat, now):
+    try:
+        sample = json.loads(heartbeat.get("Value", ""))
+    except (ValueError, TypeError):
+        return  # Older AMIs emit only a liveness marker.
+    if not isinstance(sample, dict):
+        return
+    phase = sample.get("phase")
+    size = sample.get("log_bytes")
+    if phase not in ("bootstrap", "source", "nix_build", "verification", "cache_publish"):
+        return
+    if type(size) is not int or not 0 <= size < 2**63:
+        return
+    previous = job.get("worker_activity", {})
+    changed = previous.get("phase") != phase or size > previous.get("log_bytes", 0)
+    last_activity = int(heartbeat["LastModifiedDate"].timestamp()) if changed else previous["last_activity_at"]
+    activity = {
+        "phase": phase, "log_bytes": size, "last_activity_at": last_activity,
+        "progress_unverified": now - last_activity >= QUIET_BUILD_SECONDS,
+    }
+    if activity != previous:
+        job["worker_activity"] = activity
+        _put_status(job["job_id"], {
+            "state": "building", "attempts": job["attempts"], "instance_id": job["instance_id"],
+            "build_deadline": job["build_deadline"], "worker_activity": activity,
+        })
+
+
 def check_status(job):
     if _read_attempt_result(job):
         return job
@@ -837,6 +866,7 @@ def check_status(job):
         stale = now - heartbeat["LastModifiedDate"].timestamp() >= HEARTBEAT_TIMEOUT_SECONDS
         if stale:
             return _failed(job, "heartbeat_lost", "worker heartbeat expired")
+        _observe_worker_activity(job, heartbeat, now)
     elif now - job["started_at"] >= STARTUP_GRACE_SECONDS:
         return _failed(job, "heartbeat_lost", "worker did not send its initial heartbeat")
     job["build_state"] = "building"
@@ -959,7 +989,7 @@ def finalize(job):
         "error": error, "attempts": job["attempts"], "exit_code": 0 if completed else 1,
         "capacity_retries": job.get("capacity_retries", 0), "cache_verified": cache_verified,
     }
-    for field in ("attempt_failure", "retry_skipped", "retry_required_seconds", "cleanup_error"):
+    for field in ("attempt_failure", "retry_skipped", "retry_required_seconds", "cleanup_error", "worker_activity"):
         if field in job:
             marker[field] = job[field]
     for field in ("attempt_metrics", "attempt_diagnostics"):

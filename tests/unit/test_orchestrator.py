@@ -943,6 +943,25 @@ def test_heartbeat_freshness_uses_ssm_timestamp(orch, heartbeat_age, expected):
         assert result["error"]["kind"] == "heartbeat_lost"
 
 
+def test_worker_activity_distinguishes_quiet_build_from_dead_worker(orch):
+    mod, clients, _, _ = orch
+    job = _attempt()
+    heartbeat = {
+        "Value": '{"phase":"nix_build","log_bytes":100}',
+        "LastModifiedDate": dt.datetime.fromtimestamp(10_000, dt.UTC),
+    }
+    mod._observe_worker_activity(job, heartbeat, 10_000)
+    assert not job["worker_activity"]["progress_unverified"]
+    heartbeat["LastModifiedDate"] = dt.datetime.fromtimestamp(10_901, dt.UTC)
+    mod._observe_worker_activity(job, heartbeat, 10_901)
+    assert job["worker_activity"]["progress_unverified"]
+    assert job["worker_activity"]["last_activity_at"] == 10_000
+    heartbeat["Value"] = '{"phase":"cache_publish","log_bytes":0}'
+    mod._observe_worker_activity(job, heartbeat, 10_901)
+    assert not job["worker_activity"]["progress_unverified"]
+    assert clients["ssm"].put_parameter.call_count == 3
+
+
 def test_stale_initial_heartbeat(orch):
     mod, clients, _ddb, _table = orch
     clients["ssm"].get_parameter.side_effect = _missing_parameter()
