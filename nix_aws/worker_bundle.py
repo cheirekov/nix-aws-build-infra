@@ -20,7 +20,14 @@ SHARED_INPUT_BYTES = 512 * 1024**2
 GIT_PROTOCOL = "public-git-v1"
 PUBLIC_REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
 PUBLIC_RESULT_LIMIT = 4 * 1024**3
+PUBLIC_RESULT_PART_BYTES = 256 * 1024**2
+PUBLIC_RESULT_SEGMENT_THRESHOLD = 1024**3
 PUBLIC_GIT_TTL_LIMIT = 24 * 3600
+
+
+def result_parts(size):
+    for index, offset in enumerate(range(0, size, PUBLIC_RESULT_PART_BYTES)):
+        yield index, offset, min(PUBLIC_RESULT_PART_BYTES, size - offset)
 
 
 def size_result(store_path: str, store: str, *, reference: bool = False) -> dict:

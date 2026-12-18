@@ -172,3 +172,25 @@ def test_public_git_upload_recovers_lost_response_from_staging(tmp_path, monkeyp
         connection.request.assert_called_once()
         connection.close.assert_called_once()
     assert heartbeat.call_count >= 4
+
+
+def test_large_closure_retries_only_the_interrupted_part(tmp_path, monkeypatch):
+    from nix_aws import worker_bundle, worker_client
+
+    monkeypatch.setattr(worker_bundle, "PUBLIC_RESULT_PART_BYTES", 4)
+    monkeypatch.setattr(worker_client, "PUBLIC_RESULT_SEGMENT_THRESHOLD", 4)
+    monkeypatch.setattr(worker_client.time, "sleep", Mock())
+    archive = tmp_path / "closure.export"
+    archive.write_bytes(b"abcdefghij")
+    client = WorkerClient("test-worker", None, 443, None)
+    request = Mock(return_value={"result_ref": "lease-1"})
+    monkeypatch.setattr(client, "request", request)
+    put = Mock(side_effect=[None, http.client.RemoteDisconnected(), None, None])
+    monkeypatch.setattr(client, "_put_artifact", put)
+    receipt = client.upload_closure("lease-1", archive, heartbeat=Mock())["result"]
+    assert receipt == {
+        "size": 10, "sha256": hashlib.sha256(b"abcdefghij").hexdigest(),
+        "parts": [hashlib.sha256(chunk).hexdigest() for chunk in (b"abcd", b"efgh", b"ij")],
+    }
+    assert [entry.kwargs["part"] for entry in request.call_args_list] == [0, 1, 1, 2]
+    assert [entry.kwargs["span"] for entry in put.call_args_list] == [(0, 4), (4, 4), (4, 4), (8, 2)]

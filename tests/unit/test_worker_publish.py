@@ -170,6 +170,66 @@ def test_publish_and_restore_signed_closure_with_retry(fixture, tmp_path, monkey
     assert (staging / candidate["job"] / "2" / "result").is_dir()
 
 
+def test_staged_parts_are_read_in_order_and_detect_incomplete_objects():
+    s3 = Mock()
+    s3.get_object.side_effect = [
+        {"Body": BytesIO(b"abcd"), "ContentLength": 4},
+        {"Body": BytesIO(b"e"), "ContentLength": 2},
+    ]
+    stream = worker_publisher_lambda.StagedParts(s3, "stage", [("first", 4), ("second", 2)])
+    try:
+        assert stream.read(3) == b"abc"
+        assert stream.read(3) == b"d"
+        assert stream.read(3) == b"e"
+        with pytest.raises(PublicationRejected, match="wrong length"):
+            stream.read(3)
+    finally:
+        stream.close()
+    assert [entry.kwargs["Key"] for entry in s3.get_object.call_args_list] == ["first", "second"]
+
+
+def test_segmented_result_imports_and_restores_the_signed_closure(fixture, tmp_path, monkeypatch):
+    from nix_aws import worker_bundle
+
+    _, manifest, _, cache, secret, public = fixture
+    root = manifest["root"]
+    archive = subprocess.check_output([
+        "nix-store", "--store", f"local?root={tmp_path / 'trusted-store'}", "--export", *manifest["paths"],
+    ])
+    monkeypatch.setattr(worker_bundle, "PUBLIC_RESULT_PART_BYTES", 256)
+    plan = {
+        "protocol": "public-git-v1", "repository": "example/project",
+        "commit": "a" * 40, "attribute": "packages.x86_64-linux.fixture", "system": "x86_64-linux",
+        "source_nar_hash": "sha256-" + "a" * 43 + "=", "store_path": root,
+        "drv_path": f"/nix/store/{'a' * 32}-fixture.drv",
+    }
+    wire = plan | {"trusted_hosts": ["worker"],
+                   "expression_sha256": hashlib.sha256(worker_bundle.git_plan_bytes(plan)).hexdigest()}
+    chunks = [archive[offset:offset + length] for _, offset, length in worker_bundle.result_parts(len(archive))]
+    parts = [hashlib.sha256(chunk).hexdigest() for chunk in chunks]
+    candidate = {
+        "state": "staged", "job": "a" * 64, "attempt": 1, "worker_host": "worker",
+        "system": plan["system"], "target": f".#{plan['attribute']}", "result_ref": "a" * 48,
+        "result_bytes": len(archive), "result_sha256": hashlib.sha256(archive).hexdigest(),
+        "worker_plan": wire, "result_parts": parts,
+    }
+    prefix = f"attempts/{candidate['job']}/1/{candidate['result_ref']}/closure.parts"
+    objects = {f"{prefix}/{index:04d}-{digest}": chunks[index] for index, digest in enumerate(parts)}
+    s3 = Mock()
+
+    def get_object(*, Bucket, Key):
+        assert Bucket == "stage"
+        data = objects[Key]
+        return {"Body": BytesIO(data), "ContentLength": len(data)}
+
+    s3.get_object.side_effect = get_object
+    published = worker_publisher_lambda._publish_closure(
+        candidate, s3, "stage", tmp_path, cache, lambda: secret, public,
+    )
+    assert published == root and len(parts) > 1
+    restore(root, cache, public, tmp_path / "restored")
+
+
 def test_refuse_tampering_old_stage_and_cross_project(fixture):
     candidate, manifest, staging, cache, secret, public = fixture
     state = candidate | {"state": "assigned"}

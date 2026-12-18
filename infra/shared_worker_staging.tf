@@ -107,6 +107,7 @@ resource "aws_iam_role_policy" "shared_worker_staging" {
         Resource = [
           "${aws_s3_bucket.shared_worker_staging[0].arn}/closure-inputs/*",
           "${aws_s3_bucket.shared_worker_staging[0].arn}/attempts/*/closure.export",
+          "${aws_s3_bucket.shared_worker_staging[0].arn}/attempts/*/closure.parts/*",
         ]
     }] : [])
   })

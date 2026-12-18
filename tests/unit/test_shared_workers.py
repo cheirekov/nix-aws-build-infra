@@ -154,10 +154,10 @@ def test_public_git_cancellation_keeps_slot_until_confirmed_stop(queue, reason):
 @pytest.mark.parametrize("scenario", [
     "progress", "stalled", "cancel", "deadline", "publish", "capacity", "oversize",
     "broker_loss", "broker_loss_after_upload", "lost_upload_response", "expired_upload_receipt",
-    "invalid_upload_receipt",
+    "invalid_upload_receipt", "segmented_upload",
     "retry_lease", "retry_build_failure",
 ])
-def test_adaptive_hybrid_review_preserves_assignment_until_confirmed_stop(queue, scenario):
+def test_adaptive_hybrid_review_preserves_assignment_until_confirmed_stop(queue, scenario, monkeypatch):
     _, clock, coordinator = queue
     plan = {
         "protocol": "public-git-v1", "repository": "example/project",
@@ -233,6 +233,32 @@ def test_adaptive_hybrid_review_preserves_assignment_until_confirmed_stop(queue,
         assert "lease" not in coordinator.store.get("host#host-a")[1]
         assert coordinator.release("host-a", worker, lease, "replacement", True,
                                    recover_expired=True) == {"state": "failed"}
+        return
+
+    if scenario == "segmented_upload":
+        monkeypatch.setattr(shared_workers, "_CLOSURE_PART_BYTES", 4)
+        chunks = (b"abcd", b"ef")
+        parts = [hashlib.sha256(chunk).hexdigest() for chunk in chunks]
+        receipt = {"size": 6, "sha256": hashlib.sha256(b"".join(chunks)).hexdigest(), "parts": parts}
+        objects = {}
+        s3 = Mock()
+        s3.head_object.side_effect = lambda **request: objects[request["Key"]]
+        stage = shared_workers.S3Staging(s3, "stage", clock=lambda: clock[0])
+        for index, chunk in enumerate(chunks):
+            assert coordinator.closure_transfer("host-a", worker, lease, "session", stage, receipt, index)[
+                "result_ref"
+            ] == lease
+            params = s3.generate_presigned_url.call_args.kwargs["Params"]
+            assert params["ContentLength"] == len(chunk)
+            assert params["Key"].endswith(f"/closure.parts/{index:04d}-{parts[index]}")
+            objects[params["Key"]] = {"ContentLength": len(chunk), "ChecksumSHA256": params["ChecksumSHA256"]}
+        with pytest.raises(Rejected, match="approved part manifest"):
+            coordinator.release("host-a", worker, lease, "session", True, lease,
+                                receipt | {"parts": list(reversed(parts))}, stage)
+        clock[0] += 61
+        assert coordinator.release("host-a", worker, lease, "replacement", True,
+                                   staging=stage, recover_expired=True) == {"state": "staged"}
+        assert coordinator.publication_candidate(key)["result_parts"] == parts
         return
 
     if scenario in ("broker_loss_after_upload", "lost_upload_response", "expired_upload_receipt",

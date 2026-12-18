@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from hmac import compare_digest
 
@@ -90,6 +91,7 @@ _CLOSURE_PROTOCOLS = (_CLOSURE_PROTOCOL, _GIT_PROTOCOL)
 _CLOSURE_RESULT_LIMIT = 128 * 1024**2
 _GIT_RESULT_LIMIT = 2 * 1024**3
 _MAX_GIT_RESULT_LIMIT = 4 * 1024**3
+_CLOSURE_PART_BYTES = 256 * 1024**2
 _RESOURCE_FIELDS = ("guest_cpus", "guest_memory_mib", "guest_disk_bytes", "result_disk_bytes")
 _GIT_TTL_LIMIT = 24 * 3600
 _DELIVERY_RESERVE = 1800
@@ -219,11 +221,41 @@ class S3Staging:
         checksum = self._closure_checksum(size, sha256, limit)
         return self._put_grant(f"attempts/{job}/{attempt}/{lease}/closure.export", size, checksum, lease, expires_at)
 
-    def confirm_closure(self, job, attempt, lease, size, sha256, *, limit=_CLOSURE_RESULT_LIMIT):
-        checksum = self._closure_checksum(size, sha256, limit)
+    def closure_part_grant(self, job, attempt, lease, receipt, index, expires_at, *, limit):
+        parts = self._closure_parts(job, attempt, lease, receipt, limit)
+        if type(index) is not int or not 0 <= index < len(parts):
+            raise Rejected("Invalid closure part index")
+        key, size, checksum = parts[index]
+        return self._put_grant(key, size, checksum, lease, expires_at)
+
+    def _closure_parts(self, job, attempt, lease, receipt, limit):
+        size = receipt["size"]
+        self._closure_checksum(size, receipt["sha256"], limit)
+        digests = receipt["parts"]
+        if not isinstance(digests, list) or len(digests) != (size + _CLOSURE_PART_BYTES - 1) // _CLOSURE_PART_BYTES:
+            raise Rejected("Invalid closure part count")
+        parts = []
+        for index, digest in enumerate(digests):
+            length = min(_CLOSURE_PART_BYTES, size - index * _CLOSURE_PART_BYTES)
+            checksum = self._closure_checksum(length, digest, _CLOSURE_PART_BYTES)
+            parts.append((f"attempts/{job}/{attempt}/{lease}/closure.parts/{index:04d}-{digest}", length, checksum))
+        return parts
+
+    def confirm_closure(self, job, attempt, lease, size, sha256, *, limit=_CLOSURE_RESULT_LIMIT, parts=None):
+        if parts is None:
+            checksum = self._closure_checksum(size, sha256, limit)
+            self._confirm_object((f"attempts/{job}/{attempt}/{lease}/closure.export", size, checksum))
+            return
+        objects = self._closure_parts(job, attempt, lease, {"size": size, "sha256": sha256, "parts": parts}, limit)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for _ in pool.map(self._confirm_object, objects):
+                pass
+
+    def _confirm_object(self, target):
+        key, size, checksum = target
         try:
             meta = self.client.head_object(
-                Bucket=self.bucket, Key=f"attempts/{job}/{attempt}/{lease}/closure.export", ChecksumMode="ENABLED",
+                Bucket=self.bucket, Key=key, ChecksumMode="ENABLED",
             )
         except self.client.exceptions.ClientError as error:
             if error.response["Error"]["Code"] not in ("NoSuchKey", "NotFound", "404"):
@@ -346,6 +378,8 @@ class Coordinator:
              if row.get("staging_manifest_sha256") else {})
         if row.get("result_sha256"):
             candidate.update({field: row[field] for field in ("worker_plan", "worker_host", "result_sha256", "result_bytes")})
+        if "result_parts" in row:
+            candidate["result_parts"] = row["result_parts"]
         if row.get("review_seconds"):
             publication_deadline = row.get("publication_deadline", row["deadline"])
             candidate["publication_window_open"] = self.clock() + _MIN_PUBLICATION_WINDOW <= publication_deadline
@@ -567,7 +601,7 @@ class Coordinator:
             "staging_manifest_sha256": row["staging_manifest_sha256"],
         }, store_hash, row["expires"])
 
-    def closure_transfer(self, host, token, lease, session, staging, result=None):
+    def closure_transfer(self, host, token, lease, session, staging, result=None, part=None):
         _, _, worker = self._worker(host, token)
         key, version, row = self._active(worker, lease)
         plan = row.get("worker_plan", {})
@@ -583,8 +617,17 @@ class Coordinator:
             return staging.closure_inputs(plan, row["expires"])
         limit = self._closure_limit(row)
         receipt = {"size": result["size"], "sha256": result["sha256"]}
-        grant = staging.closure_grant(key.removeprefix("job#"), row["attempt"], lease,
-                                      receipt["size"], receipt["sha256"], row["expires"], limit=limit)
+        job = key.removeprefix("job#")
+        if "parts" in result:
+            if protocol != _GIT_PROTOCOL:
+                raise Rejected("Segmented closure staging requires a public Git job")
+            receipt["parts"] = result["parts"]
+            grant = staging.closure_part_grant(job, row["attempt"], lease, receipt, part, row["expires"], limit=limit)
+        else:
+            if part is not None:
+                raise Rejected("Part index requires a closure manifest")
+            grant = staging.closure_grant(job, row["attempt"], lease, receipt["size"], receipt["sha256"],
+                                          row["expires"], limit=limit)
         if row.get("approved_upload") != receipt:
             if "approved_upload" in row:
                 raise Rejected("An attempt cannot change its approved upload")
@@ -647,14 +690,12 @@ class Coordinator:
             if is_closure:
                 if staging is None or not isinstance(result, dict) or row.get("worker_host") != host:
                     raise Rejected("Closure result requires a staged receipt from the worker")
-                limits = {"limit": _GIT_RESULT_LIMIT} if plan["protocol"] == _GIT_PROTOCOL else {}
-                if row.get("resources"):
-                    limits["limit"] = row["resources"]["result_disk_bytes"] - 16
-                staging.confirm_closure(key.removeprefix("job#"), row["attempt"], lease,
-                                        result["size"], result["sha256"], **limits)
+                approved = row.get("approved_upload", {})
+                if ("parts" in result or "parts" in approved) and result != approved:
+                    raise Rejected("Result does not match the approved part manifest")
+                self._confirm_result(staging, key, row, lease, result)
                 if row["expires"] <= self.clock():
                     raise Rejected("Lease expired while confirming the closure")
-                row.update(result_bytes=result["size"], result_sha256=result["sha256"])
             row["result_ref"] = identifier(result_ref)
             state = "staged"
         elif (staging is not None and (recover_expired or not row.get("drain_reason"))
@@ -663,14 +704,13 @@ class Coordinator:
             # A lost PUT response or an expired lease can prevent the broker
             # from returning a receipt even though S3 committed the upload.
             try:
-                staging.confirm_closure(key.removeprefix("job#"), row["attempt"], lease,
-                                        approved["size"], approved["sha256"], limit=self._closure_limit(row))
+                self._confirm_result(staging, key, row, lease, approved)
             except Rejected:
                 state = "expired" if row["deadline"] <= now else "failed"
                 if state == "failed" and not row.get("review_seconds") and row["attempt"] < row["max_attempts"]:
                     state = "queued"
             else:
-                row.update(result_ref=lease, result_bytes=approved["size"], result_sha256=approved["sha256"])
+                row["result_ref"] = lease
                 state = "staged"
         elif row["deadline"] <= now:
             state = "expired"
@@ -699,6 +739,13 @@ class Coordinator:
                 worker["mode"] = "disabled"
         self.store.write((host_key, host_version, worker), (key, version, row))
         return {"state": state}
+
+    def _confirm_result(self, staging, key, row, lease, receipt):
+        staging.confirm_closure(key.removeprefix("job#"), row["attempt"], lease, receipt["size"],
+                                receipt["sha256"], limit=self._closure_limit(row), parts=receipt.get("parts"))
+        row.update(result_bytes=receipt["size"], result_sha256=receipt["sha256"])
+        if "parts" in receipt:
+            row["result_parts"] = receipt["parts"]
 
 
 def dispatch(coordinator, event):
@@ -792,7 +839,8 @@ def worker_http(coordinator, event, staging=None):
                 result = request["result"] if route == "POST /closure-result" else None
                 if route == "POST /closure-result" and not isinstance(result, dict):
                     raise Rejected("A result receipt is required")
-                reply = coordinator.closure_transfer(host, token, identifier(request["lease"]), session, staging, result)
+                reply = coordinator.closure_transfer(host, token, identifier(request["lease"]), session, staging,
+                                                     result, request.get("part"))
             else:
                 reply = coordinator.release(host, token, identifier(request["lease"]), session,
                                             stopped=request["stopped"],

@@ -23,6 +23,41 @@ class CacheUnavailable(RuntimeError):
     """The cache could not yet deliver and verify the whole closure."""
 
 
+class StagedParts:
+    """Read a sequence of immutable S3 objects as one bounded stream."""
+
+    def __init__(self, s3, bucket, entries):
+        self.s3 = s3
+        self.bucket = bucket
+        self.entries = iter(entries)
+        self.body = None
+        self.remaining = 0
+
+    def read(self, length):
+        if self.body is None:
+            entry = next(self.entries, None)
+            if entry is None:
+                return b""
+            key, size = entry
+            reply = self.s3.get_object(Bucket=self.bucket, Key=key)
+            self.body = reply["Body"]
+            self.remaining = size
+            if reply["ContentLength"] != size:
+                raise PublicationRejected("Staged part has the wrong length")
+        part = self.body.read(min(length, self.remaining))
+        if not part or len(part) > self.remaining:
+            raise PublicationRejected("Staged part has the wrong length")
+        self.remaining -= len(part)
+        if not self.remaining:
+            self.close()
+        return part
+
+    def close(self):
+        if self.body is not None:
+            self.body.close()
+            self.body = None
+
+
 def _put_if_missing(s3, bucket, key, file):
     # A legitimate existing project-cache entry can use another compression or signing key.
     # The full delivered closure is checked against the local signed cache after all writes.
@@ -76,6 +111,7 @@ def _publish_closure(candidate, s3, bucket, workspace, cache, signing_key, publi
         GIT_PROTOCOL,
         PUBLIC_RESULT_LIMIT,
         git_plan_bytes,
+        result_parts,
         validate_plan,
     )
 
@@ -119,7 +155,23 @@ def _publish_closure(candidate, s3, bucket, workspace, cache, signing_key, publi
 
     if "result_disk_bytes" in candidate and shutil.disk_usage(workspace).free < 2 * size + 2**30:
         raise PublicationRejected("Publisher lacks space for the import, signed cache and safety reserve")
-    response = s3.get_object(Bucket=bucket, Key=f"attempts/{job}/{attempt}/{reference}/closure.export")
+    prefix = f"attempts/{job}/{attempt}/{reference}"
+    if "result_parts" in candidate:
+        digests = candidate["result_parts"]
+        ranges = list(result_parts(size))
+        if (not git or not isinstance(digests, list) or len(digests) != len(ranges)
+                or any(not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                       for digest in digests)):
+            raise PublicationRejected("Invalid staged closure part manifest")
+        stream = StagedParts(s3, bucket, (
+            (f"{prefix}/closure.parts/{index:04d}-{digests[index]}", length)
+            for index, _, length in ranges
+        ))
+        try:
+            return publish_trusted_stream(plan, stream, size, cache, signing_key, public_key, receipt=(size, sha256))
+        finally:
+            stream.close()
+    response = s3.get_object(Bucket=bucket, Key=f"{prefix}/closure.export")
     with response["Body"] as body:
         if response["ContentLength"] != size:
             raise PublicationRejected("Staged closure disagrees with the accepted receipt")

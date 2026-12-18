@@ -14,7 +14,13 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .worker_bundle import GIT_PROTOCOL, PUBLIC_GIT_TTL_LIMIT, git_plan_bytes
+from .worker_bundle import (
+    GIT_PROTOCOL,
+    PUBLIC_GIT_TTL_LIMIT,
+    PUBLIC_RESULT_SEGMENT_THRESHOLD,
+    git_plan_bytes,
+    result_parts,
+)
 from .worker_queue import LocalLease
 from .worker_vm import OfflineBuild, _write_deadline, run_local_vm
 
@@ -87,6 +93,9 @@ class WorkerClient:
 
     def upload_closure(self, lease: str, archive: Path, heartbeat=None) -> dict:
         with archive.open("rb") as source:
+            size = os.fstat(source.fileno()).st_size
+            if heartbeat is not None and size > PUBLIC_RESULT_SEGMENT_THRESHOLD:
+                return self._upload_closure_parts(lease, source, size, heartbeat)
             digest = hashlib.sha256()
             while chunk := source.read(2**20):
                 if heartbeat is not None:
@@ -109,20 +118,57 @@ class WorkerClient:
                 self._put_artifact(renewed, source, result["sha256"], heartbeat=heartbeat)
         return {"result_ref": grant["result_ref"], "result": result}
 
-    def _put_artifact(self, grant, source, sha256=None, *, heartbeat=None):
+    def _upload_closure_parts(self, lease, source, size, heartbeat):
+        whole = hashlib.sha256()
+        parts = []
+        for _, _, length in result_parts(size):
+            segment = hashlib.sha256()
+            while length:
+                heartbeat()
+                data = source.read(min(length, 2**20))
+                if not data:
+                    raise CoordinatorRefused("Closure archive was truncated")
+                segment.update(data)
+                whole.update(data)
+                length -= len(data)
+            parts.append(segment.hexdigest())
+        receipt = {"size": size, "sha256": whole.hexdigest(), "parts": parts}
+        for index, offset, length in result_parts(size):
+            for attempt in range(3):
+                heartbeat()
+                try:
+                    grant = self.request("/closure-result", lease=lease, result=receipt, part=index)
+                    if grant["result_ref"] != lease:
+                        raise CoordinatorRefused("Upload grant does not belong to the current lease")
+                    self._put_artifact(grant, source, parts[index], heartbeat=heartbeat, span=(offset, length))
+                    break
+                except (OSError, http.client.HTTPException):
+                    if attempt == 2:
+                        raise
+                    time.sleep(attempt + 1)
+        return {"result_ref": lease, "result": receipt}
+
+    def _put_artifact(self, grant, source, sha256=None, *, heartbeat=None, span=None):
         headers = grant["headers"]
         connection, target = self._s3_connection(grant["url"])
         try:
             digest = bytes.fromhex(sha256) if sha256 else hashlib.file_digest(source, "sha256").digest()
             checksum = base64.b64encode(digest).decode()
+            offset, size = span or (0, os.fstat(source.fileno()).st_size)
             if (checksum != headers["x-amz-checksum-sha256"]
-                    or os.fstat(source.fileno()).st_size != int(headers["Content-Length"])
+                    or size != int(headers["Content-Length"])
                     or headers["If-None-Match"] != "*"):
                 raise CoordinatorRefused("Local result does not match the upload grant")
-            source.seek(0)
+            source.seek(offset)
+
             def stream():
-                while chunk := source.read(2**20):
+                remaining = size
+                while remaining:
                     heartbeat()
+                    chunk = source.read(min(remaining, 2**20))
+                    if not chunk:
+                        raise CoordinatorRefused("Closure archive was truncated")
+                    remaining -= len(chunk)
                     yield chunk
 
             connection.request("PUT", target, body=source if heartbeat is None else stream(), headers=headers)
