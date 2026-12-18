@@ -14,6 +14,13 @@ let
     builder = "${pinnedShell}/bin/bash";
     args = [ "-c" "printf 'Hybrid closure dependency v1\n' > $out" ];
   };
+  deliveryParts = builtins.genList (index:
+    pkgs.runCommand "nix-aws-delivery-fixture-part-${toString index}" { } ''
+      mkdir "$out"
+      truncate -s 920M "$out/payload"
+      printf '%s\n' '${toString index}' | dd of="$out/payload" conv=notrunc status=none
+    ''
+  ) 7;
 in
 {
   # The pilot uses the Bash output already present in the pinned guest image.
@@ -35,6 +42,9 @@ in
       -iv 00000000000000000000000000000000 > "$out/stage-one.bin"
     printf '%s\n' '${dependency}' > "$out/dependency-path"
   '';
+  largeDeliveryClosure = pkgs.linkFarm "nix-aws-hybrid-delivery-acceptance" (
+    pkgs.lib.imap0 (index: path: { name = "part-${toString index}"; inherit path; }) deliveryParts
+  );
   request = pkgs.writeText "hybrid-fixture.nix" ''
     let spec = builtins.fromJSON ${builtins.toJSON (builtins.toJSON spec)};
     in derivation (spec // { builder = builtins.storePath "${shell}" + "/bin/bash"; })

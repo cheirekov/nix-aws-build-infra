@@ -158,6 +158,7 @@
           hybrid-fixture = hybridFixture.package;
           hybrid-closure = hybridFixture.closure;
           hybrid-public-git = hybridFixture.publicGitClosure;
+          hybrid-large-delivery = hybridFixture.largeDeliveryClosure;
           hybrid-fixture-request = hybridFixture.request;
           cli-unit = self.packages.${system}.nix-aws;
         });
