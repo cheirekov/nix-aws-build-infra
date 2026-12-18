@@ -115,7 +115,12 @@ class OfflineBuild:
         expected.write_text(self.expected_output)
         exchange = directory / "result.raw"
         with exchange.open("xb") as out:
-            os.posix_fallocate(out.fileno(), 0, self.result_limit)
+            if self.public_git:
+                # Expose the authorized virtual capacity up front. The
+                # exchange grows on disk only as the guest writes the export.
+                out.truncate(self.result_limit)
+            else:
+                os.posix_fallocate(out.fileno(), 0, self.result_limit)
         request_name = str(request).replace(",", ",,")
         expected_name = str(expected).replace(",", ",,")
         exchange_name = str(exchange).replace(",", ",,")

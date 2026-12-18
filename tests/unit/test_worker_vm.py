@@ -9,6 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from nix_aws.worker_bundle import git_plan_bytes
 from nix_aws.worker_vm import (
     OfflineBuild,
     Protection,
@@ -94,6 +95,32 @@ def test_offline_exchange_checks_digest_bounds_and_preexisting_result(tmp_path):
     assert result.read_bytes() == b"nar"
     with pytest.raises(FileExistsError):
         build.collect(tmp_path, limits.reserve_disk_bytes)
+
+
+def test_public_git_exchange_allocates_storage_as_the_guest_writes(tmp_path):
+    source = tmp_path / "plan.json"
+    disk = tmp_path / "disk.raw"
+    disk.write_bytes(b"boot disk")
+    root = f"/nix/store/{'0' * 32}-result"
+    data = git_plan_bytes({
+        "protocol": "public-git-v1", "repository": "example/project", "commit": "a" * 40,
+        "attribute": "packages.x86_64-linux.fixture", "system": "x86_64-linux",
+        "source_nar_hash": "sha256-" + "a" * 43 + "=",
+        "drv_path": f"/nix/store/{'1' * 32}-fixture.drv", "store_path": root,
+    })
+    source.write_bytes(data)
+    size = 8 * 2**20
+    limits = VmLimits(1, 512, 32 * 2**20, 2**20, 16, 20, 2**20)
+    build = OfflineBuild(source, hashlib.sha256(data).hexdigest(), tmp_path / "result.export",
+                         size, root, public_git=True)
+    build.prepare(tmp_path, disk, limits)
+    exchange = tmp_path / "result.raw"
+    assert exchange.stat().st_size == size
+    assert exchange.stat().st_blocks * 512 < size
+    with exchange.open("r+b") as output:
+        output.write(struct.pack(">8sQ", b"NIXCLS01", 3) + b"nar")
+    build.collect(tmp_path, limits.reserve_disk_bytes)
+    assert build.result.read_bytes() == b"nar"
 
 
 def test_vm_controller_throttles_and_cleans_up_its_unit_on_lease_loss(tmp_path, monkeypatch):
