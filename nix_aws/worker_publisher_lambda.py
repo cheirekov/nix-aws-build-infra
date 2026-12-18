@@ -11,6 +11,7 @@ from subprocess import CalledProcessError
 
 from .worker_publish import (
     PublicationRejected,
+    _STORE_PATH,
     _nix,
     has_verified_closure,
     publish_s3_fixture,
@@ -154,12 +155,24 @@ def publish_candidate(candidate, s3, secrets, config):
     return receipt | {"store_path": root}
 
 
+def probe_cache(s3, config, root):
+    if not _STORE_PATH.fullmatch(root):
+        raise ValueError("Cache probe requires a Nix store path")
+    # An unauthenticated S3-backed HTTP cache can return 403 for missing keys.
+    # Use an exact, trusted origin listing to distinguish absence from outage.
+    key = Path(root).name.split("-", 1)[0] + ".narinfo"
+    origin = s3.list_objects_v2(Bucket=config["PROJECT_CACHE_BUCKET"], Prefix=key, MaxKeys=1)
+    if not any(entry["Key"] == key for entry in origin.get("Contents", [])):
+        return {"state": "miss", "attempt": 0}
+    if has_verified_closure(config["PROJECT_CACHE_URL"], root, config["PROJECT_CACHE_KEYS"]):
+        return {"state": "published", "attempt": 0, "store_path": root}
+    raise CacheUnavailable("An existing cache entry could not be verified")
+
+
 def lambda_handler(event, context):
-    if event.get("action") == "probe_closure_cache":
-        root = event["store_path"]
-        if has_verified_closure(os.environ["PROJECT_CACHE_URL"], root, os.environ["PROJECT_CACHE_KEYS"]):
-            return {"state": "published", "attempt": 0, "store_path": root}
-        return {"state": "unverified", "attempt": 0}
     import boto3
 
-    return publish_candidate(event, boto3.client("s3"), boto3.client("secretsmanager"), os.environ)
+    s3 = boto3.client("s3")
+    if event.get("action") == "probe_closure_cache":
+        return probe_cache(s3, os.environ, event["store_path"])
+    return publish_candidate(event, s3, boto3.client("secretsmanager"), os.environ)

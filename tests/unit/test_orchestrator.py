@@ -184,17 +184,24 @@ def test_check_cache_requires_the_trusted_verifier(orch, monkeypatch):
     assert "cache_verified" not in result
 
 
+def test_check_cache_does_not_treat_unknown_as_miss(orch, monkeypatch):
+    mod = orch[0]
+    monkeypatch.setattr(mod, "verify_result_closure", lambda _path: None)
+    with pytest.raises(mod.CacheProbeUnavailable):
+        mod.check_cache(_job())
+
+
 def test_verifier_errors_and_function_errors_are_not_cache_hits(orch):
     mod, clients, _ddb, _table = orch
     clients["lambda"].invoke.side_effect = FakeClientError({"Error": {"Code": "AccessDenied"}})
-    assert mod.verify_result_closure_impl("/nix/store/out123-x") is False
+    assert mod.verify_result_closure_impl("/nix/store/out123-x") is None
 
     clients["lambda"].invoke.side_effect = None
     clients["lambda"].invoke.return_value = {
         "FunctionError": "Unhandled",
         "Payload": io.BytesIO(b'{"errorMessage":"boom"}'),
     }
-    assert mod.verify_result_closure_impl("/nix/store/out123-x") is False
+    assert mod.verify_result_closure_impl("/nix/store/out123-x") is None
 
     clients["lambda"].invoke.return_value = {
         "Payload": io.BytesIO(b'{"state":"published","store_path":"/nix/store/out123-x"}'),
@@ -895,6 +902,15 @@ def test_first_failure_without_enough_time_is_terminal(orch):
     job = _attempt(build_state="failed", build_deadline=10_030, error={"kind": "oom", "message": "oom"})
     assert not mod.retry_decision(job)["retry_build"]
     assert job["retry_skipped"]
+
+
+def test_long_failed_attempt_needs_time_to_repeat_observed_work(orch):
+    mod = orch[0]
+    job = _attempt(build_state="failed", build_deadline=10_600, started_at=2_000,
+                   error={"kind": "spot_interruption", "message": "reclaimed"})
+    assert not mod.retry_decision(job)["retry_build"]
+    assert job["retry_required_seconds"] == 8_480
+    assert mod.prepare_attempt(job)["skip_provision"]
 
 
 def test_cleanup_time_can_use_up_remaining_retry_budget(orch):

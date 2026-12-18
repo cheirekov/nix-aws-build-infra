@@ -143,6 +143,11 @@ run "publisher_records_verified_result_before_success" {
       local.shared_publication_states.SharedPublicationWindow.Choices[1].Next == "SharedAdaptivePublish" &&
       local.shared_publication_states.SharedPublicationWindow.Default == "SharedDeliveryWindowExpired" &&
       local.shared_publication_states.SharedAdaptivePublish.Next == "SharedRecordPublication" &&
+      local.shared_publication_states.SharedAdaptivePublish.Catch[0].Next == "SharedAdaptiveRetryChoice" &&
+      contains(local.shared_publication_states.SharedAdaptivePublish.Catch[0].ErrorEquals, "CacheUnavailable") &&
+      local.shared_publication_states.SharedAdaptiveRetryChoice.Default == "SharedPublishFailed" &&
+      local.shared_publication_states.SharedAdaptiveRememberRetry.ResultPath == "$.shared_publication_retry" &&
+      local.shared_publication_states.SharedAdaptiveWaitRetry.Next == "SharedCandidate" &&
       local.shared_publication_states.SharedPublish.Next == "SharedRecordPublication" &&
       local.shared_publication_states.SharedRecordPublication.Parameters.action == "mark_published" &&
       local.shared_publication_states.SharedPublished.Type == "Succeed"
@@ -222,7 +227,8 @@ run "offline_closure_checks_cache_before_queueing" {
     condition = (
       one([for choice in jsondecode(aws_sfn_state_machine.build.definition).States.ExecutionPolicy.Choices : choice.Next if try(choice.StringEquals, "") == "shared-closure"]) == "SharedProbeClosureCache" &&
       local.shared_closure_cache_states.SharedClosureCacheChoice.Choices[0].Next == "SharedPublishedChoice" &&
-      local.shared_closure_cache_states.SharedClosureCacheChoice.Default == "SharedEnqueue" &&
+      local.shared_closure_cache_states.SharedClosureCacheChoice.Default == "SharedCacheUnknown" &&
+      local.shared_closure_cache_states.SharedClosureCacheChoice.Choices[1].Next == "SharedEnqueue" &&
       local.shared_publication_states.SharedReportPublished.Parameters["execution_policy.$"] == "$.execution_policy" &&
       aws_apigatewayv2_route.shared_workers["closure-inputs"].route_key == "POST /closure-inputs" &&
       aws_apigatewayv2_route.shared_workers["closure-result"].route_key == "POST /closure-result" &&

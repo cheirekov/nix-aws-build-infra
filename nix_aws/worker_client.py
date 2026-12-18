@@ -212,7 +212,8 @@ def _ninja_progress(console: Path) -> int | None:
 
 def run_contained_lease(client: WorkerClient, job: str | None, control: Path, nar: Path,
                         *, wait_seconds: float, worker_plan: dict | None = None, public_git: bool = False,
-                        console: Path | None = None, capacity: dict | None = None) -> dict:
+                        console: Path | None = None, capacity: dict | None = None,
+                        recover_expired: bool = False) -> dict:
     """Keep the coordinator connection outside the network-isolated build container."""
     if public_git and worker_plan is not None:
         raise ValueError("Select public Git pickup or a locally pinned worker plan")
@@ -248,7 +249,15 @@ def run_contained_lease(client: WorkerClient, job: str | None, control: Path, na
                     worker_plan = grant.get("worker_plan")
                 return _serve_contained_lease(client, grant, job, expiry, completed, nar, started,
                                               stop_at, worker_plan, protocol, console)
-            if grant["state"] != "idle":
+            if grant["state"] == "cleanup_required" and recover_expired:
+                if grant.get("recoverable") is True:
+                    released = _confirm_stop(client, {
+                        "lease": grant["lease"], "stopped": True, "recover_expired": True,
+                    })
+                    if released["state"] != "queued" and grant.get("job") == job:
+                        return {"state": "recovered_cleanup", "previous_state": released["state"]}
+                    continue
+            elif grant["state"] != "idle":
                 return grant
             time.sleep(2)
     return {"state": "no_assignment"}
@@ -347,7 +356,7 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
         _write_deadline(expiry, 0)
         # A local expiry alone is not proof of process cleanup. Keep the
         # central slot fenced if the external supervisor cannot confirm it.
-        cleanup_by = time.monotonic() + (55 if adaptive else 15)
+        cleanup_by = time.monotonic() + 55
         while not completed.exists() and time.monotonic() < cleanup_by:
             time.sleep(0.25)
         if not completed.exists():

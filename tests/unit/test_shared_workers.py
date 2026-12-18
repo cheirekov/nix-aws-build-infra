@@ -151,7 +151,7 @@ def test_public_git_cancellation_keeps_slot_until_confirmed_stop(queue, reason):
     assert coordinator.release("host-a", worker, lease, "session", True) == {"state": "cancelled"}
 
 
-@pytest.mark.parametrize("scenario", ["progress", "stalled", "cancel", "deadline", "publish", "capacity", "oversize"])
+@pytest.mark.parametrize("scenario", ["progress", "stalled", "cancel", "deadline", "publish", "capacity", "oversize", "broker_loss", "broker_loss_after_upload"])
 def test_adaptive_hybrid_review_preserves_assignment_until_confirmed_stop(queue, scenario):
     _, clock, coordinator = queue
     plan = {
@@ -188,6 +188,43 @@ def test_adaptive_hybrid_review_preserves_assignment_until_confirmed_stop(queue,
         clock[0] += 30
         return coordinator.renew("host-a", worker, lease, "session",
                                  observation={"ninja": number} if number else {})
+
+    if scenario == "broker_loss":
+        with pytest.raises(Rejected, match="expired lease"):
+            coordinator.release("host-a", worker, lease, "replacement", True, recover_expired=True)
+        clock[0] += 61
+        assert coordinator.claim("host-a", worker, "replacement", True)["recoverable"] is True
+        with pytest.raises(Rejected, match="owning session"):
+            coordinator.release("host-a", worker, lease, "replacement", True)
+        with pytest.raises(Rejected, match="without a result"):
+            coordinator.release("host-a", worker, lease, "replacement", True, result_ref=lease,
+                                recover_expired=True)
+        assert coordinator.release("host-a", worker, lease, "replacement", True,
+                                   recover_expired=True) == {"state": "failed"}
+        assert status(coordinator)["detail"]["outcome"]["reason"] == "lease_lost"
+        assert "lease" not in coordinator.store.get("host#host-a")[1]
+        assert coordinator.release("host-a", worker, lease, "replacement", True,
+                                   recover_expired=True) == {"state": "failed"}
+        return
+
+    if scenario == "broker_loss_after_upload":
+        receipt = {"size": 1024, "sha256": "c" * 64}
+        s3 = Mock()
+        s3.head_object.return_value = {"ContentLength": receipt["size"],
+                                       "ChecksumSHA256": base64.b64encode(bytes.fromhex(receipt["sha256"])).decode()}
+        stage = shared_workers.S3Staging(s3, "stage", clock=lambda: clock[0])
+        coordinator.closure_transfer("host-a", worker, lease, "session", stage, receipt)
+        with pytest.raises(Rejected, match="cannot change"):
+            coordinator.closure_transfer("host-a", worker, lease, "session", stage, receipt | {"sha256": "d" * 64})
+        clock[0] += 61
+        assert coordinator.release("host-a", worker, lease, "replacement", True,
+                                   staging=stage, recover_expired=True) == {"state": "staged"}
+        candidate = coordinator.publication_candidate(key)
+        assert candidate["result_ref"] == lease
+        assert candidate["result_sha256"] == receipt["sha256"]
+        assert candidate["attempt"] == 1
+        assert "lease" not in coordinator.store.get("host#host-a")[1]
+        return
 
     if scenario == "publish":
         receipt = {"size": 3 * 2**30, "sha256": "c" * 64}
@@ -351,7 +388,8 @@ def test_expired_lease_requires_stop_and_has_one_replacement(queue):
         coordinator.release("host-a", token_a, first, "replacement", True)
     clock[0] += 61
     assert coordinator.claim("host-a", token_a, "replacement", True) == {
-        "state": "cleanup_required", "lease": first,
+        "state": "cleanup_required", "lease": first, "recoverable": True,
+        "job": shared_workers.digest("execution-1"),
     }
     assert coordinator.claim("host-b", token_b, "other", True) == {"state": "idle"}
     with pytest.raises(Rejected, match="stop must be confirmed"):

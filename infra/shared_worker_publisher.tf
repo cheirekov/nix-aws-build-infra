@@ -62,6 +62,15 @@ resource "aws_iam_role_policy" "shared_worker_publisher" {
       },
       {
         Effect   = "Allow"
+        Action   = ["s3:ListBucket"]
+        Resource = aws_s3_bucket.cache.arn
+        Condition = {
+          StringLike            = { "s3:prefix" = "????????????????????????????????.narinfo" }
+          NumericLessThanEquals = { "s3:max-keys" = 1 }
+        }
+      },
+      {
+        Effect   = "Allow"
         Action   = ["secretsmanager:GetSecretValue"]
         Resource = aws_secretsmanager_secret.cache_local_signing_key.arn
       },
@@ -126,9 +135,11 @@ locals {
         "store_path.$" = "$.worker_plan.store_path"
       }
       ResultPath = "$.shared_worker"
-      Retry      = local.job_task_retry
-      Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.shared_cache_error", Next = "SharedEnqueue" }]
-      Next       = "SharedClosureCacheChoice"
+      Retry = concat(local.job_task_retry, [{
+        ErrorEquals = ["CacheUnavailable"], IntervalSeconds = 5, MaxAttempts = 1
+      }])
+      Catch = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.shared_cache_error", Next = "SharedCacheUnknown" }]
+      Next  = "SharedClosureCacheChoice"
     }
     SharedClosureCacheChoice = {
       Type = "Choice"
@@ -139,8 +150,16 @@ locals {
           { Variable = "$.shared_worker.store_path", StringEqualsPath = "$.worker_plan.store_path" },
         ]
         Next = "SharedPublishedChoice"
+        }, {
+        Variable = "$.shared_worker.state", StringEquals = "miss", Next = "SharedEnqueue"
       }]
-      Default = "SharedEnqueue"
+      Default = "SharedCacheUnknown"
+    }
+    SharedCacheUnknown = {
+      Type       = "Pass"
+      Result     = { state = "cache_failed", detail = { outcome = { reason = "cache_unknown" } } }
+      ResultPath = "$.shared_worker"
+      Next       = local.shared_failure_next
     }
   } : name => state if local.github_closure_enabled }
   shared_publication_states = { for name, state in {
@@ -177,8 +196,36 @@ locals {
       Resource   = one(aws_lambda_function.shared_worker_publisher[*].arn)
       InputPath  = "$.shared_candidate"
       ResultPath = "$.shared_receipt"
-      Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.shared_publish_error", Next = "SharedPublishFailed" }]
-      Next       = "SharedRecordPublication"
+      Catch = [
+        {
+          ErrorEquals = ["CacheUnavailable", "Lambda.ServiceException", "Lambda.TooManyRequestsException",
+          "Lambda.SdkClientException", "Lambda.Unknown", "Sandbox.Timedout", "States.Timeout", "ClientError"]
+          ResultPath = "$.shared_publish_error"
+          Next       = "SharedAdaptiveRetryChoice"
+        },
+        { ErrorEquals = ["States.ALL"], ResultPath = "$.shared_publish_error", Next = "SharedPublishFailed" },
+      ]
+      Next = "SharedRecordPublication"
+    }
+    SharedAdaptiveRetryChoice = {
+      Type = "Choice"
+      Choices = [{
+        Variable  = "$.shared_publication_retry"
+        IsPresent = false
+        Next      = "SharedAdaptiveRememberRetry"
+      }]
+      Default = "SharedPublishFailed"
+    }
+    SharedAdaptiveRememberRetry = {
+      Type       = "Pass"
+      Result     = true
+      ResultPath = "$.shared_publication_retry"
+      Next       = "SharedAdaptiveWaitRetry"
+    }
+    SharedAdaptiveWaitRetry = {
+      Type    = "Wait"
+      Seconds = 15
+      Next    = "SharedCandidate"
     }
     SharedDeliveryWindowExpired = {
       Type = "Pass"

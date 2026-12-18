@@ -317,3 +317,26 @@ def test_publisher_reports_receipt_after_project_cache_serves_closure(fixture, t
         finally:
             server.shutdown()
             thread.join(timeout=3)
+
+
+@pytest.mark.parametrize("exists,verified,expected", [
+    (False, False, "miss"),
+    (True, True, "published"),
+    (True, False, None),
+])
+def test_probe_distinguishes_origin_miss_from_unverified_delivery(monkeypatch, exists, verified, expected):
+    root = "/nix/store/" + "a" * 32 + "-result"
+    key = "a" * 32 + ".narinfo"
+    s3 = Mock()
+    s3.list_objects_v2.return_value = {"Contents": [{"Key": key}] if exists else []}
+    check = Mock(return_value=verified)
+    monkeypatch.setattr(worker_publisher_lambda, "has_verified_closure", check)
+    config = {"PROJECT_CACHE_BUCKET": "cache", "PROJECT_CACHE_URL": "https://cache.invalid",
+              "PROJECT_CACHE_KEYS": "trusted-key"}
+    if expected is None:
+        with pytest.raises(worker_publisher_lambda.CacheUnavailable):
+            worker_publisher_lambda.probe_cache(s3, config, root)
+    else:
+        assert worker_publisher_lambda.probe_cache(s3, config, root)["state"] == expected
+    s3.list_objects_v2.assert_called_once_with(Bucket="cache", Prefix=key, MaxKeys=1)
+    assert check.call_count == int(exists)

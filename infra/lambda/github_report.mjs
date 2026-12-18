@@ -49,6 +49,7 @@ export async function publish(job, appId, privateKey) {
   const reasons = {
     build: "The derivation build failed.",
     verification: "The repository verification script failed.",
+    cache_unknown: "The project cache could not establish whether the signed result exists.",
     cache: "The result could not be published and read from the cache.",
     oom: "The build worker ran out of memory.",
     heartbeat_lost: "The build worker stopped reporting.",

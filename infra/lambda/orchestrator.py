@@ -112,6 +112,10 @@ def _ignore_not_found(fn, *codes):
             raise
 
 
+class CacheProbeUnavailable(RuntimeError):
+    """The project cache could not distinguish a hit from a miss."""
+
+
 def verify_result_closure(store_path):
     """Ask the trusted cache publisher to verify signatures and NAR contents."""
     if not CACHE_VERIFIER_ARN:
@@ -125,16 +129,22 @@ def verify_result_closure(store_path):
         payload = json.loads(response["Payload"].read())
     except (ClientError, BotoCoreError, ValueError, KeyError, TypeError) as exc:
         print(f"[orchestrator] cache verification failed: {type(exc).__name__}: {exc}"[:600])
-        return False
+        return None
     if not isinstance(response, dict) or response.get("FunctionError") or not isinstance(payload, dict):
+        return None
+    if payload.get("state") == "miss":
         return False
-    return payload.get("state") == "published" and payload.get("store_path") == store_path
+    if payload.get("state") == "published" and payload.get("store_path") == store_path:
+        return True
+    return None
 
 
 def check_cache(job):
     """A result is reusable only after the trusted verifier accepts its closure."""
     out_path = job["out_path"]
     cached = verify_result_closure(out_path)
+    if cached is None:
+        raise CacheProbeUnavailable("Project cache could not establish whether the result exists")
     job["cached"] = cached
     if cached:
         job["result_path"] = out_path
@@ -297,7 +307,7 @@ def _existing_reservation(job, existing):
     verified = state == "completed" and existing.get("cache_verified") is True
     if verified:
         verified = (existing.get("result_path") == job["out_path"]
-                    and verify_result_closure(existing["result_path"]))
+                    and verify_result_closure(existing["result_path"]) is True)
     job.update(
         reserved=False, deduplicated=True, state=state if verified else "failed",
         cache_verified=verified,
@@ -411,7 +421,7 @@ def reserve(job):
         result_path = existing.get("result_path", "")
         verified = (
             state == "completed" and existing.get("cache_verified") is True
-            and result_path == job["out_path"] and verify_result_closure(result_path)
+            and result_path == job["out_path"] and verify_result_closure(result_path) is True
         )
         if state == "completed" and not verified:
             state = "failed"
@@ -599,7 +609,8 @@ def _parameter(job, name):
 
 def prepare_attempt(job):
     capacity_retry = job.get("state") == "waiting_for_capacity"
-    if job["attempts"] and job["build_deadline"] - _now() < MIN_RETRY_SECONDS:
+    minimum = job.get("retry_required_seconds", MIN_RETRY_SECONDS)
+    if job["attempts"] and job["build_deadline"] - _now() < minimum:
         job["skip_provision"] = True
         job["retry_skipped"] = "insufficient time in the approved build window after cleanup"
         return job
@@ -844,15 +855,25 @@ def retry_decision(job):
         and failure.get("kind") in RETRYABLE_FAILURES
         and job["attempts"] < MAX_ATTEMPTS
     )
-    job["retry_build"] = eligible and job["build_deadline"] - _now() >= MIN_RETRY_SECONDS
+    now = _now()
+    job["retry_build"] = False
     if eligible:
+        metrics = job.get("attempt_metrics", {}).get(str(job["attempts"]), {})
+        observed = metrics.get("seconds")
+        if type(observed) is not int or observed < 0:
+            observed = max(0, now - int(job.get("started_at", now)))
+        # A timed-out or interrupted attempt provides a lower bound for a
+        # comparable cold retry. Without evidence of reuse, budget for it.
+        required = max(MIN_RETRY_SECONDS, observed + STARTUP_GRACE_SECONDS)
+        job["retry_required_seconds"] = required
+        job["retry_build"] = job["build_deadline"] - now >= required
         job["attempt_failure"] = {"kind": failure["kind"], "message": failure["message"][:200]}
         _update_job(
             job, first_failure=json.dumps(job["attempt_failure"]), attempts=job["attempts"],
             attempt_diagnostics=json.dumps(job.get("attempt_diagnostics", {})),
         )
         if not job["retry_build"]:
-            job["retry_skipped"] = "insufficient time in the approved build window"
+            job["retry_skipped"] = f"insufficient time in the approved build window (needs at least {required} seconds)"
     return job
 
 
@@ -889,7 +910,7 @@ def finalize(job):
                           and (not job.get("out_path") or job["result_path"] == job["out_path"]))
     if cache_verified:
         cache_verified = (
-            verify_result_closure(job["result_path"])
+            verify_result_closure(job["result_path"]) is True
             if CACHE_VERIFIER_ARN else job.get("result_cache_verified") is True
         )
     job["cache_verified"] = cache_verified
@@ -938,7 +959,7 @@ def finalize(job):
         "error": error, "attempts": job["attempts"], "exit_code": 0 if completed else 1,
         "capacity_retries": job.get("capacity_retries", 0), "cache_verified": cache_verified,
     }
-    for field in ("attempt_failure", "retry_skipped", "cleanup_error"):
+    for field in ("attempt_failure", "retry_skipped", "retry_required_seconds", "cleanup_error"):
         if field in job:
             marker[field] = job[field]
     for field in ("attempt_metrics", "attempt_diagnostics"):

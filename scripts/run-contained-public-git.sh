@@ -45,9 +45,18 @@ state=$3
 [[ -d "$runtime_dir/code/nix_aws" && -r "$runtime_dir/guest.raw" ]]
 config="$runtime_dir/host.json"
 profile="$runtime_dir/profile.json"
+# Hold the fence until the broker, guest and proxy have stopped. A previously
+# deployed supervisor may lack the fence, so verify the Docker inventory too.
+exec 9>"$state/.public-git-supervisor.lock"
+flock -n 9 || { printf 'A worker supervisor already holds the host slot\n' >&2; exit 1; }
+existing=$(docker ps -a --filter 'name=^/nix-pg-' --format '{{.Names}}')
+[[ -z "$existing" ]] || { printf 'Existing worker containers require confirmed cleanup\n' >&2; exit 1; }
 logs="$state/logs/$job"
 install -d -m 700 "$state/logs"
-mkdir -m 700 "$logs"
+if ! mkdir -m 700 "$logs" 2>/dev/null; then
+  [[ -d "$logs" && ! -L "$logs" ]] || exit 1
+  logs=$(mktemp -d "$logs/attempt.XXXXXX")
+fi
 exec > >(tee -a "$logs/supervisor.log") 2>&1
 
 work=$(mktemp -d "$state/public-git-attempt.XXXXXX")
@@ -155,7 +164,7 @@ docker run "${common[@]}" --name "$broker" --network=host --memory=256m --pids-l
   --mount "type=bind,source=$auth,target=/auth,readonly" \
   --mount "type=bind,source=$work/control,target=/control" --mount "type=bind,source=$work,target=/result,readonly" \
   --mount "type=bind,source=$logs,target=/logs,readonly" \
-  "$runtime" -m nix_aws worker serve-contained-lease --public-git --job "$job" \
+  "$runtime" -m nix_aws worker serve-contained-lease --public-git --recover-expired --job "$job" \
   --credential /auth/worker-auth.json --control /control --nar /result/closure.export --wait "$lease_seconds" \
   --console /logs/guest.log --capacity /result/capacity.json \
   > "$logs/broker.log" 2>&1 &

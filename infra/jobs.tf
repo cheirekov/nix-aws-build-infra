@@ -308,13 +308,21 @@ resource "aws_sfn_state_machine" "build" {
         Resource   = aws_lambda_function.orchestrator.arn
         Parameters = { action = "check_cache", "job.$" = "$" }
         ResultPath = "$"
-        Retry      = local.job_task_retry
-        Next       = "CacheChoice"
+        Retry = concat(local.job_task_retry, [{
+          ErrorEquals = ["CacheProbeUnavailable"], IntervalSeconds = 5, MaxAttempts = 1
+        }])
+        Catch = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "CacheProbeUnavailable" }]
+        Next  = "CacheChoice"
       }
       CacheChoice = {
         Type    = "Choice"
         Choices = [{ Variable = "$.cached", BooleanEquals = true, Next = "Succeeded" }]
         Default = "Reserve"
+      }
+      CacheProbeUnavailable = {
+        Type  = "Fail"
+        Error = "BuildCacheUnavailable"
+        Cause = "The cache could not establish whether the result exists. No worker was reserved."
       }
       Reserve = {
         Type       = "Task"

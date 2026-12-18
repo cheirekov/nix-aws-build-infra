@@ -445,7 +445,9 @@ class Coordinator:
                     and (job is None or key == f"job#{job}") and row["session"] == session and row["expires"] > now and ready
                     and worker["mode"] in ("enabled", "draining")):
                 return self._assignment(key, row)
-            return {"state": "cleanup_required", "lease": worker["lease"]}
+            return {"state": "cleanup_required", "lease": worker["lease"],
+                    "recoverable": row["expires"] <= now and worker["mode"] != "revoked",
+                    "job": key.removeprefix("job#")}
         if worker["mode"] != "enabled" or not ready:
             return {"state": "idle"}
         candidates = [f"job#{job}"] if job is not None else self.store.candidates(worker["scope"], now)
@@ -556,7 +558,7 @@ class Coordinator:
 
     def closure_transfer(self, host, token, lease, session, staging, result=None):
         _, _, worker = self._worker(host, token)
-        key, _, row = self._active(worker, lease)
+        key, version, row = self._active(worker, lease)
         plan = row.get("worker_plan", {})
         protocol = plan.get("protocol")
         if (row["session"] != session or row["expires"] - self.clock() < 2 or row.get("cancel_requested")
@@ -568,14 +570,25 @@ class Coordinator:
             if protocol != _CLOSURE_PROTOCOL:
                 raise Rejected("Public Git closures do not require staged input bytes")
             return staging.closure_inputs(plan, row["expires"])
-        if protocol == _GIT_PROTOCOL:
-            limit = row["resources"]["result_disk_bytes"] - 16 if row.get("resources") else _GIT_RESULT_LIMIT
-            return staging.closure_grant(key.removeprefix("job#"), row["attempt"], lease,
-                                         result["size"], result["sha256"], row["expires"], limit=limit)
-        return staging.closure_grant(key.removeprefix("job#"), row["attempt"], lease,
-                                     result["size"], result["sha256"], row["expires"])
+        limit = self._closure_limit(row)
+        receipt = {"size": result["size"], "sha256": result["sha256"]}
+        grant = staging.closure_grant(key.removeprefix("job#"), row["attempt"], lease,
+                                      receipt["size"], receipt["sha256"], row["expires"], limit=limit)
+        if row.get("approved_upload") != receipt:
+            if "approved_upload" in row:
+                raise Rejected("An attempt cannot change its approved upload")
+            row["approved_upload"] = receipt
+            self.store.write((key, version, row))
+        return grant
 
-    def release(self, host, token, lease, session, stopped, result_ref=None, result=None, staging=None, outcome=None):
+    @staticmethod
+    def _closure_limit(row):
+        if row.get("resources"):
+            return row["resources"]["result_disk_bytes"] - 16
+        return _GIT_RESULT_LIMIT if row["worker_plan"]["protocol"] == _GIT_PROTOCOL else _CLOSURE_RESULT_LIMIT
+
+    def release(self, host, token, lease, session, stopped, result_ref=None, result=None, staging=None,
+                outcome=None, recover_expired=False):
         host_key, host_version, worker = self._worker(host, token)
         identifier(lease)
         if stopped is not True:
@@ -585,7 +598,14 @@ class Coordinator:
         key, version, row = self._active(worker, lease)
         now = int(self.clock())
         live = row["expires"] > now and worker["mode"] in ("enabled", "draining")
-        if (live or row.get("review_seconds")) and row["session"] != session:
+        if type(recover_expired) is not bool:
+            raise Rejected("Recovery flag must be boolean")
+        if recover_expired:
+            if (row["expires"] > now or worker["mode"] == "revoked"
+                    or any(value is not None for value in (result_ref, result, outcome))):
+                raise Rejected("Recovery requires an expired lease and confirmed stop without a result")
+            row["outcome"] = {"reason": "lease_lost", "cache_shutdown": "unconfirmed"}
+        elif (live or row.get("review_seconds")) and row["session"] != session:
             raise Rejected("Only the owning session can confirm worker cleanup")
         if outcome is not None and row["session"] == session:
             if (not isinstance(outcome, dict)
@@ -603,7 +623,7 @@ class Coordinator:
             elif set(outcome) != {"reason", "cache_shutdown"}:
                 raise Rejected("Unexpected result capacity observation")
             row["outcome"] = outcome
-        elif row.get("review_seconds") and result_ref is None:
+        elif row.get("review_seconds") and result_ref is None and not recover_expired:
             row["outcome"] = {"reason": row.get("drain_reason", "worker_failed"), "cache_shutdown": "unconfirmed"}
         state = "failed"
         if row.get("cancel_requested"):
@@ -626,13 +646,23 @@ class Coordinator:
                 row.update(result_bytes=result["size"], result_sha256=result["sha256"])
             row["result_ref"] = identifier(result_ref)
             state = "staged"
+        elif recover_expired and staging is not None and (approved := row.get("approved_upload")):
+            try:
+                staging.confirm_closure(key.removeprefix("job#"), row["attempt"], lease,
+                                        approved["size"], approved["sha256"], limit=self._closure_limit(row))
+            except Rejected:
+                # No eligible object was durably staged. Release only the slot.
+                state = "expired" if row["deadline"] <= now else "failed"
+            else:
+                row.update(result_ref=lease, result_bytes=approved["size"], result_sha256=approved["sha256"])
+                state = "staged"
         elif row["deadline"] <= now:
             state = "expired"
         elif not row.get("review_seconds") and row["attempt"] < row.get("max_attempts", 2):
             state = "queued"
         row["state"] = state
-        for field in ("lease", "session", "expires"):
-            del row[field]
+        for field in ("lease", "session", "expires", "approved_upload"):
+            row.pop(field, None)
         del worker["job"], worker["lease"]
         worker["last_release"] = lease
         worker["last_release_state"] = state
@@ -738,7 +768,7 @@ def worker_http(coordinator, event, staging=None):
                 reply = coordinator.release(host, token, identifier(request["lease"]), session,
                                             stopped=request["stopped"],
                                             result_ref=request.get("result_ref"), result=request.get("result"), staging=staging,
-                                            outcome=request.get("outcome"))
+                                            outcome=request.get("outcome"), recover_expired=request.get("recover_expired", False))
     except Unauthorized:
         return _response(403, {"error": "worker_authentication_failed"})
     except Rejected:

@@ -2170,6 +2170,8 @@ def parser() -> argparse.ArgumentParser:
     contained_lease.add_argument("--wait", required=True, type=float)
     contained_lease.add_argument("--console", type=pathlib.Path, help="read the guest's bounded progress log")
     contained_lease.add_argument("--capacity", type=pathlib.Path, help="operator-verified worker profile")
+    contained_lease.add_argument("--recover-expired", action="store_true",
+                                 help="confirm expired cleanup after the host supervisor proves inactivity")
     lease_source = contained_lease.add_mutually_exclusive_group()
     lease_source.add_argument("--worker-plan", type=pathlib.Path)
     lease_source.add_argument("--public-git", action="store_true", help="accept a public Git plan from the lease")
@@ -2311,7 +2313,8 @@ def run(args: argparse.Namespace) -> int:
             result = run_contained_lease(client, args.job, args.control, args.nar,
                                          wait_seconds=args.wait, worker_plan=plan, public_git=args.public_git,
                                          console=args.console,
-                                         capacity=json.loads(args.capacity.read_text()) if args.capacity else None)
+                                         capacity=json.loads(args.capacity.read_text()) if args.capacity else None,
+                                         recover_expired=args.recover_expired)
             print(json.dumps(result, indent=2))
             return 0 if result["state"] == "staged" else 1
         if args.worker_command == "enroll":

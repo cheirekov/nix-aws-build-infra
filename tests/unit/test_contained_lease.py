@@ -62,6 +62,25 @@ def test_expired_lease_keeps_slot_fenced_without_cleanup_confirmation(tmp_path, 
     client.upload_nar.assert_not_called()
 
 
+def test_host_supervisor_recovers_expired_lease_then_claims_next_job(tmp_path):
+    client = Mock()
+    job = "a" * 64
+    client.request.side_effect = [
+        {"state": "cleanup_required", "recoverable": True, "lease": "old", "job": "b" * 64},
+        {"state": "failed"},
+        {"state": "resource_mismatch"},
+    ]
+    assert run_contained_lease(client, job, tmp_path, tmp_path / "closure.export",
+                               wait_seconds=5, public_git=True, recover_expired=True) == {
+        "state": "resource_mismatch",
+    }
+    assert client.request.call_args_list == [
+        call("/claim", ready=True, protocol="public-git-v1", job=job),
+        call("/release", lease="old", stopped=True, recover_expired=True),
+        call("/claim", ready=True, protocol="public-git-v1", job=job),
+    ]
+
+
 def test_wrong_recipe_cannot_create_a_local_lease(tmp_path):
     client = Mock()
     job = "a" * 64
