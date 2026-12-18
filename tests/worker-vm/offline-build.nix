@@ -5,6 +5,7 @@ let
     import os
     import struct
     import subprocess
+    import time
     from pathlib import Path
 
     firmware = Path("/sys/firmware/qemu_fw_cfg/by_name/opt/nix-aws")
@@ -86,6 +87,8 @@ let
         magic = b"NIXNAR01"
     with open("/dev/vdb", "r+b", buffering=0) as disk:
         capacity = disk.seek(0, os.SEEK_END)
+        exchange_policy = firmware / "adaptive-exchange/raw"
+        ceiling = int(exchange_policy.read_text()) if exchange_policy.is_file() else 0
 
         def overflow(required):
             disk.seek(0)
@@ -93,16 +96,33 @@ let
             os.fsync(disk.fileno())
             raise ValueError(f"Result disk capacity {capacity} bytes, need at least {required} bytes")
 
+        def ensure_capacity(required, position):
+            if required <= disk.seek(0, os.SEEK_END):
+                disk.seek(position)
+                return
+            if required <= ceiling:
+                disk.seek(0)
+                disk.write(struct.pack(">8sQ", b"NIXGROW1", required))
+                os.fsync(disk.fileno())
+                until = time.monotonic() + 30
+                while time.monotonic() < until:
+                    if disk.seek(0, os.SEEK_END) >= required:
+                        disk.seek(position)
+                        return
+                    time.sleep(0.25)
+            overflow(required)
+
         if closure and nar_bytes + 16 > capacity:
-            overflow(nar_bytes + 16)
+            minimum = nar_bytes + 16
+            ensure_capacity(max(minimum, min(ceiling, minimum + 2**20)), 16)
         disk.seek(16)
         with subprocess.Popen(command, stdout=subprocess.PIPE) as export:
             length = 0
             try:
                 while chunk := export.stdout.read(1024**2):
                     length += len(chunk)
-                    if length + 16 > capacity:
-                        overflow(length + 16)
+                    if ceiling or length + 16 > capacity:
+                        ensure_capacity(length + 16, length - len(chunk) + 16)
                     disk.write(chunk)
                 if export.wait() or not length:
                     raise ValueError("Unable to export built output")
@@ -112,6 +132,7 @@ let
         disk.seek(0)
         disk.write(struct.pack(">8sQ", magic, length))
         os.fsync(disk.fileno())
+        capacity = disk.seek(0, os.SEEK_END)
         print(f"NIX_AWS_EXPORT result_bytes={length} capacity_bytes={capacity}", flush=True)
   '';
 in

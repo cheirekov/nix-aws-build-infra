@@ -303,6 +303,9 @@ elif [[ ${keep_export:-no} != yes ]]; then
     --mount "type=bind,source=$work/control,target=/work/control,readonly"
     --mount "type=bind,source=$work/egress,target=/egress,readonly"
     --mount "type=bind,source=$runtime_dir/guest.raw,target=/image.raw,readonly")
+  if [[ $(jq -r '.adaptive_exchange // false' "$config") == true ]]; then
+    opts+=(--env NIX_AWS_ADAPTIVE_EXCHANGE=1)
+  fi
   if [[ -n "$compat" ]]; then
     printf '%s  %s\n' "$compat" "$runtime_dir/close-range-compat.so" | sha256sum --check --status
     opts+=(--env LD_PRELOAD=/close-range-compat.so

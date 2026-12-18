@@ -5,6 +5,7 @@ import json
 import os
 import re
 import resource
+import shutil
 import socket
 import stat
 import subprocess
@@ -183,12 +184,15 @@ def _qmp(path: Path, check_ready):
         if "QMP" not in receive("greeting"):
             raise ValueError("Invalid QEMU monitor greeting")
 
-        def send(name: str) -> None:
+        def send(name: str, arguments=None) -> None:
             check_ready(name)
-            control.sendall(json.dumps({"execute": name, "id": name}).encode() + b"\n")
+            command = {"execute": name, "id": name}
+            if arguments is not None:
+                command["arguments"] = arguments
+            control.sendall(json.dumps(command).encode() + b"\n")
 
-        def request(name: str) -> None:
-            send(name)
+        def request(name: str, arguments=None) -> None:
+            send(name, arguments)
             for _ in range(10):
                 response = receive(name)
                 if response.get("id") == name:
@@ -205,6 +209,30 @@ def _qmp(path: Path, check_ready):
 def _resume_guest(path: Path, check_ready) -> None:
     with _qmp(path, check_ready) as (request, _, _):
         request("cont")
+
+
+def _grow_result_exchange(build, directory, qmp, limits, check_ready):
+    magic, required = build.result_header(directory)
+    if magic != b"NIXGROW1":
+        return
+    current = (directory / "result.raw").stat().st_size
+    if required <= current:
+        return
+    if required > build.result_limit:
+        raise ResultCapacityExceeded(required, build.result_limit)
+    # Include framing headroom and the host's eventual collection copy.
+    size = min(build.result_limit, ((required + 2**20 - 1) // 2**20) * 2**20)
+    if shutil.disk_usage(directory).free < 2 * size + limits.reserve_disk_bytes:
+        raise _StopGuest("host_pressure", "Host disk reserve prevents result exchange expansion")
+    deadline = time.monotonic() + 10
+
+    def guard(phase):
+        check_ready(phase)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("QEMU result exchange expansion timed out")
+
+    with _qmp(qmp, guard) as (request, _, _):
+        request("block_resize", {"device": "nix-result", "size": size})
 
 
 def _poweroff_guest(path: Path, guest: subprocess.Popen, check_health) -> bool:
@@ -352,7 +380,8 @@ def _run_contained(image, image_digest, workspace, limits, device, memory_mib, m
         if digest.hexdigest() != image_digest:
             raise ValueError("Legacy base image does not match the pinned digest")
         disk = temp / "disk.qcow2"
-        devices = build.prepare(temp, image, limits)
+        adaptive_exchange = build.public_git and os.environ.get("NIX_AWS_ADAPTIVE_EXCHANGE") == "1"
+        devices = build.prepare(temp, image, limits, adaptive_exchange=adaptive_exchange)
         input_disk = temp / "inputs.raw"
         input_bytes = input_disk.stat().st_size if build.inputs is not None else 0
         overlay_ceiling = limits.disk_bytes - input_bytes - 2 * build.result_limit - 3 * 2**20
@@ -384,6 +413,8 @@ def _run_contained(image, image_digest, workspace, limits, device, memory_mib, m
         require_time()
         file_limits = resource.getrlimit(resource.RLIMIT_FSIZE)
         soft = min(overlay_ceiling, file_limits[0]) if file_limits[0] != resource.RLIM_INFINITY else overlay_ceiling
+        if adaptive_exchange and soft < build.result_limit:
+            raise ValueError("File size limit cannot accommodate the approved exchange ceiling")
         if cache_fds:
             if os.fstat(cache_fds[0]).st_size > soft:
                 raise ValueError("Compiler cache volume exceeds the VM's file size limit")
@@ -414,6 +445,11 @@ def _run_contained(image, image_digest, workspace, limits, device, memory_mib, m
                     time.sleep(0.25)
                 _resume_guest(qmp, check_start)
                 outcome.update(phase="build", reason="build_failed")
+
+                def check_start_exchange(_phase):
+                    require_time()
+                    check_health()
+
                 try:
                     while guest.poll() is None:
                         check_health()
@@ -424,6 +460,8 @@ def _run_contained(image, image_digest, workspace, limits, device, memory_mib, m
                             break
                         locked = locked_now
                         require_time()
+                        if adaptive_exchange:
+                            _grow_result_exchange(build, temp, qmp, limits, check_start_exchange)
                         time.sleep(0.25)
                 except _StopGuest as exc:
                     if (exc.reason not in ("host_pressure", "guest_memory_unverified") and guest.poll() is None

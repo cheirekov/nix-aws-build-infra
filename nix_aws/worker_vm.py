@@ -72,7 +72,7 @@ class OfflineBuild:
     def is_closure(self) -> bool:
         return self.inputs is not None or self.public_git
 
-    def prepare(self, directory: Path, disk: Path, limits: VmLimits) -> list[str]:
+    def prepare(self, directory: Path, disk: Path, limits: VmLimits, *, adaptive_exchange=False) -> list[str]:
         if not re.fullmatch(r"/nix/store/[0123456789abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+._?=-]{1,211}",
                             self.expected_output):
             raise ValueError("Offline build requires an independently resolved store path")
@@ -116,9 +116,7 @@ class OfflineBuild:
         exchange = directory / "result.raw"
         with exchange.open("xb") as out:
             if self.public_git:
-                # Expose the authorized virtual capacity up front. The
-                # exchange grows on disk only as the guest writes the export.
-                out.truncate(self.result_limit)
+                out.truncate(min(self.result_limit, 64 * 2**20) if adaptive_exchange else self.result_limit)
             else:
                 os.posix_fallocate(out.fileno(), 0, self.result_limit)
         request_name = str(request).replace(",", ",,")
@@ -127,8 +125,11 @@ class OfflineBuild:
         devices = [
             "-fw_cfg", f"name=opt/nix-aws/request,file={request_name}",
             "-fw_cfg", f"name=opt/nix-aws/expected,file={expected_name}",
-            "-drive", f"file={exchange_name},if=virtio,format=raw,cache=none,aio=native",
+            "-drive", f"file={exchange_name},if=virtio,format=raw,cache=none,aio=native"
+                      + (",id=nix-result" if adaptive_exchange else ""),
         ]
+        if adaptive_exchange:
+            devices += ["-fw_cfg", f"name=opt/nix-aws/adaptive-exchange,string={self.result_limit}"]
         if self.inputs is not None:
             input_disk = directory / "inputs.raw"
             prepare_input_disk(plan, self.inputs, input_disk)

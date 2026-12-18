@@ -15,6 +15,28 @@ from nix_aws.worker_legacy import verify_v1_limits
 from nix_aws.worker_vm import OfflineBuild, VmLimits
 
 
+def test_adaptive_exchange_grows_only_when_guest_requests_and_host_has_reserve(tmp_path, monkeypatch):
+    build = OfflineBuild(tmp_path / "plan", "digest", tmp_path / "export", 8 * 2**30, "/nix/store/output")
+    disk = tmp_path / "result.raw"
+    requested = 6 * 2**30 + 123
+    with disk.open("wb") as stream:
+        stream.write(struct.pack(">8sQ", b"NIXGROW1", requested))
+        stream.truncate(64 * 2**20)
+    limits = VmLimits(1, 512, 32 * 2**30, 2**20, 32, 60, 2**30)
+    connection = MagicMock()
+    request = Mock()
+    connection.return_value.__enter__.return_value = (request, None, None)
+    monkeypatch.setattr(worker_legacy, "_qmp", connection)
+    free = Mock(return_value=SimpleNamespace(free=8 * 2**30))
+    monkeypatch.setattr(worker_legacy.shutil, "disk_usage", free)
+    with pytest.raises(ValueError, match="Host disk reserve"):
+        worker_legacy._grow_result_exchange(build, tmp_path, tmp_path / "qmp", limits, Mock())
+    connection.assert_not_called()
+    free.return_value.free = 16 * 2**30
+    worker_legacy._grow_result_exchange(build, tmp_path, tmp_path / "qmp", limits, Mock())
+    request.assert_called_once_with("block_resize", {"device": "nix-result", "size": 6 * 2**30 + 2**20})
+
+
 def test_build_contained_takes_compiler_cache_policy_from_operator(tmp_path, monkeypatch):
     plan = tmp_path / "plan.json"
     store_path = "/nix/store/" + "0" * 32 + "-target"
