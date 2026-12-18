@@ -2316,7 +2316,9 @@ def run(args: argparse.Namespace) -> int:
                                          capacity=json.loads(args.capacity.read_text()) if args.capacity else None,
                                          recover_expired=args.recover_expired)
             print(json.dumps(result, indent=2))
-            return 0 if result["state"] == "staged" else 1
+            if result["state"] == "queued":
+                return 75
+            return 0 if (result["state"] == "staged" or result.get("previous_state") == "staged") else 1
         if args.worker_command == "enroll":
             from .worker_client import enroll_worker
 

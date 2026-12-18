@@ -151,7 +151,7 @@ def test_public_git_cancellation_keeps_slot_until_confirmed_stop(queue, reason):
     assert coordinator.release("host-a", worker, lease, "session", True) == {"state": "cancelled"}
 
 
-@pytest.mark.parametrize("scenario", ["progress", "stalled", "cancel", "deadline", "publish", "capacity", "oversize", "broker_loss", "broker_loss_after_upload"])
+@pytest.mark.parametrize("scenario", ["progress", "stalled", "cancel", "deadline", "publish", "capacity", "oversize", "broker_loss", "broker_loss_after_upload", "retry_lease", "retry_build_failure"])
 def test_adaptive_hybrid_review_preserves_assignment_until_confirmed_stop(queue, scenario):
     _, clock, coordinator = queue
     plan = {
@@ -168,7 +168,8 @@ def test_adaptive_hybrid_review_preserves_assignment_until_confirmed_stop(queue,
               "result_disk_bytes": 4 * 2**30}
     launch(coordinator, clock[0], execution_policy="shared-closure", worker_plan=plan, commit=plan["commit"],
            source_ref="https://github.com/example/project.git", target=f".#{plan['attribute']}",
-           ttl_seconds=2400, review_seconds=300, max_attempts=1, resources=sizing)
+           ttl_seconds=2400, review_seconds=300,
+           max_attempts=2 if scenario.startswith("retry_") else 1, resources=sizing)
     worker = enroll(coordinator)
     assert coordinator.claim("host-a", worker, "session", True, plan["protocol"], job) == {"state": "idle"}
     if scenario == "capacity":
@@ -188,6 +189,28 @@ def test_adaptive_hybrid_review_preserves_assignment_until_confirmed_stop(queue,
         clock[0] += 30
         return coordinator.renew("host-a", worker, lease, "session",
                                  observation={"ninja": number} if number else {})
+
+    if scenario.startswith("retry_"):
+        coordinator.set_mode("host-a", "draining")
+        if scenario == "retry_build_failure":
+            outcome = {"reason": "build_failed", "cache_shutdown": "clean"}
+            assert coordinator.release("host-a", worker, lease, "session", True,
+                                       outcome=outcome)["state"] == "failed"
+            return
+        clock[0] += 61
+        assert coordinator.release("host-a", worker, lease, "replacement", True,
+                                   recover_expired=True)["state"] == "queued"
+        assert coordinator.claim("host-a", worker, "other", True)["state"] == "idle"
+        retry = coordinator.claim("host-a", worker, "replacement", True, plan["protocol"], job,
+                                  adaptive=True, capacity=sizing)
+        assert retry["state"] == "assigned"
+        assert retry["lease"] != lease
+        clock[0] += 61
+        assert coordinator.release("host-a", worker, retry["lease"], "third", True,
+                                   recover_expired=True)["state"] == "failed"
+        assert status(coordinator)["attempt"] == 2
+        assert coordinator.store.get("host#host-a")[1]["mode"] == "disabled"
+        return
 
     if scenario == "broker_loss":
         with pytest.raises(Rejected, match="expired lease"):
@@ -239,7 +262,10 @@ def test_adaptive_hybrid_review_preserves_assignment_until_confirmed_stop(queue,
                                    result=receipt, staging=stage)["state"] == "staged"
         assert coordinator.publication_candidate(key)["publication_window_open"] is True
         assert coordinator.publication_candidate(key)["result_disk_bytes"] == 4 * 2**30
-        clock[0] += 1500
+        clock[0] += 2401
+        assert coordinator.publication_candidate(key)["publication_window_open"] is True
+        assert coordinator.release("host-a", worker, lease, "session", True)["state"] == "staged"
+        clock[0] += 240
         assert coordinator.publication_candidate(key)["publication_window_open"] is False
         return
     if scenario == "oversize":

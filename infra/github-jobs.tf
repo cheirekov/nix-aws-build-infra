@@ -75,7 +75,6 @@ variable "github_closure_projects" {
       )) &&
       contains([1, 2], policy.public_git_max_attempts) &&
       (policy.public_git_review_seconds == null ? true : (
-        policy.public_git_max_attempts == 1 &&
         policy.public_git_review_seconds == floor(policy.public_git_review_seconds) &&
         policy.public_git_review_seconds >= 300 &&
         policy.public_git_review_seconds + 1800 < coalesce(policy.public_git_ttl_seconds, 0)

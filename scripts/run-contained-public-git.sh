@@ -38,6 +38,26 @@ if [[ ${1:-} == --check-compiler-cache ]]; then
   exit
 fi
 
+# Retry only after the coordinator explicitly requeues the same job and the
+# child has released the host lock and removed the previous containers.
+if [[ ${1:-} != --attempt ]]; then
+  bash "$0" --attempt "$@" &
+  attempt_pid=$!
+  stop_attempt() {
+    kill -TERM "$attempt_pid" 2>/dev/null || true
+    wait "$attempt_pid" || true
+    exit 143
+  }
+  trap stop_attempt TERM INT
+  status=0
+  wait "$attempt_pid" || status=$?
+  trap - TERM INT
+  [[ "$status" != 0 ]] || exit 0
+  [[ "$status" == 75 ]] || exit "$status"
+  exec bash "$0" --attempt "$@"
+fi
+shift
+
 runtime_dir=$1
 job=$2
 state=$3
@@ -76,6 +96,7 @@ container_absent() {
   matches=$(docker ps -a --filter "name=^/$1$" --format '{{.Names}}') && [[ -z "$matches" ]]
 }
 clean() {
+  local status=$?
   trap - EXIT
   if [[ -n "$monitor_pid" ]]; then kill "$monitor_pid" 2>/dev/null || true; wait "$monitor_pid" 2>/dev/null || true; fi
   docker rm -f "$builder" "$proxy" >/dev/null 2>&1 || true
@@ -89,9 +110,10 @@ clean() {
     wait "$broker_pid" 2>/dev/null || true
   fi
   for name in "$builder" "$broker" "$proxy"; do
-    container_absent "$name" || return 1
+    container_absent "$name" || exit 1
   done
-  rm -r -- "$work"
+  rm -r -- "$work" || exit 1
+  exit "$status"
 }
 trap clean EXIT
 trap 'exit 143' TERM
@@ -174,7 +196,17 @@ for ((i=0;i<120;i++)); do
   kill -0 "$broker_pid" 2>/dev/null || break
   sleep 1
 done
-[[ -s "$work/control/lease-deadline" ]] || { cat "$logs/broker.log"; exit 1; }
+if [[ ! -s "$work/control/lease-deadline" ]]; then
+  if kill -0 "$broker_pid" 2>/dev/null; then
+    cat "$logs/broker.log"
+    exit 1
+  fi
+  broker_rc=0
+  wait "$broker_pid" || broker_rc=$?
+  broker_pid=
+  cat "$logs/broker.log"
+  exit "$broker_rc"
+fi
 
 python3 - "$work" "$profile" "$image_sha" "$device" <<'PY'
 import hashlib
@@ -263,4 +295,7 @@ broker_pid=
 cat "$logs/broker.log"
 healthy
 printf 'Contained build state: %s\n' "$outcome"
+case "$broker_rc" in
+  75|137|143) exit 75 ;;
+esac
 [[ "$broker_rc" == 0 && "$outcome" == success ]]

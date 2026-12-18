@@ -93,6 +93,7 @@ _MAX_GIT_RESULT_LIMIT = 4 * 1024**3
 _RESOURCE_FIELDS = ("guest_cpus", "guest_memory_mib", "guest_disk_bytes", "result_disk_bytes")
 _GIT_TTL_LIMIT = 24 * 3600
 _DELIVERY_RESERVE = 1800
+_STAGED_PUBLICATION_SECONDS = 3600
 _MIN_PUBLICATION_WINDOW = 960  # Deployed closure Lambda timeout (900 s) plus coordination.
 _OBSERVATION_WINDOW = 300
 _PROGRESS_WINDOW = 900
@@ -274,7 +275,7 @@ class Coordinator:
                 or max_attempts not in ((1, 2) if git else (2,))):
             raise Rejected("Shared execution accepts bounded fixture or closure jobs")
         if review_seconds is not None and (
-            not git or max_attempts != 1 or type(review_seconds) is not int
+            not git or type(review_seconds) is not int
             or not 300 <= review_seconds < ttl - _DELIVERY_RESERVE
         ):
             raise Rejected("Adaptive review requires a bounded public Git window and delivery reserve")
@@ -346,7 +347,8 @@ class Coordinator:
         if row.get("result_sha256"):
             candidate.update({field: row[field] for field in ("worker_plan", "worker_host", "result_sha256", "result_bytes")})
         if row.get("review_seconds"):
-            candidate["publication_window_open"] = self.clock() + _MIN_PUBLICATION_WINDOW <= row["deadline"]
+            publication_deadline = row.get("publication_deadline", row["deadline"])
+            candidate["publication_window_open"] = self.clock() + _MIN_PUBLICATION_WINDOW <= publication_deadline
         if row.get("resources"):
             candidate["result_disk_bytes"] = row["resources"]["result_disk_bytes"]
         return candidate
@@ -407,6 +409,8 @@ class Coordinator:
                 or (mode == "enabled" and worker["scope"].split("/")[0] != project)):
             raise Rejected("Worker mode change rejected")
         worker["mode"] = "disabled" if mode == "draining" and not worker.get("job") else mode
+        if worker["mode"] != "draining":
+            worker.pop("retry_job", None)
         self.store.write((key, version, worker))
         return {"mode": worker["mode"]}
 
@@ -448,7 +452,8 @@ class Coordinator:
             return {"state": "cleanup_required", "lease": worker["lease"],
                     "recoverable": row["expires"] <= now and worker["mode"] != "revoked",
                     "job": key.removeprefix("job#")}
-        if worker["mode"] != "enabled" or not ready:
+        retry_only = worker["mode"] == "draining" and worker.get("retry_job") == f"job#{job}"
+        if (worker["mode"] != "enabled" and not retry_only) or not ready:
             return {"state": "idle"}
         candidates = [f"job#{job}"] if job is not None else self.store.candidates(worker["scope"], now)
         for key in candidates:
@@ -477,10 +482,16 @@ class Coordinator:
                               "drain_reason", "drain_until"):
                     row.pop(field, None)
             row.update(state="assigned", session=session, lease=secrets.token_hex(24),
-                       expires=min(row["deadline"], now + 60), attempt=row["attempt"] + 1, worker_host=host)
+                       expires=min(row["deadline"], now + 60), attempt=row["attempt"] + 1,
+                       worker_host=host, assigned_at=now)
+            worker.pop("retry_job", None)
             worker.update(job=key, lease=row["lease"])
             self.store.write((host_key, host_version, worker), (key, version, row))
             return self._assignment(key, row)
+        if retry_only:
+            worker.pop("retry_job", None)
+            worker["mode"] = "disabled"
+            self.store.write((host_key, host_version, worker))
         return {"state": "idle"}
 
     def _active(self, worker, lease):
@@ -660,6 +671,16 @@ class Coordinator:
             state = "expired"
         elif not row.get("review_seconds") and row["attempt"] < row.get("max_attempts", 2):
             state = "queued"
+        if state == "failed" and row.get("review_seconds") and row["attempt"] < row["max_attempts"]:
+            reason = row.get("outcome", {}).get("reason")
+            started = row.get("assigned_at")
+            if (reason == "lease_lost" and started is not None
+                    and row["deadline"] - _DELIVERY_RESERVE - now >= max(120, now - started + 60)):
+                state = "queued"
+        if state == "staged" and row.get("review_seconds"):
+            # The compute deadline still bounds the guest. A verified S3
+            # receipt gets a separate, nonrenewable window for delivery.
+            row["publication_deadline"] = int(self.clock()) + _STAGED_PUBLICATION_SECONDS
         row["state"] = state
         for field in ("lease", "session", "expires", "approved_upload"):
             row.pop(field, None)
@@ -667,7 +688,10 @@ class Coordinator:
         worker["last_release"] = lease
         worker["last_release_state"] = state
         if worker["mode"] == "draining":
-            worker["mode"] = "disabled"
+            if state == "queued":
+                worker["retry_job"] = key
+            else:
+                worker["mode"] = "disabled"
         self.store.write((host_key, host_version, worker), (key, version, row))
         return {"state": state}
 
