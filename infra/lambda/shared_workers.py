@@ -103,7 +103,8 @@ _MAX_CONSOLE_BYTES = 64 * 1024**2
 _ATTEMPT_REASONS = frozenset({
     "build_deadline", "progress_unverified", "cancelled", "lease_lost",
     "startup_failed", "build_failed", "export_failed", "host_pressure",
-    "shutdown_unconfirmed", "worker_failed", "transfer_failed", "result_too_large", "guest_memory_unverified",
+    "shutdown_unconfirmed", "worker_failed", "transfer_failed", "delivery_retry", "result_too_large",
+    "guest_memory_unverified",
 })
 
 
@@ -468,7 +469,8 @@ class Coordinator:
                 "target": row["target"], "valid_for_seconds": max(0, int(row["expires"] - self.clock()))} | (
                     {"worker_plan": row["worker_plan"]} if "worker_plan" in row else {}
                 ) | ({"adaptive": True} if row.get("review_seconds") else {}) | (
-                    {"resources": row["resources"]} if row.get("resources") else {})
+                    {"resources": row["resources"]} if row.get("resources") else {}
+                ) | ({"delivery_only": True} if row.get("delivery_retry_host") else {})
 
     def claim(self, host, token, session, ready, protocol=None, job=None, adaptive=False, capacity=None):
         host_key, host_version, worker = self._worker(host, token)
@@ -507,7 +509,10 @@ class Coordinator:
                 continue
             if row.get("review_seconds"):
                 stop_at = row["deadline"] - _DELIVERY_RESERVE
-                if not adaptive or now + 60 >= stop_at:
+                retry_host = row.get("delivery_retry_host")
+                if not adaptive or (retry_host and retry_host != host) or (
+                    now + 60 >= (row["deadline"] if retry_host else stop_at)
+                ):
                     continue
                 if (resources := row.get("resources")) and (
                     capacity is None or any(resources[resource] > capacity[resource] for resource in _RESOURCE_FIELDS)
@@ -589,7 +594,7 @@ class Coordinator:
             reason = "cancelled"
         elif observation.get("result_ready"):
             row["review_decision"] = "transferring"
-        elif now >= stop_at:
+        elif now >= stop_at and not row.get("delivery_retry_host"):
             reason = "build_deadline"
         elif now >= row["review_at"]:
             if now - row.get("last_progress_at", -_PROGRESS_WINDOW) <= _PROGRESS_WINDOW:
@@ -735,7 +740,11 @@ class Coordinator:
         if state == "failed" and row.get("review_seconds") and row["attempt"] < row["max_attempts"]:
             reason = row.get("outcome", {}).get("reason")
             started = row.get("assigned_at")
-            if (reason == "lease_lost" and started is not None
+            if (reason == "delivery_retry" and row.get("approved_upload")
+                    and row["deadline"] - now >= 120):
+                row["delivery_retry_host"] = host
+                state = "queued"
+            elif (reason == "lease_lost" and started is not None and not row.get("delivery_retry_host")
                     and row["deadline"] - _DELIVERY_RESERVE - now >= max(120, now - started + 60)):
                 state = "queued"
         if state == "staged" and row.get("review_seconds"):

@@ -231,6 +231,11 @@ the bytes again and the publisher verifies the signed closure. The supervisor
 reclaims exports older than 24 hours when it next starts. The retained bytes
 count against the host's free-space reserve. A different plan cannot reuse
 the export.
+With two attempts authorized, a transient transfer failure after the upload
+grant can trigger a delivery-only lease on the same host. The coordinator
+checks whether staging already has the completed upload first. The retry
+uses the remaining delivery window and stops if the private export is
+missing, without launching a build guest.
 
 The public Git route accepts a static x86_64 output. Existing projects use a
 2 GiB result limit. An adaptive project can declare `public_git_resources`

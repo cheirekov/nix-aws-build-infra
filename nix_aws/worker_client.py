@@ -381,6 +381,8 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
             if "resources" in grant:
                 with (expiry.parent / "resources.json").open("x") as file:
                     json.dump(grant["resources"], file)
+            if grant.get("delivery_only") is True:
+                expiry.with_name("delivery-only").touch()
         elif is_closure:
             client.download_closure_inputs(lease, worker_plan, expiry.parent, heartbeat)
             heartbeat()
@@ -420,9 +422,15 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
                     try:
                         heartbeat()
                         release.update(client.upload_closure(lease, nar, heartbeat=heartbeat))
-                    except (ValueError, OSError, http.client.HTTPException):
+                    except (OSError, http.client.HTTPException):
+                        if not adaptive:
+                            raise
+                        reason = "delivery_retry" if expiry.with_name("retention-enabled").is_file() else "transfer_failed"
+                        release["outcome"] = {"reason": drain_reason or reason,
+                                              "cache_shutdown": "unconfirmed"}
+                    except ValueError:
                         if adaptive:
-                            release["outcome"] = {"reason": drain_reason or "transfer_failed",
+                            release["outcome"] = {"reason": drain_reason or "worker_failed",
                                                   "cache_shutdown": "unconfirmed"}
                         raise
                 else:

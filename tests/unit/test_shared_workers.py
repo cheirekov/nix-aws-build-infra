@@ -155,7 +155,7 @@ def test_public_git_cancellation_keeps_slot_until_confirmed_stop(queue, reason):
     "progress", "stalled", "log_activity", "cancel", "deadline", "publish", "capacity", "oversize",
     "broker_loss", "broker_loss_after_upload", "lost_upload_response", "expired_upload_receipt",
     "invalid_upload_receipt", "segmented_upload",
-    "retry_lease", "retry_build_failure",
+    "retry_lease", "retry_build_failure", "retry_delivery",
     "host_pressure",
 ])
 def test_adaptive_hybrid_review_preserves_assignment_until_confirmed_stop(queue, scenario, monkeypatch):
@@ -219,6 +219,23 @@ def test_adaptive_hybrid_review_preserves_assignment_until_confirmed_stop(queue,
 
     if scenario.startswith("retry_"):
         coordinator.set_mode("host-a", "draining")
+        if scenario == "retry_delivery":
+            receipt = {"size": 1024, "sha256": "c" * 64}
+            coordinator.closure_transfer("host-a", worker, lease, "session", stage, receipt)
+            stage.client.head_object.return_value = {"ContentLength": 0}
+            clock[0] += 1750
+            outcome = {"reason": "delivery_retry", "cache_shutdown": "unconfirmed"}
+            assert coordinator.release("host-a", worker, lease, "session", True,
+                                       outcome=outcome, staging=stage)["state"] == "queued"
+            retry = coordinator.claim("host-a", worker, "second", True, plan["protocol"], job,
+                                      adaptive=True, capacity=sizing)
+            assert retry["delivery_only"] is True
+            assert retry["lease"] != lease and status(coordinator)["attempt"] == 2
+            assert coordinator.renew("host-a", worker, retry["lease"], "second").get("drain_reason") is None
+            assert coordinator.release("host-a", worker, retry["lease"], "second", True,
+                                       outcome=outcome, staging=stage)["state"] == "failed"
+            assert coordinator.store.get("host#host-a")[1]["mode"] == "disabled"
+            return
         if scenario == "retry_build_failure":
             outcome = {"reason": "build_failed", "cache_shutdown": "clean"}
             assert coordinator.release("host-a", worker, lease, "session", True,

@@ -128,6 +128,7 @@ trap clean EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 mkdir "$work/control" "$work/egress"
+touch "$work/control/retention-enabled"
 cp "$runtime_dir/cache-policy.json" "$work/cache-policy.json"
 
 runtime=$(jq -er .runtime "$config")
@@ -269,7 +270,10 @@ fi
   done
 ) &
 monitor_pid=$!
-if [[ ${keep_export:-no} != yes ]]; then
+if [[ ${keep_export:-no} != yes && -e "$work/control/delivery-only" ]]; then
+  outcome=failed
+  printf '%s\n' 'The retained export is unavailable for this delivery-only lease.'
+elif [[ ${keep_export:-no} != yes ]]; then
   (( $(awk '$1 == "MemAvailable:" {print $2}' /proc/meminfo) >= (mib + min_mem) * 1024 ))
   (( $(df -B1 --output=avail "$work" | tail -1) >= disk_bytes + reserve ))
   check_compiler_cache "$runtime_dir" "$work" "$plan_sha"
