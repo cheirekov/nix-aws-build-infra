@@ -151,7 +151,12 @@ def test_public_git_cancellation_keeps_slot_until_confirmed_stop(queue, reason):
     assert coordinator.release("host-a", worker, lease, "session", True) == {"state": "cancelled"}
 
 
-@pytest.mark.parametrize("scenario", ["progress", "stalled", "cancel", "deadline", "publish", "capacity", "oversize", "broker_loss", "broker_loss_after_upload", "retry_lease", "retry_build_failure"])
+@pytest.mark.parametrize("scenario", [
+    "progress", "stalled", "cancel", "deadline", "publish", "capacity", "oversize",
+    "broker_loss", "broker_loss_after_upload", "lost_upload_response", "expired_upload_receipt",
+    "invalid_upload_receipt",
+    "retry_lease", "retry_build_failure",
+])
 def test_adaptive_hybrid_review_preserves_assignment_until_confirmed_stop(queue, scenario):
     _, clock, coordinator = queue
     plan = {
@@ -230,7 +235,8 @@ def test_adaptive_hybrid_review_preserves_assignment_until_confirmed_stop(queue,
                                    recover_expired=True) == {"state": "failed"}
         return
 
-    if scenario == "broker_loss_after_upload":
+    if scenario in ("broker_loss_after_upload", "lost_upload_response", "expired_upload_receipt",
+                    "invalid_upload_receipt"):
         receipt = {"size": 1024, "sha256": "c" * 64}
         s3 = Mock()
         s3.head_object.return_value = {"ContentLength": receipt["size"],
@@ -239,9 +245,26 @@ def test_adaptive_hybrid_review_preserves_assignment_until_confirmed_stop(queue,
         coordinator.closure_transfer("host-a", worker, lease, "session", stage, receipt)
         with pytest.raises(Rejected, match="cannot change"):
             coordinator.closure_transfer("host-a", worker, lease, "session", stage, receipt | {"sha256": "d" * 64})
-        clock[0] += 61
-        assert coordinator.release("host-a", worker, lease, "replacement", True,
-                                   staging=stage, recover_expired=True) == {"state": "staged"}
+        if scenario == "invalid_upload_receipt":
+            s3.head_object.return_value["ContentLength"] += 1
+            assert coordinator.release(
+                "host-a", worker, lease, "session", True, staging=stage,
+                outcome={"reason": "transfer_failed", "cache_shutdown": "unconfirmed"},
+            ) == {"state": "failed"}
+            assert "lease" not in coordinator.store.get("host#host-a")[1]
+            with pytest.raises(Rejected, match="no eligible staged result"):
+                coordinator.publication_candidate(key)
+            return
+        if scenario != "lost_upload_response":
+            clock[0] += 61
+        if scenario == "broker_loss_after_upload":
+            assert coordinator.release("host-a", worker, lease, "replacement", True,
+                                       staging=stage, recover_expired=True) == {"state": "staged"}
+        else:
+            assert coordinator.release(
+                "host-a", worker, lease, "session", True, staging=stage,
+                outcome={"reason": "transfer_failed", "cache_shutdown": "unconfirmed"},
+            ) == {"state": "staged"}
         candidate = coordinator.publication_candidate(key)
         assert candidate["result_ref"] == lease
         assert candidate["result_sha256"] == receipt["sha256"]

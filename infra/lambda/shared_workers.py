@@ -657,13 +657,18 @@ class Coordinator:
                 row.update(result_bytes=result["size"], result_sha256=result["sha256"])
             row["result_ref"] = identifier(result_ref)
             state = "staged"
-        elif recover_expired and staging is not None and (approved := row.get("approved_upload")):
+        elif (staging is not None and (recover_expired or not row.get("drain_reason"))
+              and (approved := row.get("approved_upload"))
+              and (recover_expired or row["session"] == session)):
+            # A lost PUT response or an expired lease can prevent the broker
+            # from returning a receipt even though S3 committed the upload.
             try:
                 staging.confirm_closure(key.removeprefix("job#"), row["attempt"], lease,
                                         approved["size"], approved["sha256"], limit=self._closure_limit(row))
             except Rejected:
-                # No eligible object was durably staged. Release only the slot.
                 state = "expired" if row["deadline"] <= now else "failed"
+                if state == "failed" and not row.get("review_seconds") and row["attempt"] < row["max_attempts"]:
+                    state = "queued"
             else:
                 row.update(result_ref=lease, result_bytes=approved["size"], result_sha256=approved["sha256"])
                 state = "staged"
