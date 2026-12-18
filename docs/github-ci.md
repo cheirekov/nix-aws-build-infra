@@ -265,6 +265,23 @@ for a cache check before resubmission. Review the disk envelope and cost
 with the evidence in `error`. A failed disk envelope does not trigger an
 automatic retry with the same size. Workers with the updated runtime also
 report the phase, free bytes and the measured publication requirement.
+When the publication phase reports a measured shortfall, the response can
+include `operator_action.proposal` with the new volume and estimated upper
+cost for a fresh attempt. A proposal marked `approval_required` includes a
+`spot_disk` object to pass with `nix-aws job start --spot-disk` after approval.
+Submit the same pinned installable and profile. The CLI checks the signed
+cache before it sends the job, and AWS reserves budget before provisioning.
+If the proposal exceeds the approved disk ceiling, status shows the minimum
+required capacity and the previous ceiling for an operator decision.
+
+For operator CLI jobs, add `--build-to-end` with the approved `--spot-disk`
+envelope to preapprove one measured EC2 disk recovery attempt. The
+orchestrator reserves budget for the approved disk ceiling before the first
+attempt. After a publication-space failure it verifies the exact result in
+the signed cache. A verified hit completes without a new instance. A confirmed
+miss can use the larger measured disk after cleanup if time and reserved
+budget cover a comparable cold attempt. An unverified cache or insufficient
+capacity leaves the proposal in job status for the operator.
 
 The reusable workflow supports GitHub.com public flake repositories, trusted
 `workflow_dispatch` and `push` events, and single-result targets. Private source

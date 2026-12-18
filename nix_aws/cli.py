@@ -1661,6 +1661,7 @@ class App:
         out_path: str,
         drv_path: str,
         spot_disk: dict[str, int] | None = None,
+        build_to_end: bool = False,
     ) -> str:
         workload = self.job_workload(profile_name)
         state_machine_arn = config.get("build_state_machine_arn")
@@ -1681,6 +1682,8 @@ class App:
         }
         if spot_disk is not None:
             job_input["spot_disk"] = spot_disk
+        if build_to_end:
+            job_input["build_to_end"] = True
         execution = self.aws_json(
             "stepfunctions", "start-execution",
             "--state-machine-arn", str(state_machine_arn),
@@ -1741,11 +1744,12 @@ class App:
 
     def job_start(
         self, installable: str, system: str, profile_name: str, allow_budget_override: bool,
-        *, spot_disk: dict[str, int] | None = None,
+        *, spot_disk: dict[str, int] | None = None, build_to_end: bool = False,
     ) -> str:
         """Submit to the cloud orchestrator and disconnect (agent-oriented path)."""
         return self._job_submit(
-            installable, system, profile_name, allow_budget_override, orchestrated=True, spot_disk=spot_disk
+            installable, system, profile_name, allow_budget_override, orchestrated=True, spot_disk=spot_disk,
+            build_to_end=build_to_end,
         )
 
     def job_start_public_git(self, installable: str, plan_file: pathlib.Path, profile: str) -> str:
@@ -1803,6 +1807,7 @@ class App:
         *,
         orchestrated: bool,
         spot_disk: dict[str, int] | None = None,
+        build_to_end: bool = False,
     ) -> str:
         job_id, _drv_path, out_path = self.resolve_target(installable)
         self.require_operator_identity()
@@ -1818,6 +1823,8 @@ class App:
                         "aws-spot", "local-operator"]
             if spot_disk is not None:
                 identity.append(spot_disk)
+            if build_to_end:
+                identity.append("build-to-end")
             job_id = "op-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:40]
         existing = self.job_existing(job_id)
         if existing is not None and existing.get("state") == "completed":
@@ -1831,6 +1838,7 @@ class App:
             return self.job_start_orchestrated(
                 job_id, installable, system, profile_name, config, out_path, _drv_path,
                 **({"spot_disk": spot_disk} if spot_disk is not None else {}),
+                **({"build_to_end": True} if build_to_end else {}),
             )
         lock_table = str(config["build_lock_table"])
         profile = PROFILES[(system, profile_name)]
@@ -2205,6 +2213,8 @@ def parser() -> argparse.ArgumentParser:
                            help="submit an evaluator-pinned public Git target to the shared worker route only")
     job_start.add_argument("--spot-disk", type=pathlib.Path,
                            help="approved JSON workspace_gib, result_gib and max_ebs_gib for EC2")
+    job_start.add_argument("--build-to-end", action="store_true",
+                           help="authorize one measured EC2 disk retry within the approved limits")
     job_status = job_commands.add_parser("status")
     job_status.add_argument("job_id")
     job_cancel = job_commands.add_parser("cancel", help="request a leased shared job to stop and release its worker")
@@ -2457,7 +2467,7 @@ def run(args: argparse.Namespace) -> int:
             return 0
         if args.job_command == "start":
             if args.public_git_plan is not None:
-                if args.system != "x86_64-linux" or args.allow_budget_override or args.spot_disk:
+                if args.system != "x86_64-linux" or args.allow_budget_override or args.spot_disk or args.build_to_end:
                     raise NixAwsError("Public Git shared jobs require x86_64 and have no EC2 fallback")
                 app.job_start_public_git(args.installable, args.public_git_plan, args.profile)
             else:
@@ -2471,6 +2481,10 @@ def run(args: argparse.Namespace) -> int:
                     if max(demand, PROFILES[(args.system, args.profile)].volume_gb) > sizing["max_ebs_gib"]:
                         raise NixAwsError("EC2 disk demand exceeds the approved maximum")
                     options["spot_disk"] = sizing
+                if args.build_to_end:
+                    if not args.spot_disk:
+                        raise NixAwsError("--build-to-end requires an approved --spot-disk envelope")
+                    options["build_to_end"] = True
                 app.job_start(args.installable, args.system, args.profile, args.allow_budget_override, **options)
             return 0
         if args.job_command == "status":

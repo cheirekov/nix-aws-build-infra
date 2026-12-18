@@ -877,6 +877,65 @@ def test_spot_disk_failure_guides_operator_without_repeating_same_envelope(orch)
     }
 
 
+@pytest.mark.parametrize("maximum,expected_state", [(160, "outside_approved_disk"), (190, "approval_required")])
+def test_spot_disk_recovery_quotes_measured_closure_before_resubmission(orch, maximum, expected_state):
+    mod, _, _, _ = orch
+    gib = 2**30
+    envelope = {"workspace_gib": 96, "result_gib": 20, "max_ebs_gib": maximum}
+    failure = {"kind": "disk_space", "message": "low space", "disk": {
+        "phase": "cache_publish", "available_bytes": gib, "required_bytes": 3 * gib,
+        "closure_bytes": 25 * gib,
+    }}
+    job = _attempt(spot_disk=envelope, build_state="failed", error=failure)
+    mod.retry_decision(job)
+    assert not job["retry_build"] and job["spot_disk"] == envelope
+    proposal = job["operator_action"]["proposal"]
+    assert proposal["state"] == expected_state
+    if expected_state == "approval_required":
+        assert proposal["spot_disk"] == envelope | {"result_gib": 25}
+        assert proposal["ebs_gib"] == 162 and proposal["upper_bound_usd_estimate"] > 0
+    else:
+        assert proposal["minimum_ebs_gib"] == 162 and proposal["approved_max_ebs_gib"] == maximum
+
+
+@pytest.mark.parametrize("cached,budget,deadline,retry", [
+    (True, 5_000_000, 20_000, False),
+    (None, 5_000_000, 20_000, False),
+    (False, 0, 20_000, False),
+    (False, 5_000_000, 10_010, False),
+    (False, 5_000_000, 20_000, True),
+])
+def test_build_to_end_checks_cache_cost_and_deadline_before_growing_disk(
+    orch, monkeypatch, cached, budget, deadline, retry,
+):
+    mod, _, _, _ = orch
+    monkeypatch.setattr(mod, "CACHE_VERIFIER_ARN", "fixture")
+    verifier = mock.Mock(return_value=cached)
+    monkeypatch.setattr(mod, "verify_result_closure", verifier)
+    gib = 2**30
+    path = "/nix/store/" + "a" * 32 + "-result"
+    job = _attempt(build_to_end=True, build_deadline=deadline, budget_reserved_micros=budget,
+                   out_path=path, spot_disk={"workspace_gib": 96, "result_gib": 20, "max_ebs_gib": 190},
+                   volume_gib=152, build_state="failed", error={
+                       "kind": "disk_space", "message": "low space", "disk": {
+                           "phase": "cache_publish", "available_bytes": gib,
+                           "required_bytes": 3 * gib, "closure_bytes": 25 * gib,
+                       },
+                   })
+    mod.retry_decision(job)
+    verifier.assert_called_once_with(path)
+    assert job["retry_build"] is retry
+    if cached is True:
+        assert job["build_state"] == "completed" and job["result_path"] == path
+    elif retry:
+        assert job["volume_gib"] == 152
+        mod.prepare_attempt(job)
+        assert job["volume_gib"] == 162 and job["build_deadline"] == deadline
+        assert job["attempts"] == 2
+    else:
+        assert job["operator_action"]["proposal"]["state"] == "approval_required"
+
+
 def test_spot_retry_keeps_parallelism_and_avoids_only_interrupted_pool(orch):
     mod, clients, _, _ = orch
     _mock_provision(orch)

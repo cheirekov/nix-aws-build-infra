@@ -309,7 +309,8 @@ if [[ "${run_mode}" == "build-job" ]]; then
     kind=oom
   elif ((build_status != 0)) && grep -Fq 'No space left on device' "${build_log}"; then
     kind=disk_space
-    disk_failure="$(jq -cn --arg phase nix_build --argjson free "$(available_disk_bytes /nix/store)" +      '{phase:$phase,available_bytes:$free}')"
+    disk_failure="$(jq -cn --arg phase nix_build --argjson free "$(available_disk_bytes /nix/store)" \
+      '{phase:$phase,available_bytes:$free}')"
   fi
   if ((build_status == 0)) && [[ "${source_kind}" == "github" ]]; then
     printf '%s\n' verification >"${phase_file}"
@@ -348,7 +349,9 @@ if [[ "${run_mode}" == "build-job" ]]; then
         required=$((largest + 128*2**20))
         if (( available < required )); then
           kind=disk_space
-          disk_failure="$(jq -cn --arg phase cache_publish --argjson free "$available" +            --argjson required "$required" '{phase:$phase,available_bytes:$free,required_bytes:$required}')"
+          disk_failure="$(jq -cn --arg phase cache_publish --argjson free "$available" \
+            --argjson required "$required" --argjson closure "$(jq -er .nar_bytes <<<"${stats}")" \
+            '{phase:$phase,available_bytes:$free,required_bytes:$required,closure_bytes:$closure}')"
           printf 'Publication requires scratch for a %s byte NAR and the disk reserve\n' "${largest}" | tee -a "${build_log}"
           build_status=1
         fi

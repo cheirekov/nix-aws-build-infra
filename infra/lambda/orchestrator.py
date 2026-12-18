@@ -11,6 +11,7 @@ import base64
 import calendar
 import json
 import os
+import re
 import shlex
 import time
 import uuid
@@ -20,6 +21,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 PROJECT = os.environ["PROJECT_NAME"]
+_STORE_PATH = re.compile(r"/nix/store/[0123456789abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+._?=-]{1,211}")
 REGION = os.environ["AWS_REGION"]
 CACHE_URL = os.environ["CACHE_URL"].rstrip("/")
 CACHE_VERIFIER_ARN = os.environ.get("CACHE_VERIFIER_ARN", "")
@@ -293,6 +295,40 @@ def _spot_overhead(volume, profile):
     return 0.10 + (volume - profile["volume_gb"]) * 0.10 / 730
 
 
+def _disk_recovery_proposal(job, failure):
+    """Quote a fresh, bounded attempt only when the failure measured a deficit."""
+    sizing = job.get("spot_disk")
+    disk = failure.get("disk")
+    profile = PROFILES.get((job.get("system"), job.get("profile")))
+    if sizing is None or profile is None or not isinstance(disk, dict) or disk.get("phase") != "cache_publish":
+        return None
+    needed, available = disk.get("required_bytes"), disk.get("available_bytes")
+    if type(needed) is not int or type(available) is not int or not 0 <= available < needed < 2**63:
+        return None
+    gib = 2**30
+    # Account for the measured shortage and any space the realized closure
+    # already consumed beyond the original estimate.
+    realized = disk.get("closure_bytes")
+    measured_result = (realized + gib - 1) // gib if type(realized) is int and 0 < realized < 2**63 else 0
+    larger = sizing | {"result_gib": max(sizing["result_gib"], measured_result)}
+    current, _ = _spot_disk(job, profile)
+    target = current + (needed - available + gib - 1) // gib
+    largest_required = larger["workspace_gib"] + 2 * larger["result_gib"] + 16
+    larger["workspace_gib"] += max(0, target - largest_required)
+    try:
+        volume, _ = _spot_disk(job | {"spot_disk": larger}, profile)
+    except ValueError:
+        return {"state": "outside_approved_disk", "minimum_ebs_gib": max(target, largest_required),
+                "approved_max_ebs_gib": sizing["max_ebs_gib"]}
+    return {
+        "state": "approval_required",
+        "spot_disk": larger,
+        "ebs_gib": volume,
+        "upper_bound_usd_estimate": round(profile["ttl_hours"] * (profile["spot_hourly_cap"]
+                                                                + _spot_overhead(volume, profile)), 4),
+    }
+
+
 def _existing_reservation(job, existing):
     """Reconstruct the terminal state when a Lambda response was lost."""
     job.update(
@@ -302,6 +338,8 @@ def _existing_reservation(job, existing):
         budget_reserved_micros=_stored_number(existing, "budget_reserved_micros"),
         result_path=existing.get("result_path", ""),
     )
+    profile = PROFILES[(job["system"], job["profile"])]
+    job["volume_gib"], _ = _spot_disk(job, profile)
     state = existing.get("state")
     if state not in {"completed", "failed"}:
         return job
@@ -332,7 +370,9 @@ def reserve(job):
     if existing.get("execution_id") == job["execution_id"]:
         # A Lambda response may be lost after the conditional write succeeded.
         return _existing_reservation(job, existing)
-    projected = profile["ttl_hours"] * (profile["spot_hourly_cap"] + _spot_overhead(volume, profile))
+    budget_volume = (job["spot_disk"]["max_ebs_gib"] if job.get("build_to_end") is True
+                     and job.get("spot_disk") else volume)
+    projected = profile["ttl_hours"] * (profile["spot_hourly_cap"] + _spot_overhead(budget_volume, profile))
     now = _now()
     deadline = now + profile["ttl_hours"] * 3600
     month = _budget_month(now)
@@ -616,6 +656,9 @@ def prepare_attempt(job):
         job["retry_skipped"] = "insufficient time in the approved build window after cleanup"
         return job
     job["skip_provision"] = False
+    if "retry_volume_gib" in job:
+        job["volume_gib"] = job.pop("retry_volume_gib")
+        job["spot_disk"] = job.pop("retry_spot_disk")
     if capacity_retry:
         job["capacity_retries"] = job.get("capacity_retries", 0) + 1
     else:
@@ -632,7 +675,9 @@ def prepare_attempt(job):
 
 
 def _parallelism(job, profile):
-    reduced = job["attempts"] > 1 and job.get("attempt_failure", {}).get("kind") != "spot_interruption"
+    reduced = job["attempts"] > 1 and job.get("attempt_failure", {}).get("kind") not in {
+        "spot_interruption", "disk_space",
+    }
     if job.get("workload") == "memory-heavy":
         if job["profile"] != "large":
             raise ValueError("memory-heavy requires the large profile")
@@ -894,7 +939,14 @@ def retry_decision(job):
             "result_path": job.get("result_path", ""),
             "verify_cache_before_rebuild": True,
         }
+        proposal = _disk_recovery_proposal(job, failure)
+        if proposal:
+            job["operator_action"]["proposal"] = proposal
         job["retry_skipped"] = "the current disk envelope cannot safely repeat this attempt"
+        if (job.get("build_to_end") is True and proposal and proposal["state"] == "approval_required"
+                and job["attempts"] < MAX_ATTEMPTS):
+            _authorize_disk_recovery(job, proposal, now)
+        return job
     if eligible:
         metrics = job.get("attempt_metrics", {}).get(str(job["attempts"]), {})
         observed = metrics.get("seconds")
@@ -913,6 +965,43 @@ def retry_decision(job):
         if not job["retry_build"]:
             job["retry_skipped"] = f"insufficient time in the approved build window (needs at least {required} seconds)"
     return job
+
+
+def _authorize_disk_recovery(job, proposal, now):
+    result = job.get("out_path") or job.get("result_path")
+    if not isinstance(result, str) or not _STORE_PATH.fullmatch(result):
+        job["retry_skipped"] = "cannot identify an exact result to verify before a disk retry"
+        return
+    cached = verify_result_closure(result) if CACHE_VERIFIER_ARN else None
+    if cached is True:
+        job.update(build_state="completed", result_path=result, result_cache_verified=True)
+        job.pop("operator_action", None)
+        job.pop("retry_skipped", None)
+        job.pop("error", None)
+        return
+    if cached is not False:
+        job["retry_skipped"] = "project cache verification is unavailable"
+        return
+    observed = max(0, now - int(job.get("started_at", now)))
+    required = max(MIN_RETRY_SECONDS, observed + STARTUP_GRACE_SECONDS)
+    remaining = job["build_deadline"] - now
+    if remaining < required:
+        job["retry_skipped"] = "insufficient time for a measured disk retry in the approved window"
+        return
+    profile = PROFILES[(job["system"], job["profile"])]
+    hourly = profile["spot_hourly_cap"] + _spot_overhead(proposal["ebs_gib"], profile)
+    elapsed_budget = max(0, now - (job["build_deadline"] - profile["ttl_hours"] * 3600))
+    prior_volume, _ = _spot_disk(job, profile)
+    prior_hourly = profile["spot_hourly_cap"] + _spot_overhead(prior_volume, profile)
+    cost = (elapsed_budget * prior_hourly + remaining * hourly) / 3600
+    if _micros(cost) > job.get("budget_reserved_micros", 0):
+        job["retry_skipped"] = "the larger disk is outside the reserved budget for this window"
+        return
+    job.update(retry_spot_disk=proposal["spot_disk"], retry_volume_gib=proposal["ebs_gib"],
+               retry_required_seconds=required, retry_build=True,
+               attempt_failure={"kind": "disk_space", "message": job["error"]["message"][:200]})
+    job.pop("operator_action", None)
+    job.pop("retry_skipped", None)
 
 
 def capacity_retry_decision(job):
