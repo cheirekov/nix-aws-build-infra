@@ -277,7 +277,7 @@ def test_spot_disk_is_bounded_before_cost_reservation_and_provision(orch, monkey
         "FleetId": "fleet-1", "Instances": [{"InstanceIds": ["i-1"]}],
     }
     assert mod.provision(mod.prepare_attempt(job))["state"] == "building"
-    assert clients["ec2"].describe_images.call_args.kwargs["Filters"][0]["Values"] == ["4"]
+    assert clients["ec2"].describe_images.call_args.kwargs["Filters"][0]["Values"] == ["4", "5"]
     launch = clients["ec2"].create_launch_template.call_args.kwargs["LaunchTemplateData"]
     assert launch["BlockDeviceMappings"][0]["Ebs"]["VolumeSize"] == 244
     assert _worker_config(clients["ssm"])["required_free_gib"] == 228
@@ -785,6 +785,17 @@ def test_finalize_cache_failure_still_releases_budget(orch, monkeypatch):
     ddb.transact_write_items.assert_called_once()
 
 
+@pytest.mark.parametrize("verification, expected", [(None, False), ("full-closure", True)])
+def test_worker_cache_marker_distinguishes_legacy_metadata(orch, monkeypatch, verification, expected):
+    mod = orch[0]
+    marker = {"state": "completed", "result_path": "/nix/store/out123-x",
+              "cache_verified": True, "cache_verification": verification}
+    monkeypatch.setattr(mod, "_get_parameter", lambda *_: {"Value": json.dumps(marker)})
+    job = _attempt()
+    assert mod._read_attempt_result(job)
+    assert job["result_cache_verified"] is expected
+
+
 def test_worker_verified_closure_is_enough_without_a_separate_verifier(orch, monkeypatch):
     mod, _clients, _ddb, _table = orch
     monkeypatch.setattr(mod, "CACHE_VERIFIER_ARN", "")
@@ -1028,7 +1039,7 @@ def test_github_build_requires_verification_capable_ami(orch):
     )
     mod.provision(mod.prepare_attempt(job))
     args = clients["ec2"].describe_images.call_args.kwargs
-    assert args["Filters"] == [{"Name": "tag:BuildJobProtocol", "Values": ["4"]}]
+    assert args["Filters"] == [{"Name": "tag:BuildJobProtocol", "Values": ["4", "5"]}]
     config = _worker_config(clients["ssm"])
     assert config["commit"] == "a" * 40
     assert config["verification"] == "scripts/verify.sh"

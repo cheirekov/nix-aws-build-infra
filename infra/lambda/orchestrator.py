@@ -660,9 +660,8 @@ def provision(job):
                            "or use a separately approved execution policy.")
     token = job["attempt_token"]
     max_jobs, cores = _parallelism(job, profile)
-    # Protocol 4 is the first worker that verifies the complete signed cache
-    # closure and records that proof in its terminal marker.
-    protocol = ["4"]
+    # Protocol 4 checked cache metadata. It needs an independent verifier.
+    protocol = ["4", "5"] if CACHE_VERIFIER_ARN else ["5"]
     ami_id = ssm.get_parameter(Name=f"/{PROJECT}/ami/{system}")["Parameter"]["Value"]
     compatible = ec2.describe_images(
         ImageIds=[ami_id], Owners=["self"],
@@ -796,7 +795,9 @@ def _read_attempt_result(job):
         error=marker.get("error"),
     )
     if marker["state"] == "completed":
-        job["result_cache_verified"] = marker.get("cache_verified") is True
+        job["result_cache_verified"] = (
+            marker.get("cache_verified") is True and marker.get("cache_verification") == "full-closure"
+        )
     else:
         job["result_cache_verified"] = False
     if "metrics" in marker:

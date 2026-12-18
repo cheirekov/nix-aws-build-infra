@@ -359,7 +359,7 @@ if [[ "${run_mode}" == "build-job" ]]; then
   fi
   if ((build_status == 0)); then
     marker="$(jq -cn --arg state completed --arg result "${result_path}" --argjson code 0 --argjson verified "${cache_verified}" \
-      '{state:$state,result_path:$result,exit_code:$code,cache_verified:$verified}')"
+      '{state:$state,result_path:$result,exit_code:$code,cache_verified:$verified,cache_verification:(if $verified then "full-closure" else null end)}')"
   else
     excerpt="$(tail -n 40 "${build_log}" | tail -c 1900)"
     message="$(tail -n 1 "${build_log}" | tail -c 200)"
