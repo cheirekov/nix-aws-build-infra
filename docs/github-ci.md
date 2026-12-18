@@ -258,6 +258,14 @@ reservation. A provisioned protocol-4 worker checks the actual mounted file
 systems before starting Nix and measures the realized result before publication.
 The Spot price cap and approved build window are separate controls.
 
+On a disk failure or a mount that cannot provide the approved capacity,
+`nix-aws job status` returns `operator_action.reason = "disk_capacity"`.
+The status preserves the result path when the worker realized it and asks
+for a cache check before resubmission. Review the disk envelope and cost
+with the evidence in `error`. A failed disk envelope does not trigger an
+automatic retry with the same size. Workers with the updated runtime also
+report the phase, free bytes and the measured publication requirement.
+
 The reusable workflow supports GitHub.com public flake repositories, trusted
 `workflow_dispatch` and `push` events, and single-result targets. Private source
 delivery requires a separate private-source setup.

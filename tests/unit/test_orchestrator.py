@@ -861,6 +861,22 @@ def test_retry_keeps_deadline_price_and_reduces_parallelism(orch, system, kind):
     assert marker["error"]["message"] == "second"
 
 
+def test_spot_disk_failure_guides_operator_without_repeating_same_envelope(orch):
+    mod, clients, _, _ = orch
+    path = "/nix/store/" + "a" * 32 + "-result"
+    failure = {"kind": "disk_space", "message": "publication scratch required",
+               "disk": {"phase": "cache_publish", "available_bytes": 100, "required_bytes": 200}}
+    job = _attempt(build_state="failed", error=failure, result_path=path)
+    assert not mod.retry_decision(job)["retry_build"]
+    mod.finalize(job)
+    marker = json.loads(clients["ssm"].put_parameter.call_args.kwargs["Value"])
+    assert marker["error"] == failure
+    assert marker["operator_action"] == {
+        "reason": "disk_capacity", "next": "review_disk_envelope", "result_path": path,
+        "verify_cache_before_rebuild": True,
+    }
+
+
 def test_spot_retry_keeps_parallelism_and_avoids_only_interrupted_pool(orch):
     mod, clients, _, _ = orch
     _mock_provision(orch)

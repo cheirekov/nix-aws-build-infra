@@ -887,6 +887,14 @@ def retry_decision(job):
     )
     now = _now()
     job["retry_build"] = False
+    if job.get("build_state") == "failed" and failure.get("kind") in {"disk_space", "resource_mismatch"}:
+        job["operator_action"] = {
+            "reason": "disk_capacity",
+            "next": "review_disk_envelope",
+            "result_path": job.get("result_path", ""),
+            "verify_cache_before_rebuild": True,
+        }
+        job["retry_skipped"] = "the current disk envelope cannot safely repeat this attempt"
     if eligible:
         metrics = job.get("attempt_metrics", {}).get(str(job["attempts"]), {})
         observed = metrics.get("seconds")
@@ -989,7 +997,8 @@ def finalize(job):
         "error": error, "attempts": job["attempts"], "exit_code": 0 if completed else 1,
         "capacity_retries": job.get("capacity_retries", 0), "cache_verified": cache_verified,
     }
-    for field in ("attempt_failure", "retry_skipped", "retry_required_seconds", "cleanup_error", "worker_activity"):
+    for field in ("attempt_failure", "retry_skipped", "retry_required_seconds", "cleanup_error", "worker_activity",
+                  "operator_action"):
         if field in job:
             marker[field] = job[field]
     for field in ("attempt_metrics", "attempt_diagnostics"):

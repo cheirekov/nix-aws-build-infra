@@ -304,10 +304,12 @@ if [[ "${run_mode}" == "build-job" ]]; then
     result_path="$(readlink -f "${job_dir}/result")"
   fi
   kind=build
+  disk_failure=null
   if ((build_status != 0 && "$(oom_kills)" > oom_before)); then
     kind=oom
   elif ((build_status != 0)) && grep -Fq 'No space left on device' "${build_log}"; then
     kind=disk_space
+    disk_failure="$(jq -cn --arg phase nix_build --argjson free "$(available_disk_bytes /nix/store)" +      '{phase:$phase,available_bytes:$free}')"
   fi
   if ((build_status == 0)) && [[ "${source_kind}" == "github" ]]; then
     printf '%s\n' verification >"${phase_file}"
@@ -342,8 +344,11 @@ if [[ "${run_mode}" == "build-job" ]]; then
           {nar_bytes:add,largest_nar_bytes:max}')"; then
         log "job ${job_id} phase=cache_publish estimated_result_gib=${estimated_result_gib} closure=${stats}"
         largest="$(jq -er .largest_nar_bytes <<<"${stats}")"
-        if (( $(available_disk_bytes "${job_dir}") < largest + 128*2**20 )); then
+        available="$(available_disk_bytes "${job_dir}")"
+        required=$((largest + 128*2**20))
+        if (( available < required )); then
           kind=disk_space
+          disk_failure="$(jq -cn --arg phase cache_publish --argjson free "$available" +            --argjson required "$required" '{phase:$phase,available_bytes:$free,required_bytes:$required}')"
           printf 'Publication requires scratch for a %s byte NAR and the disk reserve\n' "${largest}" | tee -a "${build_log}"
           build_status=1
         fi
@@ -380,8 +385,9 @@ if [[ "${run_mode}" == "build-job" ]]; then
       message="kernel recorded an OOM kill in the worker or Nix daemon cgroup"
     fi
     marker="$(jq -cn --arg state failed --arg result "${result_path}" --argjson code "${build_status}" \
-      --arg kind "${kind}" --arg message "${message}" --arg excerpt "${excerpt}" \
-      '{state:$state,result_path:$result,exit_code:$code,error:{kind:$kind,message:$message,log_excerpt:$excerpt}}')"
+      --arg kind "${kind}" --arg message "${message}" --arg excerpt "${excerpt}" --argjson disk "$disk_failure" \
+      '{state:$state,result_path:$result,exit_code:$code,error:({kind:$kind,message:$message,log_excerpt:$excerpt}
+        + (if $disk == null then {} else {disk:$disk} end))}')"
     if (
       export LC_ALL=C
       ((${#marker} > 3000))
