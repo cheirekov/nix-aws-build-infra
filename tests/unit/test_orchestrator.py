@@ -1344,7 +1344,7 @@ def test_disk_pressure_triggers_resize_before_the_static_threshold(orch, resize_
                   "disk": {"status": "ready", "size_bytes": 148 * gib, "free_bytes": free * gib,
                            "sampled_at": now if sampled_at is None else sampled_at}}
         if published:
-            sample["publication_scratch_bytes"] = 52 * gib
+            sample["publication_scratch_bytes"] = 62 * gib
         mod._observe_worker_activity(job, {"Value": json.dumps(sample),
                                       "LastModifiedDate": dt.datetime.fromtimestamp(now, dt.UTC)}, now)
         mod._grow_spot_disk(job, instance, now)
@@ -1354,7 +1354,7 @@ def test_disk_pressure_triggers_resize_before_the_static_threshold(orch, resize_
     observe(10_020, 51, sampled_at=9_900)
     clients["ec2"].modify_volume.assert_not_called()
     observe(10_040, 61)
-    observe(10_060, 51, published=reason == "publication_scratch",
+    observe(10_060, 51 if reason == "write_rate" else 61, published=reason == "publication_scratch",
             sampled_at=10_060 if reason == "write_rate" else 10_040)
     clients["ec2"].modify_volume.assert_called_once_with(VolumeId="vol-ab1", Size=220)
 
