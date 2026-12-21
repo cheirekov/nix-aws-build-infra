@@ -248,6 +248,15 @@ queueing a new worker. The publisher needs space for the unpacked closure,
 its largest individual NAR and a reserve. Check all three before increasing
 a project's exchange budget.
 
+Keep the execution ARN returned by submission. From another authorized client,
+pass it to `nix-aws job status`, `nix-aws job consume` or `nix-aws job cancel`.
+After a shared build failed during publication, an operator can use
+`nix-aws job resume-publication "$EXECUTION_ARN"` with the recovery route
+deployed. The original staging objects must still exist. The recovery
+execution verifies the original attempt, records the receipt on that attempt
+and returns a separate execution ARN. A repeated request resolves to the same
+recovery execution. An existing receipt is checked against the project cache.
+
 Preflight each configured substituter through the worker's HTTPS proxy.
 If a cache responds with a redirect, include its exact approved backend
 hostname in the proxy policy and verify a signed path through that route.
