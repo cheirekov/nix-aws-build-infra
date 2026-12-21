@@ -1261,7 +1261,7 @@ def test_publication_resume_recovers_the_same_execution_after_lost_response(tmp_
     prefix = "arn:aws:states:eu-central-1:123:execution:sm:"
     original = prefix + "original"
     monkeypatch.setattr(app, "provisioner_config", lambda: {"build_state_machine_arn": machine})
-    monkeypatch.setattr(app, "require_operator_identity", lambda: {})
+    monkeypatch.setattr(app, "require_operator_identity", dict)
     launch = {}
 
     def aws_json(*args):
