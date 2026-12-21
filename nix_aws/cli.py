@@ -1574,7 +1574,7 @@ class App:
             raise NixAwsError("Execution ARN does not identify a build in this deployment")
         execution = self.aws_json("stepfunctions", "describe-execution", "--execution-arn", identifier)
         job = json.loads(execution["input"])
-        shared = job.get("execution_policy") in {"shared-closure", "shared-worker"}
+        shared = job.get("execution_policy") in {"shared-closure", "shared-worker", "resume-publication"}
         return {
             "job_id": job["job_id"], "execution_arn": identifier, "shared_closure": shared,
             "orchestrated": not shared,
@@ -2072,6 +2072,34 @@ class App:
                  "--type", "String", "--value", "requested", "--overwrite")
         print(json.dumps({"job_id": job_id, "execution_arn": execution, "state": "cancel_requested"}))
 
+    def job_resume_publication(self, identifier: str) -> None:
+        self.require_operator_identity()
+        state = self.job_state_for_client(identifier)
+        if not state.get("shared_closure"):
+            raise NixAwsError("Publication recovery requires a staged shared job")
+        original = state["execution_arn"]
+        if self.execution_status(original) != "FAILED":
+            raise NixAwsError("Publication recovery requires a failed execution")
+        source = self.provisioner_config()["build_state_machine_arn"]
+        prefix = source.replace(":stateMachine:", ":execution:", 1) + ":"
+        if not original.startswith(prefix):
+            raise NixAwsError("Execution ARN does not identify a build in this deployment")
+        recovery_id = "publish-" + hashlib.sha256(original.encode()).hexdigest()[:32]
+        request = {"execution_policy": "resume-publication", "original_execution_id": original,
+                   "job_id": recovery_id}
+        execution_arn = prefix + recovery_id
+        try:
+            response = self.aws_json(
+                "stepfunctions", "start-execution", "--state-machine-arn", source,
+                "--name", recovery_id, "--input", json.dumps(request, separators=(",", ":")),
+            )
+        except subprocess.CalledProcessError:
+            previous = self.aws_json("stepfunctions", "describe-execution", "--execution-arn", execution_arn)
+            if json.loads(previous["input"]) != request:
+                raise NixAwsError("Existing publication recovery has different inputs")
+            response = previous
+        print(json.dumps({"job_id": recovery_id, "execution_arn": response["executionArn"]}, indent=2))
+
 
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(prog="nix-aws")
@@ -2251,6 +2279,8 @@ def parser() -> argparse.ArgumentParser:
         "consume", help="substitute a completed job result into the local store"
     )
     job_consume.add_argument("job_id", help="local job ID or execution ARN")
+    job_resume = job_commands.add_parser("resume-publication", help="verify and publish a staged shared result")
+    job_resume.add_argument("execution_arn", help="failed shared build execution ARN")
 
     logs = commands.add_parser("logs")
     log_commands = logs.add_subparsers(dest="logs_command", required=True)
@@ -2518,6 +2548,9 @@ def run(args: argparse.Namespace) -> int:
             return 0
         if args.job_command == "cancel":
             app.job_cancel(args.job_id)
+            return 0
+        if args.job_command == "resume-publication":
+            app.job_resume_publication(args.execution_arn)
             return 0
         return app.job_fetch(args.job_id)
     if args.command == "logs":

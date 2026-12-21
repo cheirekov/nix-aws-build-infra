@@ -127,6 +127,65 @@ resource "aws_lambda_function" "shared_worker_publisher" {
 locals {
   shared_published_next = local.github_jobs_enabled ? "SharedPublishedChoice" : "SharedPublished"
   shared_closure_cache_states = { for name, state in {
+    SharedResumeCandidate = {
+      Type     = "Task"
+      Resource = one(aws_lambda_function.shared_workers[*].arn)
+      Parameters = {
+        action                    = "resume_publication"
+        "execution_id.$"          = "$$.Execution.Id"
+        "original_execution_id.$" = "$.original_execution_id"
+      }
+      ResultPath = "$.shared_candidate"
+      Retry      = local.shared_worker_retry
+      Next       = "SharedResumeChoice"
+    }
+    SharedResumeChoice = {
+      Type = "Choice"
+      Choices = [{
+        Variable = "$.shared_candidate.state", StringEquals = "published", Next = "SharedResumeProbe"
+      }]
+      Default = "SharedResumePublish"
+    }
+    SharedResumeProbe = {
+      Type     = "Task"
+      Resource = one(aws_lambda_function.shared_worker_publisher[*].arn)
+      Parameters = {
+        action         = "probe_closure_cache"
+        "store_path.$" = "$.shared_candidate.store_path"
+      }
+      ResultPath = "$.shared_worker"
+      Next       = "SharedResumeProbeChoice"
+    }
+    SharedResumeProbeChoice = {
+      Type = "Choice"
+      Choices = [{
+        And = [
+          { Variable = "$.shared_worker.state", StringEquals = "published" },
+          { Variable = "$.shared_worker.store_path", StringEqualsPath = "$.shared_candidate.store_path" },
+        ]
+        Next = "SharedPublished"
+      }]
+      Default = "SharedCacheUnknown"
+    }
+    SharedResumePublish = {
+      Type       = "Task"
+      Resource   = one(aws_lambda_function.shared_worker_publisher[*].arn)
+      InputPath  = "$.shared_candidate"
+      ResultPath = "$.shared_receipt"
+      Next       = "SharedResumeRecord"
+    }
+    SharedResumeRecord = {
+      Type     = "Task"
+      Resource = one(aws_lambda_function.shared_workers[*].arn)
+      Parameters = {
+        action           = "mark_published"
+        "execution_id.$" = "$.original_execution_id"
+        "receipt.$"      = "$.shared_receipt"
+      }
+      ResultPath = "$.shared_worker"
+      Retry      = local.shared_worker_retry
+      Next       = "SharedPublished"
+    }
     SharedProbeClosureCache = {
       Type     = "Task"
       Resource = one(aws_lambda_function.shared_worker_publisher[*].arn)

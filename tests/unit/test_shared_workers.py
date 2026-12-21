@@ -832,3 +832,30 @@ def test_worker_handler_pins_the_s3_presign_endpoint_to_its_region(monkeypatch):
         "s3", region_name="eu-central-1", endpoint_url="https://s3.eu-central-1.amazonaws.com",
         config={"signature_version": "s3v4", "s3": {"addressing_style": "virtual"}},
     )
+
+
+def test_operator_resumes_an_existing_attempt_without_a_worker(queue):
+    _, clock, coordinator = queue
+    prefix = "arn:aws:states:eu-central-1:123:execution:build:"
+    original, recovery = prefix + "original", prefix + "delivery"
+    key = f"job#{shared_workers.digest(original)}"
+    coordinator.enqueue(key, {
+        "project": "demo", "system": "x86_64-linux", "target": ".#fixture",
+        "ttl_seconds": 900, "staging_manifest_sha256": "b" * 64,
+    }, datetime.fromtimestamp(clock[0], UTC).isoformat())
+    token = enroll(coordinator)
+    lease = coordinator.claim("host-a", token, "owner", True)["lease"]
+    request = {"action": "resume_publication", "execution_id": recovery, "original_execution_id": original}
+    with pytest.raises(Rejected, match="eligible staged result"):
+        dispatch(coordinator, request)
+    coordinator.release("host-a", token, lease, "owner", True, result_ref=lease)
+    clock[0] += 901
+    candidate = dispatch(coordinator, request)
+    assert (candidate["job"], candidate["attempt"], candidate["result_ref"]) == (key[4:], 1, lease)
+    assert coordinator.claim("host-a", token, "owner", True) == {"state": "idle"}
+    with pytest.raises(Rejected, match="this deployment"):
+        dispatch(coordinator, request | {"original_execution_id": original.replace(":123:", ":321:")})
+    root = f"/nix/store/{'a' * 32}-fixture"
+    coordinator.mark_published(key, {k: candidate[k] for k in ("job", "attempt", "result_ref")}
+                               | {"store_path": root})
+    assert dispatch(coordinator, request) == {"state": "published", "store_path": root}

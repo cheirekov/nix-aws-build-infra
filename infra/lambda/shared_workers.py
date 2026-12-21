@@ -374,7 +374,7 @@ class Coordinator:
         self.store.write((key, version, row))
         return self.status(key)
 
-    def publication_candidate(self, key):
+    def publication_candidate(self, key, *, operator_resume=False):
         _, row = self.store.get(key)
         if row.get("state") != "staged":
             raise Rejected("Execution has no eligible staged result")
@@ -391,7 +391,9 @@ class Coordinator:
             candidate["result_parts"] = row["result_parts"]
         if row.get("review_seconds"):
             publication_deadline = row.get("publication_deadline", row["deadline"])
-            candidate["publication_window_open"] = self.clock() + _MIN_PUBLICATION_WINDOW <= publication_deadline
+            candidate["publication_window_open"] = (
+                operator_resume or self.clock() + _MIN_PUBLICATION_WINDOW <= publication_deadline
+            )
         if row.get("resources"):
             candidate["result_disk_bytes"] = row["resources"]["result_disk_bytes"]
         return candidate
@@ -775,6 +777,21 @@ class Coordinator:
 
 def dispatch(coordinator, event):
     action = event["action"]
+    if action == "resume_publication":
+        execution = event["execution_id"]
+        original = event["original_execution_id"]
+        # Both executions must belong to this state machine. Worker HTTP has
+        # no route to this control-plane action.
+        if (not isinstance(original, str) or original == execution
+                or original.rsplit(":", 1)[0] != execution.rsplit(":", 1)[0]
+                or not re.fullmatch(r"[a-zA-Z0-9_-]+", original.rsplit(":", 1)[-1])):
+            raise Rejected("Publication recovery requires an earlier build in this deployment")
+        status = coordinator.status(f"job#{digest(original)}")
+        if status["state"] == "published":
+            # A previous resume may have committed the receipt before the
+            # client received it. Require a cache probe again before success.
+            return {"state": "published", "store_path": status["store_path"]}
+        return coordinator.publication_candidate(f"job#{digest(original)}", operator_resume=True)
     if action in ("enqueue", "status", "publication_candidate", "mark_published"):
         key = f"job#{digest(event['execution_id'])}"
         if action == "enqueue":
