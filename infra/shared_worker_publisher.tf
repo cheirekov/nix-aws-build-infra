@@ -154,7 +154,10 @@ locals {
         "store_path.$" = "$.shared_candidate.store_path"
       }
       ResultPath = "$.shared_worker"
-      Next       = "SharedResumeProbeChoice"
+      Retry = concat(local.job_task_retry, [{
+        ErrorEquals = ["CacheUnavailable"], IntervalSeconds = 5, MaxAttempts = 1
+      }])
+      Next = "SharedResumeProbeChoice"
     }
     SharedResumeProbeChoice = {
       Type = "Choice"
@@ -172,7 +175,13 @@ locals {
       Resource   = one(aws_lambda_function.shared_worker_publisher[*].arn)
       InputPath  = "$.shared_candidate"
       ResultPath = "$.shared_receipt"
-      Next       = "SharedResumeRecord"
+      Retry = [{
+        ErrorEquals = ["CacheUnavailable", "Lambda.ServiceException", "Lambda.TooManyRequestsException",
+        "Lambda.SdkClientException", "Lambda.Unknown", "Sandbox.Timedout", "States.Timeout", "ClientError"]
+        IntervalSeconds = 15
+        MaxAttempts     = 1
+      }]
+      Next = "SharedResumeRecord"
     }
     SharedResumeRecord = {
       Type     = "Task"
