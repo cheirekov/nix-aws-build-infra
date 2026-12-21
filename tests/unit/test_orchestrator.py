@@ -1333,6 +1333,32 @@ def resize_case(orch):
     return job, instance, volume, item
 
 
+@pytest.mark.parametrize("reason", ["write_rate", "publication_scratch"])
+def test_disk_pressure_triggers_resize_before_the_static_threshold(orch, resize_case, reason):
+    mod, clients, _ddb, _table = orch
+    job, instance, _volume, _item = resize_case
+    gib = 2**30
+
+    def observe(now, free, *, published=False, sampled_at=None):
+        sample = {"phase": "cache_publish" if published else "nix_build", "log_bytes": 1,
+                  "disk": {"status": "ready", "size_bytes": 148 * gib, "free_bytes": free * gib,
+                           "sampled_at": now if sampled_at is None else sampled_at}}
+        if published:
+            sample["publication_scratch_bytes"] = 52 * gib
+        mod._observe_worker_activity(job, {"Value": json.dumps(sample),
+                                      "LastModifiedDate": dt.datetime.fromtimestamp(now, dt.UTC)}, now)
+        mod._grow_spot_disk(job, instance, now)
+
+    observe(10_000, 61)
+    clients["ec2"].modify_volume.assert_not_called()
+    observe(10_020, 51, sampled_at=9_900)
+    clients["ec2"].modify_volume.assert_not_called()
+    observe(10_040, 61)
+    observe(10_060, 51, published=reason == "publication_scratch",
+            sampled_at=10_060 if reason == "write_rate" else 10_040)
+    clients["ec2"].modify_volume.assert_called_once_with(VolumeId="vol-ab1", Size=220)
+
+
 def test_online_resize_claim_survives_lost_response_and_duplicate_poll(orch, resize_case):
     mod, clients, ddb, table = orch
     job, instance, volume, item = resize_case

@@ -43,5 +43,6 @@ build_disk_sample() {
     fi
   fi
   jq -cn --arg status "${status}" --argjson free "${free}" --argjson size "${size}" \
-    '{status:$status,free_bytes:$free,size_bytes:$size}'
+    --argjson sampled_at "$(date +%s)" \
+    '{status:$status,free_bytes:$free,size_bytes:$size,sampled_at:$sampled_at}'
 }

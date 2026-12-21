@@ -985,8 +985,26 @@ def _observe_worker_activity(job, heartbeat, now):
         status = disk.get("status")
         if (type(free) is int and type(size) is int and 0 <= free <= size < 2**50
                 and status in ("ready", "growing", "resize_failed", "unsupported")):
-            gib = 2**30
-            activity["disk"] = {"free_bytes": free // gib * gib, "size_bytes": size, "status": status}
+            current_disk = {"free_bytes": free, "size_bytes": size, "status": status}
+            sampled_at = disk.get("sampled_at")
+            heartbeat_at = int(heartbeat["LastModifiedDate"].timestamp())
+            if sampled_at is None or (
+                type(sampled_at) is int and heartbeat_at - 60 <= sampled_at <= heartbeat_at + 5
+                and now - sampled_at <= 90
+            ):
+                if sampled_at is not None:
+                    prior = previous.get("disk", {})
+                    current_disk["sampled_at"] = sampled_at
+                    elapsed = sampled_at - prior.get("sampled_at", sampled_at)
+                    if elapsed == 0 and prior.get("sampled_at") == sampled_at:
+                        current_disk["write_bytes_per_second"] = prior.get("write_bytes_per_second", 0)
+                    elif (0 < elapsed <= 90 and size == prior.get("size_bytes")
+                            and status == prior.get("status") == "ready"):
+                        current_disk["write_bytes_per_second"] = max(0, prior["free_bytes"] - free) // elapsed
+                required = sample.get("publication_scratch_bytes")
+                if phase == "cache_publish" and type(required) is int and 0 < required < 2**50:
+                    current_disk["publication_scratch_bytes"] = required
+                activity["disk"] = current_disk
     if activity != previous:
         job["worker_activity"] = activity
         _put_status(job["job_id"], {
@@ -1087,7 +1105,12 @@ def _grow_spot_disk(job, instance, now):
             return
         if status != "ready" or activity.get("phase") == "bootstrap":
             return
-        if disk["free_bytes"] >= max(12 * gib, disk["size_bytes"] // 5):
+        required_free = max(
+            12 * gib, disk["size_bytes"] // 5,
+            disk.get("write_bytes_per_second", 0) * 180 + 2 * gib,
+            disk.get("publication_scratch_bytes", 0),
+        )
+        if disk["free_bytes"] >= required_free:
             return
         if now + 120 >= job["build_deadline"]:
             report("outside_window")

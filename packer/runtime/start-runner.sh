@@ -48,6 +48,7 @@ if [[ "${run_mode}" == "build-job" ]]; then
   disk_monitor_pid=
   phase_file="/run/nix-aws-job-phase"
   disk_sample_file="/run/nix-aws-job-disk"
+  publication_scratch_file="/run/nix-aws-job-publication-scratch"
   disk_limit="$(jq -er '(.adaptive_disk_max_gib // 0) | select(type == "number" and . == floor and . >= 0 and . <= 1024)' <<<"${run_config}")"
   if ((disk_limit > 0)); then
     # shellcheck source=/dev/null
@@ -104,8 +105,15 @@ if [[ "${run_mode}" == "build-job" ]]; then
         if ((disk_limit > 0)) && [[ -f "${disk_sample_file}" ]]; then
           disk="$(cat "${disk_sample_file}")" || disk=null
         fi
+        scratch=0
+        if [[ "${phase}" == cache_publish && -f "${publication_scratch_file}" ]]; then
+          scratch="$(cat "${publication_scratch_file}")" || scratch=0
+          [[ "${scratch}" =~ ^[0-9]+$ ]] || scratch=0
+        fi
         heartbeat="$(jq -cn --arg phase "${phase}" --argjson bytes "${bytes}" --argjson disk "${disk}" \
-          '{phase:$phase,log_bytes:$bytes} + (if $disk == null then {} else {disk:$disk} end)')"
+          --argjson scratch "${scratch}" \
+          '{phase:$phase,log_bytes:$bytes} + (if $disk == null then {} else {disk:$disk} end)
+           + (if $scratch == 0 then {} else {publication_scratch_bytes:$scratch} end)')"
         AWS_MAX_ATTEMPTS=2 timeout 15s aws ssm put-parameter --region "${aws_region}" \
           --name "${job_parameter}/heartbeat" --type String --value "${heartbeat}" --overwrite >/dev/null ||
           log "could not write worker heartbeat"
@@ -377,6 +385,8 @@ if [[ "${run_mode}" == "build-job" ]]; then
         largest="$(jq -er .largest_nar_bytes <<<"${stats}")"
         available="$(available_disk_bytes "${job_dir}")"
         required=$((largest + 128 * 2 ** 20))
+        printf '%s\n' "${required}" >"${publication_scratch_file}.tmp"
+        mv "${publication_scratch_file}.tmp" "${publication_scratch_file}"
         if ((available < required && disk_limit > 0)); then
           # Keep the realized output rooted while the controller has a chance
           # to react to the pressure sample and the kernel sees the resize.
