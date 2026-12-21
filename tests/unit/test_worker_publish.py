@@ -162,11 +162,7 @@ def test_publish_and_restore_signed_closure_with_retry(fixture, tmp_path, monkey
         "--store", f"local?root={store}", "--option", "trusted-public-keys", public,
         "store", "verify", "--recursive", "--sigs-needed", "1", root,
     )
-    with pytest.raises(subprocess.CalledProcessError):
-        worker_publish._nix(
-            "--store", cache.as_uri(), "--option", "trusted-public-keys", "",
-            "store", "verify", "--recursive", "--sigs-needed", "1", root,
-        )
+    assert not worker_publish.has_verified_closure(cache.as_uri(), root, "unknown")
     assert (staging / candidate["job"] / "2" / "result").is_dir()
 
 
@@ -243,6 +239,9 @@ def test_segmented_result_imports_and_restores_the_signed_closure(fixture, tmp_p
         target.write_bytes(Body.read())
 
     s3.put_object.side_effect = put_object
+    s3.list_objects_v2.side_effect = lambda *, Bucket, Prefix, MaxKeys: {
+        "Contents": [{"Key": Prefix}] if (remote / Prefix).is_file() else [],
+    }
     config = {"STAGING_BUCKET": "stage", "PROJECT_CACHE_BUCKET": "project",
               "PROJECT_CACHE_URL": remote.as_uri(), "PROJECT_CACHE_KEYS": public,
               "PUBLISHER_PUBLIC_KEY": public, "PUBLISHER_SECRET_ARN": "fixture"}
@@ -252,6 +251,11 @@ def test_segmented_result_imports_and_restores_the_signed_closure(fixture, tmp_p
     assert receipt["store_path"] == root
     assert writes[-1] == Path(root).name.split("-", 1)[0] + ".narinfo"
     restore(root, remote, public, tmp_path / "remote-consumer")
+    s3.put_object.reset_mock()
+    secrets.get_secret_value.reset_mock()
+    assert worker_publisher_lambda.publish_candidate(candidate, s3, secrets, config) == receipt
+    s3.put_object.assert_not_called()
+    secrets.get_secret_value.assert_not_called()
 
 
 def test_refuse_tampering_old_stage_and_cross_project(fixture):
@@ -303,6 +307,48 @@ def test_replay_does_not_accept_forged_cache_signature(fixture):
     with pytest.raises(subprocess.CalledProcessError):
         publish_fixture(*fixture)
     assert narinfo.read_text() == forged
+
+
+def test_existing_fixed_output_survives_legacy_export_and_publication(fixture, tmp_path):
+    _, _, _, _, secret, public = fixture
+    store = f"local?root={tmp_path / 'mixed-source'}"
+    payload = tmp_path / "payload"
+    payload.write_text("fixed output\n")
+    dependency = worker_publish._nix("--store", store, "store", "add",
+                                     "--name", "fixed-input", str(payload))
+    root = worker_publish._nix("--store", store, "eval", "--impure", "--raw", "--expr",
+                              f'builtins.toFile "mixed-root" (builtins.storePath "{dependency}")')
+    source = json.loads(worker_publish._nix("--store", store, "path-info", "--json", "--recursive", root))
+    assert set(source) == {root, dependency}
+    assert source[dependency]["ca"].startswith("fixed:r:")
+    archive = subprocess.check_output(["nix-store", "--store", store, "--export", *source])
+    imported = f"local?root={tmp_path / 'mixed-imported'}"
+    subprocess.run(["nix-store", "--store", imported, "--import"], input=archive, check=True)
+    expected = json.loads(worker_publish._nix("--store", imported, "path-info", "--json", "--recursive", root))
+    assert expected[root]["ca"] is None
+    assert expected[dependency]["ca"] is None
+    cache = tmp_path / "already-published"
+    destination = f"{cache.as_uri()}?secret-key={secret}"
+    worker_publish._nix("copy", "--from", store, "--to", destination, dependency)
+    worker_publish._publish_verified_store(imported, root, expected, cache, secret, public)
+    worker_publisher_lambda._verify_delivered_cache(expected, root, cache.as_uri(), public)
+    assert worker_publish.has_verified_closure(cache.as_uri(), root, public)
+    restore(root, cache, public, tmp_path / "mixed-consumer")
+
+    narinfo = cache / f"{Path(dependency).name.split('-', 1)[0]}.narinfo"
+    original = narinfo.read_text()
+    for changed in (
+        original.replace(source[dependency]["ca"], "fixed:r:sha256:" + "0" * 52),
+        "\n".join(line for line in original.splitlines() if not line.startswith("Sig: ")) + "\n",
+    ):
+        narinfo.write_text(changed)
+        assert not worker_publish.has_verified_closure(cache.as_uri(), root, public)
+        with pytest.raises(worker_publisher_lambda.CacheUnavailable):
+            worker_publisher_lambda._verify_delivered_cache(expected, root, cache.as_uri(), public)
+    narinfo.write_text(original)
+    nar = next(line[5:] for line in original.splitlines() if line.startswith("URL: "))
+    (cache / nar).unlink()
+    assert not worker_publish.has_verified_closure(cache.as_uri(), root, public)
 
 
 def test_s3_candidate_publisher_uses_exact_prefix_and_verified_manifest(fixture):

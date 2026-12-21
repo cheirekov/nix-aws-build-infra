@@ -117,7 +117,48 @@ def _make_unsigned_cache(directory, paths, cache):
         (cache / f"{name}.narinfo").write_text(
             f"StorePath: {path}\nURL: {nar}\nCompression: none\n"
             f"NarHash: sha256:{nar_hash}\nNarSize: {meta['narSize']}\nReferences: {references}\n"
+            + (f"CA: {meta['ca']}\n" if meta.get("ca") else "")
         )
+
+
+def _compare_cache_metadata(expected, actual):
+    for path, source in expected.items():
+        delivered = actual.get(path) or {}
+        for field in ("narHash", "narSize", "references"):
+            equal = (sorted(delivered.get(field) or []) == sorted(source[field])
+                     if field == "references" else delivered.get(field) == source[field])
+            if not equal or field not in delivered:
+                raise PublicationRejected(f"Cache metadata mismatch for {path}: {field}")
+        # Legacy Nix export/import drops CA. A retained CA must agree, and
+        # all observed CA claims are independently verified before acceptance.
+        if source.get("ca") and source["ca"] != delivered.get("ca"):
+            raise PublicationRejected(f"Cache metadata mismatch for {path}: ca")
+
+
+def _verify_content_addressed_entries(paths, public_keys):
+    claims = {path: meta for path, meta in paths.items() if meta.get("ca")}
+    if not claims:
+        return
+    with tempfile.TemporaryDirectory(prefix="nix-cache-ca-claims-") as directory:
+        cache = Path(directory)
+        (cache / "nix-cache-info").write_text("StoreDir: /nix/store\n")
+        # Validate each claim without signatures, then validate each signature
+        # without its CA claim. Nix normally accepts either as sufficient.
+        for verify_ca in (True, False):
+            for path, meta in claims.items():
+                references = " ".join(Path(ref).name for ref in meta["references"])
+                narinfo = (
+                    f"StorePath: {path}\nURL: unused.nar\nCompression: none\n"
+                    f"NarHash: {meta['narHash']}\nNarSize: {meta['narSize']}\nReferences: {references}\n"
+                )
+                if verify_ca:
+                    narinfo += f"CA: {meta['ca']}\n"
+                else:
+                    narinfo += "".join(f"Sig: {sig}\n" for sig in meta.get("signatures", []))
+                (cache / f"{Path(path).name.split('-', 1)[0]}.narinfo").write_text(narinfo)
+            _nix("--store", cache.as_uri(), "--option", "trusted-public-keys",
+                 "" if verify_ca else public_keys, "--option", "extra-trusted-public-keys", "",
+                 "store", "verify", "--no-contents", "--sigs-needed", "1", *claims)
 
 
 def _verify_cache(cache, paths, public_key, root=None):
@@ -125,15 +166,8 @@ def _verify_cache(cache, paths, public_key, root=None):
         return
     url = cache.as_uri()
     actual = json.loads(_nix("--store", url, "path-info", "--json", *paths))
-    key_name = public_key.split(":", 1)[0] + ":"
-    for path, expected in paths.items():
-        entry = actual.get(path) or {}
-        if (entry.get("narHash") != expected["narHash"] or entry.get("narSize") != expected["narSize"]
-                or sorted(entry.get("references", [])) != sorted(expected["references"])
-                or entry.get("ca") or not any(
-                    sig.startswith(key_name) for sig in entry.get("signatures", [])
-                )):
-            raise PublicationRejected("Destination has incompatible or unsigned NAR metadata")
+    _compare_cache_metadata(paths, actual)
+    _verify_content_addressed_entries(actual, public_key)
     # Give Nix only this publisher's key. Nix verifies the signature and actual NAR contents.
     args = ("--recursive", root) if root else tuple(paths)
     _nix("--store", url, "--option", "trusted-public-keys", public_key,
@@ -275,9 +309,12 @@ def has_verified_closure(cache: str, root: str, public_key: str) -> bool:
     if not _STORE_PATH.fullmatch(root) or not public_key:
         raise ValueError("Cache reuse requires an expected store path and an approved public key")
     try:
-        _nix("--store", cache, "--option", "narinfo-cache-negative-ttl", "0",
-             "--option", "narinfo-cache-positive-ttl", "0", "--option", "trusted-public-keys", public_key,
-             "--option", "extra-trusted-public-keys", "", "store", "verify", "--recursive", "--sigs-needed", "1", root)
+        options = ("--store", cache, "--option", "narinfo-cache-negative-ttl", "0",
+                   "--option", "narinfo-cache-positive-ttl", "0", "--option", "trusted-public-keys", public_key,
+                   "--option", "extra-trusted-public-keys", "")
+        paths = json.loads(_nix(*options, "path-info", "--json", "--recursive", root))
+        _verify_content_addressed_entries(paths, public_key)
+        _nix(*options, "store", "verify", "--recursive", "--sigs-needed", "1", root)
     except subprocess.CalledProcessError:
         return False
     return True

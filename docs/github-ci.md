@@ -176,8 +176,7 @@ supervised contained lease. A fresh Nix store verified both signed paths from
 CloudFront. A second submission verified the same closure and returned a
 successful Check without entering the worker queue. The worker slot was empty
 and the temporary GitHub environment rule was removed after the test.
-[Cold Check](https://github.com/cheirekov/nix-aws-build-infra/runs/152634178440)
-· [Cache-hit Check](https://github.com/cheirekov/nix-aws-build-infra/runs/152634748575)
+The private operator record contains the cold-build and cache-hit Check links.
 
 This offline route requires the evaluator to export the approved inputs. The
 public Git route below covers guest-side fetching and larger results.

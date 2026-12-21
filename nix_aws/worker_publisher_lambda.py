@@ -13,8 +13,10 @@ from urllib.parse import quote
 from .worker_publish import (
     _STORE_PATH,
     PublicationRejected,
+    _compare_cache_metadata,
     _nix,
     _verify_cache,
+    _verify_content_addressed_entries,
     has_verified_closure,
     publish_s3_fixture,
     publish_trusted_stream,
@@ -72,6 +74,12 @@ def _put_if_missing(s3, bucket, key, file):
             raise CacheUnavailable("Project cache rejected the conditional write") from exc
 
 
+def _origin_has_root(s3, bucket, root):
+    key = Path(root).name.split("-", 1)[0] + ".narinfo"
+    origin = s3.list_objects_v2(Bucket=bucket, Prefix=key, MaxKeys=1)
+    return any(entry["Key"] == key for entry in origin.get("Contents", []))
+
+
 def _publish_cache(s3, bucket, cache, root, cache_url, allowed_keys):
     source = json.loads(_nix("--store", cache.as_uri(), "path-info", "--json", "--recursive", root))
     _put_if_missing(s3, bucket, "nix-cache-info", cache / "nix-cache-info")
@@ -104,13 +112,8 @@ def _verify_delivered_cache(source, root, cache_url, allowed_keys):
         delivered = json.loads(_nix(*remote, "path-info", "--json", "--recursive", root))
         if set(delivered) != set(source):
             raise PublicationRejected("Project cache returned a different closure")
-        for path, meta in source.items():
-            remote_meta = delivered[path] or {}
-            if (remote_meta.get("narHash") != meta["narHash"]
-                    or remote_meta.get("narSize") != meta["narSize"]
-                    or remote_meta.get("ca")
-                    or sorted(remote_meta.get("references", [])) != sorted(meta["references"])):
-                raise PublicationRejected("Project cache returned different NAR metadata")
+        _compare_cache_metadata(source, delivered)
+        _verify_content_addressed_entries(delivered, allowed_keys)
         _nix(*remote, "store", "verify", "--recursive", "--sigs-needed", "1", root)
     except CalledProcessError as exc:
         raise CacheUnavailable("Project cache did not verify the signed closure") from exc
@@ -119,6 +122,17 @@ def _verify_delivered_cache(source, root, cache_url, allowed_keys):
 def _deliver_closure(s3, config, source, root, paths, cache, signing_key, public_key):
     from .worker_bundle import PUBLISHER_RESERVE_BYTES
 
+    bucket = config["PROJECT_CACHE_BUCKET"]
+    cache_url, allowed_keys = config["PROJECT_CACHE_URL"], config["PROJECT_CACHE_KEYS"]
+    # The caller already authenticated and imported the exact staged export.
+    # A lost receipt should not recompress or resign a complete delivery.
+    if _origin_has_root(s3, bucket, root):
+        try:
+            _verify_delivered_cache(paths, root, cache_url, allowed_keys)
+        except CacheUnavailable:
+            pass  # A partial delivery may be repaired with conditional writes.
+        else:
+            return
     cache.mkdir()
     # Leave room for the largest single compressed NAR, including overhead
     # for an incompressible input and space for the local filesystem.
@@ -130,7 +144,6 @@ def _deliver_closure(s3, config, source, root, paths, cache, signing_key, public
         if _nix("key", "convert-secret-to-public", stdin=private) != public_key:
             raise PublicationRejected("Signing key does not match the authorized public key")
     destination = f"{cache.as_uri()}?secret-key={quote(str(key_path.resolve()), safe='/')}&compression=zstd"
-    bucket = config["PROJECT_CACHE_BUCKET"]
     for index, path in enumerate(_dependency_order(paths)):
         _nix("copy", "--from", source, "--to", destination, "--no-recursive", "--no-check-sigs", path)
         _verify_cache(cache, {path: paths[path]}, public_key)
@@ -145,7 +158,7 @@ def _deliver_closure(s3, config, source, root, paths, cache, signing_key, public
         _put_if_missing(s3, bucket, url, cache / url)
         _put_if_missing(s3, bucket, name, cache / name)
         (cache / url).unlink()
-    _verify_delivered_cache(paths, root, config["PROJECT_CACHE_URL"], config["PROJECT_CACHE_KEYS"])
+    _verify_delivered_cache(paths, root, cache_url, allowed_keys)
 
 
 def _publish_closure(candidate, s3, bucket, workspace, cache, signing_key, public_key, *, deliver=None):
@@ -259,9 +272,7 @@ def probe_cache(s3, config, root):
         raise ValueError("Cache probe requires a Nix store path")
     # An unauthenticated S3-backed HTTP cache can return 403 for missing keys.
     # Use an exact, trusted origin listing to distinguish absence from outage.
-    key = Path(root).name.split("-", 1)[0] + ".narinfo"
-    origin = s3.list_objects_v2(Bucket=config["PROJECT_CACHE_BUCKET"], Prefix=key, MaxKeys=1)
-    if not any(entry["Key"] == key for entry in origin.get("Contents", [])):
+    if not _origin_has_root(s3, config["PROJECT_CACHE_BUCKET"], root):
         return {"state": "miss", "attempt": 0}
     if has_verified_closure(config["PROJECT_CACHE_URL"], root, config["PROJECT_CACHE_KEYS"]):
         return {"state": "published", "attempt": 0, "store_path": root}
