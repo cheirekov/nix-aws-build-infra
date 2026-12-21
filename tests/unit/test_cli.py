@@ -1231,7 +1231,9 @@ def test_job_status_shared_cache_hit(
 
 
 def test_job_status_can_resume_by_execution_arn_from_a_clean_client(tmp_path, monkeypatch):
+    monkeypatch.setenv("NIX_AWS_RUNTIME_DIR", str(tmp_path / "clean-runtime"))
     app = _job_app(tmp_path, monkeypatch)
+    assert app.runtime_dir == tmp_path / "clean-runtime"
     machine = "arn:aws:states:eu-central-1:123:stateMachine:sm"
     execution = "arn:aws:states:eu-central-1:123:execution:sm:run1"
     monkeypatch.setattr(app, "provisioner_config", lambda: {"build_state_machine_arn": machine})

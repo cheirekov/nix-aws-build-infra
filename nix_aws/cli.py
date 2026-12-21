@@ -176,7 +176,7 @@ class App:
         state_base = pathlib.Path(
             os.environ.get("XDG_STATE_HOME", pathlib.Path.home() / ".local/state")
         )
-        self.runtime_dir = runtime_base / "nix-aws"
+        self.runtime_dir = pathlib.Path(os.environ.get("NIX_AWS_RUNTIME_DIR", runtime_base / "nix-aws"))
         self.state_dir = state_base / "nix-aws"
         self.logs_dir = self.state_dir / "logs"
         for directory, mode in (
