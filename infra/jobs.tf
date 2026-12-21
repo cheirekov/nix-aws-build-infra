@@ -290,6 +290,7 @@ resource "aws_sfn_state_machine" "build" {
           { Variable = "$.execution_policy", StringEquals = "shared-worker", Next = "SharedEnqueue" },
           ] : [], local.github_closure_enabled ? [
           { Variable = "$.execution_policy", StringEquals = "shared-closure", Next = "SharedProbeClosureCache" },
+          ] : [], local.github_closure_enabled ? [
           {
             And = [
               { Variable = "$.execution_policy", StringEquals = "resume-publication" },

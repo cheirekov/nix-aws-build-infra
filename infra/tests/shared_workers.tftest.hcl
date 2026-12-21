@@ -229,6 +229,12 @@ run "offline_closure_checks_cache_before_queueing" {
       local.shared_closure_cache_states.SharedClosureCacheChoice.Choices[0].Next == "SharedPublishedChoice" &&
       local.shared_closure_cache_states.SharedClosureCacheChoice.Default == "SharedCacheUnknown" &&
       local.shared_closure_cache_states.SharedClosureCacheChoice.Choices[1].Next == "SharedEnqueue" &&
+      local.shared_closure_cache_states.SharedResumeCandidate.Parameters["original_execution_id.$"] == "$.original_execution_id" &&
+      local.shared_closure_cache_states.SharedResumeChoice.Default == "SharedResumePublish" &&
+      local.shared_closure_cache_states.SharedResumePublish.Next == "SharedResumeRecord" &&
+      local.shared_closure_cache_states.SharedResumeRecord.Parameters["execution_id.$"] == "$.original_execution_id" &&
+      local.shared_closure_cache_states.SharedResumeRecord.Next == "SharedPublished" &&
+      local.shared_closure_cache_states.SharedResumeProbeChoice.Default == "SharedCacheUnknown" &&
       local.shared_publication_states.SharedReportPublished.Parameters["execution_policy.$"] == "$.execution_policy" &&
       aws_apigatewayv2_route.shared_workers["closure-inputs"].route_key == "POST /closure-inputs" &&
       aws_apigatewayv2_route.shared_workers["closure-result"].route_key == "POST /closure-result" &&
