@@ -1253,3 +1253,30 @@ def test_job_status_can_resume_by_execution_arn_from_a_clean_client(tmp_path, mo
     with pytest.raises(NixAwsError, match="this deployment"):
         app.job_status(execution.replace(":123:", ":321:"))
     assert len(calls) == 1
+
+
+def test_publication_resume_recovers_the_same_execution_after_lost_response(tmp_path, monkeypatch, capsys):
+    app = _job_app(tmp_path, monkeypatch)
+    machine = "arn:aws:states:eu-central-1:123:stateMachine:sm"
+    prefix = "arn:aws:states:eu-central-1:123:execution:sm:"
+    original = prefix + "original"
+    monkeypatch.setattr(app, "provisioner_config", lambda: {"build_state_machine_arn": machine})
+    monkeypatch.setattr(app, "require_operator_identity", lambda: {})
+    launch = {}
+
+    def aws_json(*args):
+        if args[1] == "start-execution":
+            launch.update(name=args[args.index("--name") + 1], request=args[args.index("--input") + 1])
+            raise subprocess.CalledProcessError(255, args)
+        if args[-1] == original:
+            return {"status": "FAILED", "input": '{"job_id":"original","execution_policy":"shared-closure"}'}
+        assert args[-1] == prefix + launch["name"]
+        return {"executionArn": args[-1], "input": launch["request"]}
+
+    monkeypatch.setattr(app, "aws_json", aws_json)
+    app.job_resume_publication(original)
+    assert json.loads(launch["request"]) == {
+        "job_id": launch["name"], "original_execution_id": original,
+        "execution_policy": "resume-publication",
+    }
+    assert json.loads(capsys.readouterr().out)["execution_arn"] == prefix + launch["name"]
