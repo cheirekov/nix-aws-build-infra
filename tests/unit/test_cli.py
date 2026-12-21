@@ -35,6 +35,22 @@ def test_remote_arm_arguments() -> None:
     assert args.profile == "large"
 
 
+@pytest.mark.parametrize(("mode", "profile_args"), [
+    ("sso", ["--profile", "example"]),
+    ("vault", []),
+])
+def test_aws_cli_uses_the_selected_credential_source(tmp_path, monkeypatch, mode, profile_args):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("NIX_AWS_PROFILE", "example")
+    monkeypatch.setenv("NIX_AWS_AUTH_MODE", mode)
+    monkeypatch.setenv("NIX_AWS_REGION", "eu-central-1")
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda command, **kwargs: calls.append(command))
+    App(argparse.Namespace()).aws("sts", "get-caller-identity")
+    assert calls == [["aws", *profile_args, "sts", "get-caller-identity", "--region", "eu-central-1"]]
+
+
 def test_state_round_trip(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))

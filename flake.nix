@@ -60,11 +60,11 @@
             src = self;
             build-system = [ pkgs.python3Packages.setuptools ];
             nativeBuildInputs = [ pkgs.makeWrapper ];
-            nativeCheckInputs = [ pkgs.python3Packages.pytest ];
+            nativeCheckInputs = [ pkgs.python3Packages.pytest pkgs.util-linux ];
             pythonImportsCheck = [ "nix_aws" ];
             checkPhase = ''
               runHook preCheck
-              pytest -q tests/unit
+              python -m pytest -q tests/unit
               runHook postCheck
             '';
             postFixup = ''

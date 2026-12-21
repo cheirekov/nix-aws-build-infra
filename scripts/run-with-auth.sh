@@ -43,5 +43,5 @@ if [[ ! -x "$launcher" ]]; then
 fi
 
 exec "$launcher" aws exec --environment "${auth[1]}" -- \
-  env NIX_AWS_PROFILE="${auth[2]}" NIX_AWS_OPERATOR_ROLE_PATTERN="${auth[3]}" \
+  env NIX_AWS_AUTH_MODE=vault NIX_AWS_PROFILE="${auth[2]}" NIX_AWS_OPERATOR_ROLE_PATTERN="${auth[3]}" \
   NIX_AWS_REGION="${auth[4]}" nix-aws "$@"

@@ -199,20 +199,20 @@ class App:
         check: bool = True,
         stdout: Any | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        command = [
-            "aws",
-            "--profile",
-            self.aws_profile,
-            *arguments,
-            "--region",
-            self.region,
-        ]
+        command = [*self.aws_prefix(), *arguments, "--region", self.region]
         kwargs: dict[str, Any] = {"check": check, "text": True}
         if stdout is not None:
             kwargs["stdout"] = stdout
         elif capture:
             kwargs["capture_output"] = True
         return subprocess.run(command, **kwargs)  # noqa: PLW1510 -- check is supplied in kwargs
+
+    def aws_prefix(self) -> list[str]:
+        # Vault supplies credentials for the command environment. Selecting a
+        # CLI profile explicitly bypasses that credential source.
+        if os.environ.get("NIX_AWS_AUTH_MODE") == "vault":
+            return ["aws"]
+        return ["aws", "--profile", self.aws_profile]
 
     def aws_json(self, *arguments: str) -> Any:
         result = self.aws(*arguments, "--output", "json")
@@ -225,6 +225,8 @@ class App:
         try:
             identity = self.aws_json("sts", "get-caller-identity")
         except subprocess.CalledProcessError as exc:
+            if os.environ.get("NIX_AWS_AUTH_MODE") == "vault":
+                raise NixAwsError("AWS credentials from the Codex Vault session are unavailable") from exc
             raise NixAwsError(
                 f"AWS SSO profile '{self.aws_profile}' is unavailable; run "
                 f"'aws sso login --profile {self.aws_profile}'"
@@ -1264,9 +1266,7 @@ class App:
             tunnel_handle = tunnel_log.open("w", encoding="utf-8")
             tunnel = subprocess.Popen(
                 [
-                    "aws",
-                    "--profile",
-                    self.aws_profile,
+                    *self.aws_prefix(),
                     "ssm",
                     "start-session",
                     "--region",
