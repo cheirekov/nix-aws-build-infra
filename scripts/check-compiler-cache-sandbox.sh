@@ -20,7 +20,7 @@ mkdir "${temp}/cache"
 setfacl -m "g:${build_group}:rwx,d:g:${build_group}:rwx,d:u:$(id -u):rwx" "${temp}/cache"
 touch "${temp}/host-only"
 
-cat > "${temp}/build.nix" <<'EOF'
+cat >"${temp}/build.nix" <<'EOF'
 { pkgsPath, runId, marker }:
 let pkgs = import pkgsPath { }; in
 pkgs.runCommand "ccache-sandbox-${runId}" {
@@ -51,4 +51,4 @@ stats="$(env -i CCACHE_CONFIGPATH=/dev/null CCACHE_DIR="${temp}/cache" \
 awk '$1 == "cache_miss" { misses = $2 }
      $1 == "direct_cache_hit" || $1 == "preprocessed_cache_hit" { hits += $2 }
      END { printf "Nix sandbox compiler cache: %d miss, %d hit\n", misses, hits
-           exit !(misses == 1 && hits == 1) }' <<< "${stats}"
+           exit !(misses == 1 && hits == 1) }' <<<"${stats}"

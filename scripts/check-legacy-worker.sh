@@ -36,7 +36,7 @@ trap cleanup EXIT
 trap 'printf "Legacy worker probe failed at line %s\n" "$LINENO" >&2' ERR
 
 if ! docker image inspect "$image" >/dev/null 2>&1; then
-  cat > "$work/runtime.tar.gz"
+  cat >"$work/runtime.tar.gz"
   printf '%s  %s\n' "$archive_hash" "$work/runtime.tar.gz" | sha256sum --check
   docker load --input "$work/runtime.tar.gz"
   loaded=true
