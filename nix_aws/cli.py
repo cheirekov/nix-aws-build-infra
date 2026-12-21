@@ -1561,7 +1561,26 @@ class App:
             print("[nix-aws] session saved: outputs cached, builder terminated, lease released")
 
     def job_state_file(self, job_id: str) -> pathlib.Path:
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", job_id):
+            raise NixAwsError("Invalid local job ID")
         return self.runtime_dir / f"job-{job_id}.json"
+
+    def job_state_for_client(self, identifier: str) -> dict[str, Any]:
+        if not identifier.startswith("arn:"):
+            return json.loads(self.job_state_file(identifier).read_text(encoding="utf-8"))
+        machine = self.provisioner_config()["build_state_machine_arn"]
+        prefix = machine.replace(":stateMachine:", ":execution:", 1) + ":"
+        if not identifier.startswith(prefix) or not re.fullmatch(r"[a-zA-Z0-9_-]+", identifier[len(prefix):]):
+            raise NixAwsError("Execution ARN does not identify a build in this deployment")
+        execution = self.aws_json("stepfunctions", "describe-execution", "--execution-arn", identifier)
+        job = json.loads(execution["input"])
+        shared = job.get("execution_policy") in {"shared-closure", "shared-worker"}
+        return {
+            "job_id": job["job_id"], "execution_arn": identifier, "shared_closure": shared,
+            "orchestrated": not shared,
+            "status_parameter": f"/{self.project}/jobs/{job['job_id']}/status",
+            "execution": execution,
+        }
 
     def resolve_target(self, installable: str) -> tuple[str, str, str]:
         """Return (job_id, drv_path, out_path) content-addressed by the derivation.
@@ -1948,9 +1967,12 @@ class App:
         return str(data.get("status", ""))
 
     def job_status(self, job_id: str) -> dict[str, Any]:
-        state = json.loads(self.job_state_file(job_id).read_text(encoding="utf-8"))
+        state = self.job_state_for_client(job_id)
+        job_id = state.get("job_id", job_id)
         if state.get("shared_closure"):
-            execution = self.aws_json("stepfunctions", "describe-execution", "--execution-arn", state["execution_arn"])
+            execution = state.get("execution") or self.aws_json(
+                "stepfunctions", "describe-execution", "--execution-arn", state["execution_arn"],
+            )
             status = execution["status"]
             payload = json.loads(execution.get("output") or "{}")
             shared = payload.get("shared_worker", payload)
@@ -1987,10 +2009,10 @@ class App:
             and state.get("execution_arn")
             and marker.get("state") not in ("completed", "failed")
         ):
-            status = self.execution_status(state["execution_arn"])
+            status = state.get("execution", {}).get("status") or self.execution_status(state["execution_arn"])
             if status == "SUCCEEDED":
                 try:
-                    execution = self.aws_json(
+                    execution = state.get("execution") or self.aws_json(
                         "stepfunctions", "describe-execution",
                         "--execution-arn", state["execution_arn"],
                     )
@@ -2036,7 +2058,8 @@ class App:
         return status
 
     def job_cancel(self, job_id: str) -> None:
-        state = json.loads(self.job_state_file(job_id).read_text(encoding="utf-8"))
+        state = self.job_state_for_client(job_id)
+        job_id = state.get("job_id", job_id)
         if not state.get("execution_arn") or not (state.get("shared_closure") or state.get("orchestrated")):
             raise NixAwsError("Cancellation requires an orchestrated execution")
         self.require_operator_identity()
@@ -2219,15 +2242,15 @@ def parser() -> argparse.ArgumentParser:
     job_start.add_argument("--build-to-end", action="store_true",
                            help="authorize one measured EC2 disk retry within the approved limits")
     job_status = job_commands.add_parser("status")
-    job_status.add_argument("job_id")
+    job_status.add_argument("job_id", help="local job ID or execution ARN")
     job_cancel = job_commands.add_parser("cancel", help="request an orchestrated job to stop and release its worker")
-    job_cancel.add_argument("job_id")
+    job_cancel.add_argument("job_id", help="local job ID or execution ARN")
     job_fetch = job_commands.add_parser("fetch")
-    job_fetch.add_argument("job_id")
+    job_fetch.add_argument("job_id", help="local job ID or execution ARN")
     job_consume = job_commands.add_parser(
         "consume", help="substitute a completed job result into the local store"
     )
-    job_consume.add_argument("job_id")
+    job_consume.add_argument("job_id", help="local job ID or execution ARN")
 
     logs = commands.add_parser("logs")
     log_commands = logs.add_subparsers(dest="logs_command", required=True)

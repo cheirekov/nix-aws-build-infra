@@ -1228,3 +1228,26 @@ def test_job_status_shared_cache_hit(
         "cached": True,
         "result_path": "/nix/store/result",
     }
+
+
+def test_job_status_can_resume_by_execution_arn_from_a_clean_client(tmp_path, monkeypatch):
+    app = _job_app(tmp_path, monkeypatch)
+    machine = "arn:aws:states:eu-central-1:123:stateMachine:sm"
+    execution = "arn:aws:states:eu-central-1:123:execution:sm:run1"
+    monkeypatch.setattr(app, "provisioner_config", lambda: {"build_state_machine_arn": machine})
+    calls = []
+
+    def describe(*args):
+        calls.append(args)
+        return {
+            "status": "SUCCEEDED",
+            "input": json.dumps({"job_id": "job1", "execution_policy": "shared-closure"}),
+            "output": json.dumps({"state": "published", "attempt": 0, "store_path": "/nix/store/result"}),
+        }
+
+    monkeypatch.setattr(app, "aws_json", describe)
+    assert app.job_status(execution)["job_id"] == "job1"
+    assert calls == [("stepfunctions", "describe-execution", "--execution-arn", execution)]
+    with pytest.raises(NixAwsError, match="this deployment"):
+        app.job_status(execution.replace(":123:", ":321:"))
+    assert len(calls) == 1
