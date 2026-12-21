@@ -49,12 +49,14 @@ def orch(monkeypatch):
         "sns": mock.MagicMock(), "dynamodb": mock.MagicMock(),
         "lambda": mock.MagicMock(),
     }
+    clients["ec2"].describe_volumes.return_value = {"Volumes": []}
     boto3_mod = types.ModuleType("boto3")
     boto3_mod.client = mock.MagicMock(
         side_effect=lambda service, region_name=None, **_kwargs: clients[service]
     )
     ddb_resource = mock.MagicMock()
     ddb_client = clients["dynamodb"]
+    ddb_client.get_item.return_value = {}
     ddb_resource.meta.client = ddb_client
     table = mock.MagicMock()
     table.get_item.return_value = {}
@@ -284,7 +286,6 @@ def test_spot_disk_is_bounded_before_cost_reservation_and_provision(orch, monkey
         "FleetId": "fleet-1", "Instances": [{"InstanceIds": ["i-1"]}],
     }
     assert mod.provision(mod.prepare_attempt(job))["state"] == "building"
-    assert clients["ec2"].describe_images.call_args.kwargs["Filters"][0]["Values"] == ["4", "5"]
     launch = clients["ec2"].create_launch_template.call_args.kwargs["LaunchTemplateData"]
     assert launch["BlockDeviceMappings"][0]["Ebs"]["VolumeSize"] == 244
     assert _worker_config(clients["ssm"])["required_free_gib"] == 228
@@ -1236,15 +1237,284 @@ def test_large_throughput_keeps_original_x86_pool(orch):
     } == {"c7i.8xlarge", "m7i.8xlarge", "c6i.8xlarge", "m6i.8xlarge"}
 
 
-def test_github_build_requires_verification_capable_ami(orch):
+@pytest.mark.parametrize("verifier,protocol,accepted", [
+    (True, "3", False),
+    (True, "4", True),
+    (True, "5", True),
+    (True, "6", True),
+    (False, "4", False),
+    (False, "5", True),
+    (False, "6", True),
+])
+def test_github_build_requires_verification_capable_ami(orch, monkeypatch, verifier, protocol, accepted):
     mod, clients, _ddb, _table = orch
     _mock_provision(orch)
+    monkeypatch.setattr(mod, "CACHE_VERIFIER_ARN", "verifier" if verifier else "")
+    expected = ["4", "5", "6"] if verifier else ["5", "6"]
+
+    def describe_images(*, ImageIds, Owners, Filters):
+        assert ImageIds == ["ami-123"] and Owners == ["self"]
+        assert Filters == [{"Name": "tag:BuildJobProtocol", "Values": expected}]
+        images = [{"ImageId": "ami-123", "Tags": [{"Key": "BuildJobProtocol", "Value": protocol}]}]
+        return {"Images": images if protocol in Filters[0]["Values"] else []}
+
+    clients["ec2"].describe_images.side_effect = describe_images
     job = _job(
         github={}, source_kind="github", commit="a" * 40, verification="scripts/verify.sh",
+        build_to_end=True, budget_reserved_micros=9_000_000, volume_gib=152,
+        spot_disk={"workspace_gib": 96, "result_gib": 20, "max_ebs_gib": 220},
     )
+    if not accepted:
+        with pytest.raises(RuntimeError, match="required build-job protocol"):
+            mod.provision(mod.prepare_attempt(job))
+        clients["ec2"].create_fleet.assert_not_called()
+        return
     mod.provision(mod.prepare_attempt(job))
-    args = clients["ec2"].describe_images.call_args.kwargs
-    assert args["Filters"] == [{"Name": "tag:BuildJobProtocol", "Values": ["4", "5"]}]
     config = _worker_config(clients["ssm"])
     assert config["commit"] == "a" * 40
     assert config["verification"] == "scripts/verify.sh"
+    assert config.get("adaptive_disk_max_gib") == (220 if protocol == "6" else None)
+
+
+@pytest.mark.parametrize("opted_in,budget,ceiling", [
+    (False, 9_000_000, 220), (True, 1, 220), (True, 9_000_000, 152),
+])
+def test_protocol_six_only_enables_growth_with_approved_headroom(orch, opted_in, budget, ceiling):
+    mod, clients, _ddb, _table = orch
+    _mock_provision(orch)
+    clients["ec2"].describe_images.return_value = {
+        "Images": [{"ImageId": "ami-123", "Tags": [{"Key": "BuildJobProtocol", "Value": "6"}]}],
+    }
+    job = _job(build_to_end=opted_in, budget_reserved_micros=budget, volume_gib=152,
+               spot_disk={"workspace_gib": 96, "result_gib": 20, "max_ebs_gib": ceiling})
+    mod.provision(mod.prepare_attempt(job))
+    assert "adaptive_disk_max_gib" not in _worker_config(clients["ssm"])
+    assert "adaptive_disk_max_gib" not in job
+
+
+@pytest.fixture
+def resize_case(orch):
+    _mod, clients, ddb, table = orch
+    ec2 = clients["ec2"]
+    gib = 2**30
+    job = _attempt(
+        spot_disk={"workspace_gib": 96, "result_gib": 20, "max_ebs_gib": 220},
+        build_to_end=True, volume_gib=152, adaptive_disk_max_gib=220, budget_reserved_micros=9_000_000,
+        worker_activity={"phase": "nix_build", "disk": {
+            "status": "ready", "size_bytes": 148 * gib, "free_bytes": gib,
+        }},
+    )
+    instance = {"RootDeviceName": "/dev/sda1", "BlockDeviceMappings": [{
+        "DeviceName": "/dev/sda1", "Ebs": {"VolumeId": "vol-ab1", "DeleteOnTermination": True},
+    }]}
+    volume = {
+        "VolumeId": "vol-ab1", "VolumeType": "gp3", "Size": 152,
+        "Tags": [{"Key": name, "Value": value} for name, value in {
+            "ManagedBy": "proj", "Project": "proj", "SessionId": "abc123", "BuildAttempt": "attempt-1",
+        }.items()],
+        "Attachments": [{"InstanceId": "i-1", "Device": "/dev/sda1", "State": "attached"}],
+    }
+    item = {"execution_id": job["execution_id"], "active_attempt": job["attempt_token"]}
+    table.get_item.return_value = {"Item": item}
+    ec2.describe_volumes.return_value = {"Volumes": [volume]}
+    ec2.describe_volumes_modifications.return_value = {"VolumesModifications": []}
+
+    def update_item(**kwargs):
+        values = kwargs["ExpressionAttributeValues"]
+        if ":intent" in values:
+            token = values[":attempt"]["S"]
+            if item.get("resize_attempt") == token or item.get("active_attempt") != token:
+                raise FakeClientError({"Error": {"Code": "ConditionalCheckFailedException"}})
+            item.update(resize_attempt=token, resize_intent=values[":intent"]["S"])
+        elif kwargs["UpdateExpression"] == "REMOVE active_attempt":
+            item.pop("active_attempt", None)
+
+    ddb.update_item.side_effect = update_item
+    return job, instance, volume, item
+
+
+def test_online_resize_claim_survives_lost_response_and_duplicate_poll(orch, resize_case):
+    mod, clients, ddb, table = orch
+    job, instance, volume, item = resize_case
+    ec2 = clients["ec2"]
+    stale = job.copy()
+    ec2.modify_volume.side_effect = mod.BotoCoreError()
+    mod._grow_spot_disk(job, instance, 10_000)
+    assert job["disk_growth"]["state"] == "request_unconfirmed"
+    intent = json.loads(item["resize_intent"])
+    assert intent["target_gib"] == 220
+    assert "active_attempt = :attempt" in ddb.update_item.call_args.kwargs["ConditionExpression"]
+
+    # Even a poll that read before the write cannot acquire a second claim.
+    table.get_item.side_effect = [{"Item": {"execution_id": job["execution_id"]}}, {"Item": item}]
+    mod._grow_spot_disk(stale, instance, 10_001)
+    mod._grow_spot_disk(stale, instance, 10_181)
+    assert stale["disk_growth"]["state"] == "resize_unconfirmed"
+    assert stale["attempt_volume_upper_gib"] == 220
+    assert stale["volume_gib"] == 152
+    ec2.modify_volume.assert_called_once_with(VolumeId="vol-ab1", Size=220)
+
+    volume["Size"] = 220
+    change = {"VolumeId": "vol-ab1", "ModificationState": "optimizing", "TargetSize": 220}
+    ec2.describe_volumes_modifications.return_value = {"VolumesModifications": [change]}
+    table.get_item.side_effect = None
+    stale["worker_activity"]["disk"].update(size_bytes=215 * 2**30)
+    mod._grow_spot_disk(stale, instance, 10_182)
+    assert stale["disk_growth"]["state"] == "applied"
+    assert stale["attempt_volume_gib"] == 220
+    ec2.modify_volume.assert_called_once()
+
+
+def test_lost_resize_claim_response_fails_closed(orch, resize_case):
+    mod, clients, ddb, _table = orch
+    job, instance, _volume, item = resize_case
+    update_item = ddb.update_item.side_effect
+
+    def commit_then_lose_response(**kwargs):
+        update_item(**kwargs)
+        raise mod.BotoCoreError()
+
+    ddb.update_item.side_effect = commit_then_lose_response
+    mod._grow_spot_disk(job, instance, 10_000)
+    assert job["disk_growth"]["state"] == "intent_unconfirmed"
+    assert "resize_intent" in item
+    mod._grow_spot_disk(job, instance, 10_200)
+    assert job["disk_growth"]["state"] == "resize_unconfirmed"
+    assert job["attempt_volume_upper_gib"] == 220
+    clients["ec2"].modify_volume.assert_not_called()
+
+
+def test_disk_recovery_starts_from_the_grown_filesystem_envelope(orch, resize_case):
+    mod, _clients, _ddb, _table = orch
+    job, _instance, _volume, _item = resize_case
+    job.update(attempt_fs_grown=True, attempt_volume_gib=220, attempt_volume_upper_gib=220)
+    failure = {
+        "kind": "disk_space", "message": "scratch exhausted",
+        "disk": {"phase": "cache_publish", "available_bytes": 1, "required_bytes": 2**30},
+    }
+    job.update(build_state="failed", error=failure)
+    mod.verify_result_closure = lambda _: False
+    job["out_path"] = "/nix/store/" + "a" * 32 + "-result"
+    result = mod.retry_decision(job)
+    assert not result["retry_build"]
+    assert result["operator_action"]["proposal"] == {
+        "state": "outside_approved_disk", "minimum_ebs_gib": 221, "approved_max_ebs_gib": 220,
+    }
+
+
+@pytest.mark.parametrize("reason", [
+    "wrong_tag", "wrong_attachment", "retained_root", "optimizing", "failed", "budget", "deadline",
+])
+def test_resize_does_not_claim_unapproved_volume_or_window(orch, resize_case, reason):
+    mod, clients, _ddb, _table = orch
+    job, instance, volume, item = resize_case
+    ec2 = clients["ec2"]
+    if reason == "wrong_tag":
+        volume["Tags"][-1]["Value"] = "other"
+    elif reason == "wrong_attachment":
+        volume["Attachments"][0]["InstanceId"] = "i-other"
+    elif reason == "retained_root":
+        instance["BlockDeviceMappings"][0]["Ebs"]["DeleteOnTermination"] = False
+    elif reason in ("optimizing", "failed"):
+        ec2.describe_volumes_modifications.return_value = {"VolumesModifications": [
+            {"VolumeId": "vol-ab1", "ModificationState": reason},
+        ]}
+    elif reason == "budget":
+        job["budget_reserved_micros"] = 1
+    else:
+        job["build_deadline"] = 10_100
+    mod._grow_spot_disk(job, instance, 10_000)
+    assert "resize_intent" not in item
+    ec2.modify_volume.assert_not_called()
+
+
+def test_resize_iam_denial_and_failed_readback_never_resubmit(orch, resize_case):
+    mod, clients, _ddb, _table = orch
+    job, instance, _volume, _item = resize_case
+    ec2 = clients["ec2"]
+    ec2.modify_volume.side_effect = FakeClientError({"Error": {"Code": "UnauthorizedOperation"}})
+    mod._grow_spot_disk(job, instance, 10_000)
+    assert job["disk_growth"]["code"] == "UnauthorizedOperation"
+    ec2.describe_volumes_modifications.return_value = {"VolumesModifications": [
+        {"VolumeId": "vol-ab1", "ModificationState": "failed", "TargetSize": 220},
+    ]}
+    mod._grow_spot_disk(job, instance, 10_200)
+    assert job["disk_growth"]["state"] == "request_failed"
+    ec2.modify_volume.assert_called_once()
+
+
+def test_resize_cleanup_holds_budget_until_exact_volume_is_gone(orch, resize_case, monkeypatch):
+    mod, clients, ddb, _table = orch
+    job, instance, volume, item = resize_case
+    ec2 = clients["ec2"]
+    monkeypatch.setattr(mod.time, "sleep", mock.Mock())
+    monkeypatch.setattr(mod, "_instance_state", lambda _: "terminated")
+    job.update(budget_month="2026-12", build_state="failed", error={"kind": "cancelled"})
+    replay = job.copy()
+    mod._grow_spot_disk(job, instance, 10_000)
+    volume["Size"] = 220
+    # The tag lookup can miss a volume whose tags changed during termination.
+    ec2.describe_volumes.side_effect = lambda **kwargs: {"Volumes": [volume] if "VolumeIds" in kwargs else []}
+    with pytest.raises(mod.CleanupIncomplete, match="EBS volume deletion"):
+        mod.cleanup(replay.copy())
+    pending = mod.finalize(replay | {"cleanup_error": "volume still present"})
+    assert pending["budget_settlement_pending"]
+    assert "active_attempt" not in item
+    ddb.transact_write_items.assert_not_called()
+    retry = mod.prepare_attempt(pending | {"error": {"kind": "oom"}})
+    assert retry["skip_provision"] and retry["attempt_token"] == "attempt-1"
+
+    def gone(**kwargs):
+        if "VolumeIds" in kwargs:
+            raise FakeClientError({"Error": {"Code": "InvalidVolume.NotFound"}})
+        return {"Volumes": []}
+
+    ec2.describe_volumes.side_effect = gone
+    cleaned = mod.cleanup(pending)
+    assert cleaned["attempt_billing"] == {"attempt-1": {"seconds": 30, "volume_gib": 220}}
+    settled = mod.finalize(cleaned)
+    assert settled["budget_settlement_pending"] is False
+    assert "REMOVE #cleanup_pending" in ddb.update_item.call_args.kwargs["UpdateExpression"]
+    ddb.transact_write_items.assert_called_once()
+
+
+def test_cleanup_refuses_replacement_with_retained_root_even_without_resize(orch, monkeypatch):
+    mod, clients, _ddb, _table = orch
+    ec2 = clients["ec2"]
+    monkeypatch.setattr(mod.time, "sleep", mock.Mock())
+    job = _attempt(attempt_root_volume_id="vol-ab1")
+    ec2.describe_instances.return_value = {"Reservations": []}
+    ec2.describe_volumes.side_effect = lambda **kwargs: {
+        "Volumes": [{"VolumeId": "vol-ab1", "Size": 152}] if "VolumeIds" in kwargs else [],
+    }
+    with pytest.raises(mod.CleanupIncomplete, match="EBS volume deletion"):
+        mod.cleanup(job)
+
+
+def test_replacement_uses_launch_size_and_bills_both_attempts(orch, resize_case):
+    mod, clients, ddb, _table = orch
+    job, instance, _volume, _item = resize_case
+    ec2 = clients["ec2"]
+    mod._grow_spot_disk(job, instance, 10_000)
+    ec2.describe_volumes.return_value = {"Volumes": []}
+    ec2.describe_instances.return_value = {"Reservations": []}
+    recovered = mod.cleanup(job)
+    _mock_provision(orch)
+    replacement = mod.provision(mod.prepare_attempt(recovered))
+    assert replacement["state"] == "building"
+    assert replacement["volume_gib"] == 152
+    assert "attempt_volume_upper_gib" not in replacement
+    assert ec2.create_launch_template.call_args.kwargs["LaunchTemplateData"]["BlockDeviceMappings"][0][
+        "Ebs"]["VolumeSize"] == 152
+    replacement["adaptive_disk_max_gib"] = 0
+    mod._now = lambda: 10_120
+    cleaned = mod.cleanup(replacement)
+    mod.cleanup(cleaned)
+    assert cleaned["worker_seconds"] == 150
+    assert {row["volume_gib"] for row in cleaned["attempt_billing"].values()} == {152, 220}
+    cleaned["budget_month"] = "2026-12"
+    profile = mod.PROFILES[("x86_64-linux", "standard")]
+    expected = round(mod._spot_cost(30, 220, profile) + mod._spot_cost(120, 152, profile), 4)
+    assert mod.finalize(cleaned)["cost_usd"] == expected
+    transaction = ddb.transact_write_items.call_args.kwargs["TransactItems"]
+    assert transaction[0]["Update"]["ExpressionAttributeValues"][":spent"] == {"N": str(mod._micros(expected))}

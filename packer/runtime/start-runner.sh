@@ -45,7 +45,14 @@ if [[ "${run_mode}" == "build-job" ]]; then
   fi
   status_parameter="${job_parameter}/status"
   heartbeat_pid=
+  disk_monitor_pid=
   phase_file="/run/nix-aws-job-phase"
+  disk_sample_file="/run/nix-aws-job-disk"
+  disk_limit="$(jq -er '(.adaptive_disk_max_gib // 0) | select(type == "number" and . == floor and . >= 0 and . <= 1024)' <<<"${run_config}")"
+  if ((disk_limit > 0)); then
+    # shellcheck source=/dev/null
+    source /opt/nix-aws-build-infra/bin/grow-build-disk.sh
+  fi
   printf '%s\n' bootstrap >"${phase_file}"
   status_published=false
   # Invoked by the EXIT trap below.
@@ -62,11 +69,29 @@ if [[ "${run_mode}" == "build-job" ]]; then
     if [[ -n "${heartbeat_pid}" ]]; then
       kill "${heartbeat_pid}" 2>/dev/null || true
     fi
+    if [[ -n "${disk_monitor_pid}" ]]; then
+      kill "${disk_monitor_pid}" 2>/dev/null || true
+    fi
     log "job ${job_id} exited (code ${code}); shutting down"
     shutdown -h now
   }
   trap build_job_exit EXIT
   if [[ -n "${attempt_token}" ]]; then
+    if ((disk_limit > 0)); then
+      (
+        trap - EXIT
+        while true; do
+          if [[ "$(cat "${phase_file}")" != bootstrap ]]; then
+            if sample="$(build_disk_sample "${disk_limit}")"; then
+              printf '%s\n' "${sample}" >"${disk_sample_file}.tmp"
+              mv "${disk_sample_file}.tmp" "${disk_sample_file}"
+            fi
+          fi
+          sleep 10
+        done
+      ) &
+      disk_monitor_pid=$!
+    fi
     (
       trap - EXIT
       while true; do
@@ -75,11 +100,16 @@ if [[ "${run_mode}" == "build-job" ]]; then
         if [[ "${phase}" == nix_build ]]; then
           bytes="$(stat -Lc %s /run/nix-aws-job-build-log 2>/dev/null || printf 0)"
         fi
-        heartbeat="$(jq -cn --arg phase "${phase}" --argjson bytes "${bytes}" '{phase:$phase,log_bytes:$bytes}')"
+        disk=null
+        if ((disk_limit > 0)) && [[ -f "${disk_sample_file}" ]]; then
+          disk="$(cat "${disk_sample_file}")" || disk=null
+        fi
+        heartbeat="$(jq -cn --arg phase "${phase}" --argjson bytes "${bytes}" --argjson disk "${disk}" \
+          '{phase:$phase,log_bytes:$bytes} + (if $disk == null then {} else {disk:$disk} end)')"
         AWS_MAX_ATTEMPTS=2 timeout 15s aws ssm put-parameter --region "${aws_region}" \
           --name "${job_parameter}/heartbeat" --type String --value "${heartbeat}" --overwrite >/dev/null ||
           log "could not write worker heartbeat"
-        sleep 60
+        sleep "$((disk_limit > 0 ? 20 : 60))"
       done
     ) &
     heartbeat_pid=$!
@@ -347,6 +377,16 @@ if [[ "${run_mode}" == "build-job" ]]; then
         largest="$(jq -er .largest_nar_bytes <<<"${stats}")"
         available="$(available_disk_bytes "${job_dir}")"
         required=$((largest + 128 * 2 ** 20))
+        if ((available < required && disk_limit > 0)); then
+          # Keep the realized output rooted while the controller has a chance
+          # to react to the pressure sample and the kernel sees the resize.
+          wait_deadline=$(($(date +%s) + 180))
+          while ((available < required && $(date +%s) < wait_deadline && \
+          $(date +%s) + 120 < expires_at)); do
+            sleep 5
+            available="$(available_disk_bytes "${job_dir}")"
+          done
+        fi
         if ((available < required)); then
           kind=disk_space
           disk_failure="$(jq -cn --arg phase cache_publish --argjson free "$available" \

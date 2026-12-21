@@ -90,6 +90,8 @@ MEMORY_HEAVY_INSTANCE_TYPES = {
 }
 
 ec2 = boto3.client("ec2", region_name=REGION)
+# ModifyVolume has no client token. Let the durable intent control submission.
+ec2_resize = boto3.client("ec2", region_name=REGION, config=Config(retries={"total_max_attempts": 1}))
 ssm = boto3.client("ssm", region_name=REGION)
 sns = boto3.client("sns", region_name=REGION)
 lambda_client = boto3.client(
@@ -296,6 +298,31 @@ def _spot_overhead(volume, profile):
     return 0.10 + (volume - profile["volume_gb"]) * 0.10 / 730
 
 
+def _spot_cost(seconds, volume, profile):
+    return seconds / 3600 * (profile["spot_hourly_cap"] + _spot_overhead(volume, profile))
+
+
+def _attempt_billing_volume(job, profile):
+    return max(
+        job.get("volume_gib", profile["volume_gb"]),
+        job.get("attempt_volume_gib", 0),
+        job.get("attempt_volume_upper_gib", 0),
+    )
+
+
+def _attempt_cost(job, profile, now):
+    billing = job.get("attempt_billing", {})
+    cost = sum(
+        _spot_cost(attempt["seconds"], attempt["volume_gib"], profile) for attempt in billing.values()
+    )
+    if job.get("attempt_token") in billing or job.get("attempt_cleanup_confirmed"):
+        return cost
+    seconds = max(0, now - int(job["started_at"])) if job.get("started_at") else 0
+    if not billing:
+        seconds = max(seconds, int(job.get("worker_seconds", 0)))
+    return cost + _spot_cost(seconds, _attempt_billing_volume(job, profile), profile)
+
+
 def _disk_recovery_proposal(job, failure):
     """Quote a fresh, bounded attempt only when the failure measured a deficit."""
     sizing = job.get("spot_disk")
@@ -313,6 +340,8 @@ def _disk_recovery_proposal(job, failure):
     measured_result = (realized + gib - 1) // gib if type(realized) is int and 0 < realized < 2**63 else 0
     larger = sizing | {"result_gib": max(sizing["result_gib"], measured_result)}
     current, _ = _spot_disk(job, profile)
+    if job.get("attempt_fs_grown"):
+        current = max(current, job.get("attempt_volume_gib", 0))
     target = current + (needed - available + gib - 1) // gib
     largest_required = larger["workspace_gib"] + 2 * larger["result_gib"] + 16
     larger["workspace_gib"] += max(0, target - largest_required)
@@ -393,7 +422,7 @@ def reserve(job):
                 return job
     budget_volume = (job["spot_disk"]["max_ebs_gib"] if job.get("build_to_end") is True
                      and job.get("spot_disk") else volume)
-    projected = profile["ttl_hours"] * (profile["spot_hourly_cap"] + _spot_overhead(budget_volume, profile))
+    projected = _spot_cost(profile["ttl_hours"] * 3600, budget_volume, profile)
     now = _now()
     deadline = now + profile["ttl_hours"] * 3600
     month = _budget_month(now)
@@ -644,7 +673,7 @@ def _put_status(job_id, marker):
     )
 
 
-def _update_job(job, **fields):
+def _update_job(job, *, remove=(), **fields):
     names, values, updates = {}, {}, []
     for key, value in fields.items():
         names[f"#{key}"] = key
@@ -657,9 +686,11 @@ def _update_job(job, **fields):
         updates.append(f"#{key} = :{key}")
     names["#owner"] = "execution_id"
     values[":owner"] = {"S": job["execution_id"]}
+    names.update({f"#{key}": key for key in remove})
+    remove_clause = " REMOVE " + ", ".join(f"#{key}" for key in remove) if remove else ""
     ddb.update_item(
         TableName=JOBS_TABLE, Key={"job_id": {"S": job["job_id"]}},
-        UpdateExpression="SET " + ", ".join(updates),
+        UpdateExpression="SET " + ", ".join(updates) + remove_clause,
         ConditionExpression="#owner = :owner",
         ExpressionAttributeNames=names, ExpressionAttributeValues=values,
     )
@@ -689,6 +720,10 @@ def prepare_attempt(job):
     if _operator_cancelled(job):
         job["skip_provision"] = True
         return job
+    if job.get("cleanup_error"):
+        job["skip_provision"] = True
+        job["retry_skipped"] = "previous attempt cleanup is pending"
+        return job
     capacity_retry = job.get("state") == "waiting_for_capacity"
     minimum = job.get("retry_required_seconds", MIN_RETRY_SECONDS)
     if job["attempts"] and job["build_deadline"] - _now() < minimum:
@@ -697,6 +732,15 @@ def prepare_attempt(job):
         return job
     job["skip_provision"] = False
     if "retry_volume_gib" in job:
+        profile = PROFILES[(job["system"], job["profile"])]
+        now = _now()
+        cost = _attempt_cost(job, profile, now) + _spot_cost(
+            job["build_deadline"] - now, job["retry_volume_gib"], profile,
+        )
+        if _micros(cost) > job.get("budget_reserved_micros", 0):
+            job["skip_provision"] = True
+            job["retry_skipped"] = "the larger disk is outside the reserved budget after cleanup"
+            return job
         job["volume_gib"] = job.pop("retry_volume_gib")
         job["spot_disk"] = job.pop("retry_spot_disk")
     if capacity_retry:
@@ -709,6 +753,8 @@ def prepare_attempt(job):
     for field in (
         "instance_id", "fleet_id", "launch_template_id", "error", "build_state",
         "capacity_unavailable", "capacity_wait_seconds", "worker_activity",
+        "disk_growth", "adaptive_disk_max_gib", "attempt_volume_gib",
+        "attempt_volume_upper_gib", "attempt_root_volume_id", "attempt_fs_grown", "attempt_cleanup_confirmed",
     ):
         job.pop(field, None)
     return job
@@ -760,7 +806,7 @@ def provision(job):
     token = job["attempt_token"]
     max_jobs, cores = _parallelism(job, profile)
     # Protocol 4 checked cache metadata. It needs an independent verifier.
-    protocol = ["4", "5"] if CACHE_VERIFIER_ARN else ["5"]
+    protocol = ["4", "5", "6"] if CACHE_VERIFIER_ARN else ["5", "6"]
     ami_id = ssm.get_parameter(Name=f"/{PROJECT}/ami/{system}")["Parameter"]["Value"]
     compatible = ec2.describe_images(
         ImageIds=[ami_id], Owners=["self"],
@@ -781,6 +827,15 @@ def provision(job):
         run_config.update(commit=job["commit"], verification=job["verification"])
     if required_free_gib:
         run_config.update(required_free_gib=required_free_gib, result_gib=job["spot_disk"]["result_gib"])
+    job.pop("adaptive_disk_max_gib", None)
+    image_tags = {tag["Key"]: tag["Value"] for tag in compatible["Images"][0].get("Tags", [])}
+    if job.get("build_to_end") is True and required_free_gib and image_tags.get("BuildJobProtocol") == "6":
+        limit = job["spot_disk"]["max_ebs_gib"]
+        required = _spot_cost(profile["ttl_hours"] * 3600, limit, profile)
+        if volume < limit and _micros(required) <= job.get("budget_reserved_micros", 0):
+            job["adaptive_disk_max_gib"] = limit
+    if job.get("adaptive_disk_max_gib"):
+        run_config["adaptive_disk_max_gib"] = job["adaptive_disk_max_gib"]
     marker = {
         "state": "provisioning", "attempts": job["attempts"],
         "capacity_retries": job.get("capacity_retries", 0),
@@ -812,7 +867,7 @@ def provision(job):
     job.update(instance_id=instance_id, fleet_id=fleet_id, state="building")
     _update_job(
         job, state="building", instance_id=instance_id, fleet_id=fleet_id,
-        launch_template_id=launch_template_id, attempts=job["attempts"],
+        launch_template_id=launch_template_id, attempts=job["attempts"], active_attempt=token,
         capacity_retries=job.get("capacity_retries", 0), next_retry_at=0, error="null",
         max_jobs=run_config["max_jobs"], cores=run_config["cores"],
     )
@@ -924,12 +979,205 @@ def _observe_worker_activity(job, heartbeat, now):
         "phase": phase, "log_bytes": size, "last_activity_at": last_activity,
         "progress_unverified": now - last_activity >= QUIET_BUILD_SECONDS,
     }
+    disk = sample.get("disk")
+    if isinstance(disk, dict):
+        free, size = disk.get("free_bytes"), disk.get("size_bytes")
+        status = disk.get("status")
+        if (type(free) is int and type(size) is int and 0 <= free <= size < 2**50
+                and status in ("ready", "growing", "resize_failed", "unsupported")):
+            gib = 2**30
+            activity["disk"] = {"free_bytes": free // gib * gib, "size_bytes": size, "status": status}
     if activity != previous:
         job["worker_activity"] = activity
         _put_status(job["job_id"], {
             "state": "building", "attempts": job["attempts"], "instance_id": job["instance_id"],
             "build_deadline": job["build_deadline"], "worker_activity": activity,
+            **({"disk_growth": job["disk_growth"]} if "disk_growth" in job else {}),
         })
+    return True
+
+
+def _volume_tags(job):
+    return {
+        "ManagedBy": PROJECT, "Project": PROJECT, "SessionId": job["job_id"],
+        "BuildAttempt": job["attempt_token"],
+    }
+
+
+def _root_volume_id(instance, *, require_auto_delete=False):
+    root = instance.get("RootDeviceName")
+    mappings = [entry["Ebs"] for entry in instance.get("BlockDeviceMappings", [])
+                if root and entry.get("DeviceName") == root and "Ebs" in entry]
+    if len(mappings) == 1 and (not require_auto_delete or mappings[0].get("DeleteOnTermination") is True):
+        volume_id = mappings[0].get("VolumeId", "")
+        if re.fullmatch(r"vol-[0-9a-f]+", volume_id):
+            return volume_id
+    return None
+
+
+def _describe_volume(volume_id):
+    response = _ignore_not_found(
+        lambda: ec2.describe_volumes(VolumeIds=[volume_id]), "InvalidVolume.NotFound",
+    )
+    volumes = response["Volumes"] if response else []
+    if len(volumes) == 1 and volumes[0]["VolumeId"] == volume_id:
+        return volumes[0]
+    if volumes or (response and response.get("NextToken")):
+        raise CleanupIncomplete("EC2 did not return the exact requested EBS volume")
+    return None
+
+
+def _resize_intent(job):
+    if not job.get("adaptive_disk_max_gib"):
+        return None
+    item = table.get_item(Key={"job_id": job["job_id"]}, ConsistentRead=True).get("Item", {})
+    if item.get("execution_id") == job["execution_id"] and item.get("resize_attempt") == job["attempt_token"]:
+        intent = json.loads(item["resize_intent"])
+        job["attempt_volume_upper_gib"] = max(intent["target_gib"], job.get("attempt_volume_upper_gib", 0))
+        return intent
+    return None
+
+
+def _claim_resize(job, intent):
+    """Only the live attempt may claim a resize, and only its first claim may submit."""
+    try:
+        ddb.update_item(
+            TableName=JOBS_TABLE, Key={"job_id": {"S": job["job_id"]}},
+            UpdateExpression="SET resize_intent = :intent, resize_attempt = :attempt",
+            ConditionExpression=(
+                "execution_id = :owner AND active_attempt = :attempt AND "
+                "(attribute_not_exists(resize_attempt) OR resize_attempt <> :attempt)"
+            ),
+            ExpressionAttributeValues={
+                ":owner": {"S": job["execution_id"]}, ":attempt": {"S": job["attempt_token"]},
+                ":intent": {"S": json.dumps(intent)},
+            },
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+        return False
+    job["attempt_volume_upper_gib"] = intent["target_gib"]
+    return True
+
+
+def _grow_spot_disk(job, instance, now):
+    limit = job.get("adaptive_disk_max_gib", 0)
+    if not limit:
+        return
+    gib = 2**30
+    activity = job.get("worker_activity", {})
+    disk = activity.get("disk", {})
+
+    def report(state, **details):
+        decision = {"state": state, "max_gib": limit, **details}
+        if decision != job.get("disk_growth"):
+            job["disk_growth"] = decision
+            _put_status(job["job_id"], {
+                "state": "building", "attempts": job["attempts"], "instance_id": job["instance_id"],
+                "build_deadline": job["build_deadline"], "worker_activity": activity,
+                "disk_growth": decision,
+            })
+
+    intent = _resize_intent(job)
+    status = disk.get("status")
+    if not intent:
+        if status in ("resize_failed", "unsupported"):
+            report(status)
+            return
+        if status != "ready" or activity.get("phase") == "bootstrap":
+            return
+        if disk["free_bytes"] >= max(12 * gib, disk["size_bytes"] // 5):
+            return
+        if now + 120 >= job["build_deadline"]:
+            report("outside_window")
+            return
+        profile = PROFILES[(job["system"], job["profile"])]
+        required = _spot_cost(profile["ttl_hours"] * 3600, limit, profile)
+        if _micros(required) > job.get("budget_reserved_micros", 0):
+            report("outside_reserved_budget")
+            return
+
+    volume_id = _root_volume_id(instance, require_auto_delete=True)
+    if not volume_id or (intent and intent["volume_id"] != volume_id):
+        report("unverified_volume")
+        return
+    try:
+        volume = _describe_volume(volume_id)
+        if volume is None:
+            report("unverified_volume")
+            return
+        tags = {tag["Key"]: tag["Value"] for tag in volume.get("Tags", [])}
+        attachments = volume.get("Attachments", [])
+        if (not _volume_tags(job).items() <= tags.items() or volume.get("VolumeType") != "gp3"
+                or len(attachments) != 1
+                or attachments[0].get("InstanceId") != job["instance_id"]
+                or attachments[0].get("Device") != instance["RootDeviceName"]
+                or attachments[0].get("State") != "attached"):
+            report("unverified_volume")
+            return
+        current = volume["Size"]
+        job["attempt_volume_gib"] = max(current, job.get("attempt_volume_gib", 0))
+        if current > limit:
+            report("outside_approved_disk", volume_gib=current)
+            return
+        if intent and current >= intent["target_gib"] and status == "ready" and (
+            disk["size_bytes"] > intent["previous_fs_bytes"]
+        ):
+            job["attempt_fs_grown"] = True
+            report("applied", volume_gib=current)
+            return
+        modifications = ec2.describe_volumes_modifications(VolumeIds=[volume_id])["VolumesModifications"]
+        change = next((entry for entry in modifications if entry["VolumeId"] == volume_id), {})
+        modification = change.get("ModificationState")
+        if intent:
+            details = {"target_gib": intent["target_gib"], "volume_gib": current,
+                       "requested_at": intent["requested_at"]}
+            if change.get("TargetSize") == intent["target_gib"]:
+                details["modification"] = modification
+            if status in ("resize_failed", "unsupported"):
+                report(status, **details)
+            elif details.get("modification") == "failed":
+                report("request_failed", **details)
+            elif not details.get("modification") and job.get("disk_growth", {}).get("state") == "request_error":
+                return
+            elif now - intent["requested_at"] >= 180:
+                report("resize_unconfirmed", **details)
+            else:
+                report("requested", **details)
+            return
+        if modification in ("modifying", "optimizing", "failed"):
+            report("existing_modification", modification=modification, volume_gib=current)
+            return
+    except (ClientError, BotoCoreError) as exc:
+        report("readback_error", code=exc.response["Error"]["Code"] if isinstance(exc, ClientError)
+               else type(exc).__name__)
+        return
+
+    if current >= limit:
+        report("ceiling_reached", volume_gib=current)
+        return
+    # A single bounded increase per attempt avoids submitting again after an
+    # ambiguous response. Polls reconcile the same intent until cleanup.
+    intent = {"volume_id": volume_id, "target_gib": limit,
+              "previous_fs_bytes": disk["size_bytes"], "requested_at": now}
+    try:
+        if not _claim_resize(job, intent):
+            return
+    except BotoCoreError:
+        # A committed claim may become visible on the next poll. Only a
+        # confirmed successful claim is allowed to send the EC2 operation.
+        report("intent_unconfirmed", target_gib=limit)
+        return
+    try:
+        ec2_resize.modify_volume(VolumeId=volume_id, Size=limit)
+    except ClientError as exc:
+        report("request_error", target_gib=limit, code=exc.response["Error"]["Code"])
+        return
+    except BotoCoreError:
+        report("request_unconfirmed", target_gib=limit)
+        return
+    report("requested", target_gib=limit, requested_at=now)
 
 
 def check_status(job):
@@ -940,6 +1188,9 @@ def check_status(job):
 
     now = _now()
     instance_state, instance = _describe_instance(job["instance_id"])
+    volume_id = _root_volume_id(instance)
+    if volume_id:
+        job["attempt_root_volume_id"] = volume_id
     if instance_state in STOPPED_STATES | {"shutting-down"}:
         # The worker may have written its marker and shut down between reads.
         if _read_attempt_result(job):
@@ -955,7 +1206,9 @@ def check_status(job):
         stale = now - heartbeat["LastModifiedDate"].timestamp() >= HEARTBEAT_TIMEOUT_SECONDS
         if stale:
             return _failed(job, "heartbeat_lost", "worker heartbeat expired")
-        _observe_worker_activity(job, heartbeat, now)
+        observed = _observe_worker_activity(job, heartbeat, now)
+        if observed and instance_state == "running":
+            _grow_spot_disk(job, instance, now)
     elif now - job["started_at"] >= STARTUP_GRACE_SECONDS:
         return _failed(job, "heartbeat_lost", "worker did not send its initial heartbeat")
     job["build_state"] = "building"
@@ -985,6 +1238,19 @@ def retry_decision(job):
     if cached == "hit":
         return job
     if disk_failure:
+        intent = _resize_intent(job)
+        if intent and not job.get("attempt_fs_grown"):
+            heartbeat = _get_parameter(job, f"{job['attempt_token']}/heartbeat")
+            try:
+                sample = json.loads(heartbeat["Value"]) if heartbeat else {}
+                disk = sample["disk"]
+                fs_size = disk["size_bytes"]
+                if disk["status"] == "ready" and type(fs_size) is int and (
+                    intent["previous_fs_bytes"] < fs_size <= intent["target_gib"] * 2**30
+                ):
+                    job.update(attempt_fs_grown=True, attempt_volume_gib=intent["target_gib"])
+            except (TypeError, ValueError, KeyError):
+                pass
         job["operator_action"] = {
             "reason": "disk_capacity",
             "next": "review_disk_envelope",
@@ -1050,11 +1316,7 @@ def _authorize_disk_recovery(job, proposal, now):
         job["retry_skipped"] = "insufficient time for a measured disk retry in the approved window"
         return
     profile = PROFILES[(job["system"], job["profile"])]
-    hourly = profile["spot_hourly_cap"] + _spot_overhead(proposal["ebs_gib"], profile)
-    elapsed_budget = max(0, now - (job["build_deadline"] - profile["ttl_hours"] * 3600))
-    prior_volume, _ = _spot_disk(job, profile)
-    prior_hourly = profile["spot_hourly_cap"] + _spot_overhead(prior_volume, profile)
-    cost = (elapsed_budget * prior_hourly + remaining * hourly) / 3600
+    cost = _attempt_cost(job, profile, now) + _spot_cost(remaining, proposal["ebs_gib"], profile)
     if _micros(cost) > job.get("budget_reserved_micros", 0):
         job["retry_skipped"] = "the larger disk is outside the reserved budget for this window"
         return
@@ -1110,23 +1372,25 @@ def finalize(job):
         job["error"] = {"kind": "cache", "message": "result is not verified in the project cache"}
     now = _now()
     profile = PROFILES[(job["system"], job["profile"])]
-    # Include elapsed time even if cleanup failed before worker_seconds was written.
-    elapsed = int(job.get("worker_seconds", 0))
-    if job.get("started_at") and not job.get("budget_released_micros"):
-        elapsed = max(elapsed, max(0, now - int(job["started_at"])))
-    cost = round(elapsed / 3600 * (profile["spot_hourly_cap"] + _spot_overhead(
-        job.get("volume_gib", profile["volume_gb"]), profile,
-    )), 4)
+    if job.get("cleanup_error") and job.get("adaptive_disk_max_gib"):
+        # Settlement remains blocked. Estimate at the admitted ceiling even
+        # when the read failure causing pending cleanup also affects DynamoDB.
+        job["attempt_volume_upper_gib"] = job["adaptive_disk_max_gib"]
+    cost = round(_attempt_cost(job, profile, now), 4)
+    job["budget_settlement_pending"] = False
     if job.get("budget_month") and int(job.get("budget_reserved_micros", 0)):
-        if not _budget_already_settled(job):
+        if _budget_already_settled(job):
+            cost = job["budget_settled_cost_micros"] / 1_000_000
+        elif job.get("cleanup_error"):
+            job["budget_settlement_pending"] = True
+        else:
             try:
                 _release_budget(job, cost)
             except ClientError as exc:
                 if (exc.response["Error"]["Code"] != "TransactionCanceledException"
                         or not _budget_already_settled(job)):
                     raise
-        cost = job["budget_settled_cost_micros"] / 1_000_000
-        job["budget_settlement_pending"] = False
+            cost = job["budget_settled_cost_micros"] / 1_000_000
     job["cost_usd"] = cost
     error = job.get("error")
     if isinstance(error, dict) and "Error" in error:
@@ -1144,20 +1408,24 @@ def finalize(job):
     if "cleanup_error" in job:
         job["cleanup_error"] = str(job["cleanup_error"])[:350]
         fields["cleanup_pending"] = job["cleanup_error"]
+    if job.get("attempt_billing"):
+        fields["attempt_billing"] = json.dumps(job["attempt_billing"])
     marker = {
         "state": job["state"], "result_path": job.get("result_path", ""),
         "error": error, "attempts": job["attempts"], "exit_code": 0 if completed else 1,
         "capacity_retries": job.get("capacity_retries", 0), "cache_verified": cache_verified,
+        "budget_settlement_pending": job["budget_settlement_pending"],
     }
     for field in ("attempt_failure", "retry_skipped", "retry_required_seconds", "cleanup_error", "worker_activity",
-                  "operator_action"):
+                  "operator_action", "disk_growth"):
         if field in job:
             marker[field] = job[field]
-    for field in ("attempt_metrics", "attempt_diagnostics"):
+    for field in ("attempt_metrics", "attempt_diagnostics", "attempt_billing"):
         if job.get(field):
             marker[field] = job[field]
     _put_status(job["job_id"], marker)
-    _update_job(job, **fields)
+    remove = ("cleanup_pending",) if job.get("attempt_cleanup_confirmed") else ()
+    _update_job(job, remove=remove, **fields)
     if (error or {}).get("kind") == "cancelled" and not job.get("cleanup_error"):
         _ignore_not_found(lambda: ssm.delete_parameter(Name=_parameter(job, _cancel_name(job))),
                           "ParameterNotFound")
@@ -1208,6 +1476,38 @@ def _attempt_resources(job):
     return templates, fleets, instances
 
 
+def _close_resize_claims(job):
+    if not job.get("adaptive_disk_max_gib"):
+        return
+    try:
+        ddb.update_item(
+            TableName=JOBS_TABLE, Key={"job_id": {"S": job["job_id"]}},
+            UpdateExpression="REMOVE active_attempt",
+            ConditionExpression="execution_id = :owner AND active_attempt = :attempt",
+            ExpressionAttributeValues={
+                ":owner": {"S": job["execution_id"]}, ":attempt": {"S": job["attempt_token"]},
+            },
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+
+
+def _attempt_volumes_remaining(job, root_ids):
+    response = ec2.describe_volumes(
+        Filters=[{"Name": f"tag:{key}", "Values": [value]} for key, value in _volume_tags(job).items()],
+    )
+    volumes = response["Volumes"]
+    for volume_id in sorted(root_ids):
+        # A known root must be absent by ID even if its tags changed.
+        exact = _describe_volume(volume_id)
+        if exact:
+            volumes = [*volumes, exact]
+    if volumes:
+        job["attempt_volume_gib"] = max(job.get("attempt_volume_gib", 0), *(v["Size"] for v in volumes))
+    return bool(volumes or response.get("NextToken"))
+
+
 def cleanup(job):
     if not job.get("attempt_token"):
         return job
@@ -1218,6 +1518,7 @@ def cleanup(job):
             lambda instance=instance: ec2.terminate_instances(InstanceIds=[instance]),
             "InvalidInstanceID.NotFound",
         )
+    _close_resize_claims(job)
     for fleet in fleets:
         _delete_fleet(fleet)
     for template in templates:
@@ -1225,19 +1526,38 @@ def cleanup(job):
             lambda template=template: ec2.delete_launch_template(LaunchTemplateId=template),
             "InvalidLaunchTemplateId.NotFound",
         )
+    intent = _resize_intent(job)
+    root_ids = {volume_id for volume_id in (
+        job.get("attempt_root_volume_id"), intent["volume_id"] if intent else None,
+    ) if volume_id}
     for _ in range(10):
-        if all(_instance_state(instance) in STOPPED_STATES for instance in instances):
+        if (all(_instance_state(instance) in STOPPED_STATES for instance in instances)
+                and not _attempt_volumes_remaining(job, root_ids)):
             break
         time.sleep(5)
     else:
-        raise CleanupIncomplete("EC2 termination could not be confirmed")
+        raise CleanupIncomplete("EC2 instance termination and EBS volume deletion could not be confirmed")
     for field in ("config", "heartbeat", "status"):
         name = _parameter(job, f"{job['attempt_token']}/{field}")
         _ignore_not_found(
             lambda name=name: ssm.delete_parameter(Name=name), "ParameterNotFound",
         )
-    if instances and job.get("started_at"):
-        job["worker_seconds"] = int(job.get("worker_seconds", 0)) + max(0, _now() - int(job["started_at"]))
+    billing = job.setdefault("attempt_billing", {})
+    profile = PROFILES[(job["system"], job["profile"])]
+    if not billing and job.get("worker_seconds"):
+        billing["legacy"] = {
+            "seconds": int(job["worker_seconds"]),
+            "volume_gib": job.get("volume_gib", profile["volume_gb"]),
+        }
+    if (instances or root_ids or job.get("attempt_volume_gib")) and job.get("started_at"):
+        billing.setdefault(job["attempt_token"], {
+            "seconds": max(0, _now() - int(job["started_at"])),
+            "volume_gib": _attempt_billing_volume(job, profile),
+        })
+    if billing:
+        job["worker_seconds"] = sum(attempt["seconds"] for attempt in billing.values())
+    job["attempt_cleanup_confirmed"] = True
+    job.pop("cleanup_error", None)
     return job
 
 

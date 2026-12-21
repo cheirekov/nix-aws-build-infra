@@ -125,9 +125,29 @@ data "aws_iam_policy_document" "orchestrator" {
       "ec2:DescribeInstances",
       "ec2:DescribeLaunchTemplates",
       "ec2:DescribeSpotInstanceRequests",
+      "ec2:DescribeVolumes",
+      "ec2:DescribeVolumesModifications",
       "ec2:RunInstances",
     ]
     resources = ["*"]
+  }
+
+  statement {
+    sid       = "GrowOnlyManagedBuildVolumes"
+    actions   = ["ec2:ModifyVolume"]
+    resources = ["arn:${data.aws_partition.current.partition}:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:volume/*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:ResourceTag/ManagedBy"
+      values   = [var.project_name]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:ResourceTag/Project"
+      values   = [var.project_name]
+    }
   }
 
   statement {

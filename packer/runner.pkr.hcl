@@ -77,7 +77,7 @@ source "amazon-ebs" "runner_x86_64" {
     Project          = var.project_name
     Purpose          = "github-actions-runner"
     Architecture     = "x86_64-linux"
-    BuildJobProtocol = "5"
+    BuildJobProtocol = "6"
   }
 }
 
@@ -117,7 +117,7 @@ source "amazon-ebs" "runner_aarch64" {
     Project          = var.project_name
     Purpose          = "github-actions-runner"
     Architecture     = "aarch64-linux"
-    BuildJobProtocol = "5"
+    BuildJobProtocol = "6"
   }
 }
 
