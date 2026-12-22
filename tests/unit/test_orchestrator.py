@@ -1544,3 +1544,28 @@ def test_replacement_uses_launch_size_and_bills_both_attempts(orch, resize_case)
     assert mod.finalize(cleaned)["cost_usd"] == expected
     transaction = ddb.transact_write_items.call_args.kwargs["TransactItems"]
     assert transaction[0]["Update"]["ExpressionAttributeValues"][":spent"] == {"N": str(mod._micros(expected))}
+
+
+@pytest.mark.parametrize(("instance", "expected"), [
+    ({"State": {"Name": "shutting-down"}, "StateReason": {"Code": "Server.SpotInstanceTermination"}},
+     "spot_interruption"),
+    ({"State": {"Name": "running"}, "SpotInstanceRequestId": "sir-1"}, "spot_interruption"),
+    ({"State": {"Name": "running"}}, "infra"),
+])
+def test_generic_worker_exit_during_spot_reclaim_stays_retryable(orch, instance, expected):
+    mod, clients, _ddb, _table = orch
+    marker = {"state": "failed", "error": {"kind": "infra", "message": "worker exited during nix_build"}}
+    clients["ssm"].get_parameter.side_effect = None
+    clients["ssm"].get_parameter.return_value = {"Parameter": {"Value": json.dumps(marker)}}
+    clients["ec2"].describe_instances.return_value = {
+        "Reservations": [{"Instances": [instance | {"InstanceId": "i-1"}]}],
+    }
+    clients["ec2"].describe_spot_instance_requests.return_value = {"SpotInstanceRequests": [{
+        "InstanceId": "i-1", "Status": {"Code": "instance-terminated-no-capacity"},
+    }]}
+    job = _job(attempts=1, attempt_token="token", instance_id="i-1", started_at=10_000)
+    assert mod._read_attempt_result(job)
+    assert job["build_state"] == "failed"
+    assert job["error"]["kind"] == expected
+    if expected == "infra":
+        assert job["error"] == marker["error"]

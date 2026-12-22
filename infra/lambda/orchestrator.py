@@ -956,7 +956,18 @@ def _read_attempt_result(job):
         job["result_cache_verified"] = False
     if "metrics" in marker:
         job.setdefault("attempt_metrics", {})[str(job["attempts"])] = marker["metrics"]
+    if marker["state"] == "failed" and (marker.get("error") or {}).get("kind") == "infra":
+        _reclassify_interrupted_exit(job)
     return True
+
+
+def _reclassify_interrupted_exit(job):
+    """A reclaimed Spot worker reports a generic failure while it shuts down."""
+    reported = job["error"]
+    state, instance = _describe_instance(job["instance_id"])
+    _record_worker_exit(job, state, instance)
+    if job["error"]["kind"] != "spot_interruption":
+        job["error"] = reported
 
 
 def _observe_worker_activity(job, heartbeat, now):

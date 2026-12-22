@@ -62,7 +62,9 @@ if [[ "${run_mode}" == "build-job" ]]; then
     local code=$?
     if [[ "${status_published}" != true ]]; then
       # Use a short write here so a broken SSM connection cannot prevent termination.
-      local fallback='{"state":"failed","error":{"kind":"infra","message":"worker bootstrap failed"}}'
+      local fallback
+      fallback="$(jq -cn --arg phase "$(cat "${phase_file}" 2>/dev/null || printf bootstrap)" \
+        '{state:"failed",error:{kind:"infra",message:("worker exited during " + $phase)}}')"
       timeout 15s aws ssm put-parameter --region "${aws_region}" --name "${status_parameter}" \
         --type String --value "${marker:-${fallback}}" \
         --overwrite >/dev/null || true
