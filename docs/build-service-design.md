@@ -352,7 +352,7 @@ recover expired orchestrated EC2 resources if orchestration stops unexpectedly.
 
 The 4-hour standard and 10-hour large deadlines cover the entire execution
 window. A retry requires at least nine minutes remaining, including after
-cleanup. The profiles cap the Spot fleet bid at USD 0.35 and USD 0.70 per hour,
+cleanup. The profiles cap the Spot fleet bid at USD 0.45 and USD 0.70 per hour,
 respectively. Admission uses that cap plus an estimated USD 0.10 per hour
 for EBS and IPv4. `plan` reports these values under `orchestrated_job`.
 The monthly guard compares estimated reservations and costs. AWS bills storage,

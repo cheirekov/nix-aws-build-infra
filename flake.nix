@@ -40,12 +40,7 @@
           diskSize = "auto";
           inherit additionalSpace;
         };
-    in {
-      lib = {
-        deployments = deploymentReferences;
-      };
-
-      nixosConfigurations.acceptance = nixpkgs.lib.nixosSystem {
+      acceptance = nixpkgs.lib.nixosSystem {
         system = "x86_64-linux";
         modules = [
           ({ pkgs, ... }: {
@@ -66,6 +61,18 @@
           })
         ];
       };
+    in {
+      lib = {
+        deployments = deploymentReferences;
+      };
+
+      # The EC2 worker, installed over the official NixOS image by Packer.
+      nixosModules.spot-worker = ./packer/nixos/worker.nix;
+      nixosConfigurations = nixpkgs.lib.genAttrs [ "spot-worker-x86_64-linux" "spot-worker-aarch64-linux" ] (name:
+        nixpkgs.lib.nixosSystem {
+          system = nixpkgs.lib.removePrefix "spot-worker-" name;
+          modules = [ ./packer/nixos/worker.nix { ec2.efi = true; } ];
+        }) // { inherit acceptance; };
 
       packages = forAllSystems (system:
         let
@@ -138,6 +145,7 @@
           '';
           worker-compiler-cache-image = workerImage pkgs [ ./tests/worker-vm/compiler-cache.nix ];
           worker-compiler-cache-fixture = pkgs.callPackage ./tests/fixture/compiler-cache.nix { };
+          spot-worker-test = import ./tests/worker-vm/spot-worker.nix { inherit pkgs; };
           worker-recovery-acceptance = pkgs.callPackage ./tests/fixture/recovery.nix { };
           worker-disk-growth-acceptance = pkgs.callPackage ./tests/fixture/disk-growth.nix { };
           worker-publisher-image = import ./infra/publisher-image.nix { inherit pkgs; };

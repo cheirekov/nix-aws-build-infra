@@ -138,7 +138,10 @@ command -v packer >/dev/null || {
 
 pushd "${repo_root}/packer" >/dev/null
 packer init .
+# The ARM image is built on the official NixOS image from this exact commit.
 packer build \
+  -only='x86_64-linux.*,nixos.amazon-ebs.aarch64-linux' \
+  -var "flake=github:$(jq -er '.github_owner + "/" + .infra_repository_name' "${tfvars_file}")/$(git -C "${repo_root}" rev-parse HEAD)" \
   -var "aws_region=${aws_region}" \
   -var "project_name=${project_name}" \
   .

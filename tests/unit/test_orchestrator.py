@@ -298,7 +298,7 @@ def test_spot_disk_is_bounded_before_cost_reservation_and_provision(orch, monkey
     job = mod.reserve(_job() | {"spot_disk": disk | {"max_ebs_gib": 250}})
     assert job["volume_gib"] == 244
     item = ddb.transact_write_items.call_args.kwargs["TransactItems"][0]["Put"]["Item"]
-    assert float(item["cost_usd"]["N"]) > 4 * (0.35 + 0.10)
+    assert float(item["cost_usd"]["N"]) > 4 * (0.45 + 0.10)
     _mock_provision(orch)
     clients["ec2"].create_fleet.return_value = {
         "FleetId": "fleet-1", "Instances": [{"InstanceIds": ["i-1"]}],
@@ -516,7 +516,7 @@ def test_provision_launches_worker(orch):
     assert result["state"] == "building"
     fleet = clients["ec2"].create_fleet.call_args.kwargs
     assert fleet["Type"] == "instant"
-    assert fleet["SpotOptions"]["MaxTotalPrice"] == "0.35"
+    assert fleet["SpotOptions"]["MaxTotalPrice"] == "0.45"
     config = _worker_config(clients["ssm"])
     assert (config["max_jobs"], config["cores"]) == (2, 4)
     assert config["cache_policy"]["substituters"] == ["https://cache.example.test"]
@@ -1054,7 +1054,7 @@ def test_retry_keeps_deadline_price_and_reduces_parallelism(orch, system, kind):
     assert config["attempt_token"] != "attempt-1"
     assert config["expires_at"] == 20_000
     assert (config["max_jobs"], config["cores"]) == (1, 2)
-    assert clients["ec2"].create_fleet.call_args.kwargs["SpotOptions"]["MaxTotalPrice"] == "0.35"
+    assert clients["ec2"].create_fleet.call_args.kwargs["SpotOptions"]["MaxTotalPrice"] == "0.45"
 
     retry.update(build_state="failed", error={"kind": kind, "message": "second"})
     assert not mod.retry_decision(retry)["retry_build"]
@@ -1383,8 +1383,8 @@ def test_watchdog_uses_deadline_only_for_orchestrated_resources(orch, monkeypatc
 
 
 @pytest.mark.parametrize(("system", "expected_types"), [
-    ("x86_64-linux", {"m7i.8xlarge", "m6i.8xlarge", "r6i.4xlarge", "r7i.4xlarge"}),
-    ("aarch64-linux", {"m7g.8xlarge", "m6g.8xlarge"}),
+    ("x86_64-linux", {"r8a.4xlarge", "m7i.8xlarge", "r7i.4xlarge", "m8i.8xlarge"}),
+    ("aarch64-linux", {"r8g.4xlarge", "m8g.8xlarge", "m7g.8xlarge"}),
 ])
 def test_memory_heavy_has_explicit_retry_and_more_ram(orch, system, expected_types):
     from nix_aws.cli import MEMORY_HEAVY_INSTANCE_TYPES
@@ -1415,7 +1415,7 @@ def test_large_throughput_keeps_original_x86_pool(orch):
     fleet = clients["ec2"].create_fleet.call_args.kwargs
     assert {
         item["InstanceType"] for item in fleet["LaunchTemplateConfigs"][0]["Overrides"]
-    } == {"c7i.8xlarge", "m7i.8xlarge", "c6i.8xlarge", "m6i.8xlarge"}
+    } == {"c8i.8xlarge", "c6a.8xlarge", "c7i.8xlarge", "m7i.8xlarge"}
 
 
 @pytest.mark.parametrize("verifier,protocol,accepted", [

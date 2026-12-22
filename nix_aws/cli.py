@@ -61,13 +61,13 @@ class BuildProfile:
     instance_types: tuple[str, ...]
     max_jobs: int = 2
     cores: int = 4
-    job_spot_hourly_cap: float = 0.35
+    job_spot_hourly_cap: float = 0.45
 
 
 # Keep these in sync with the orchestrator's memory-heavy Spot pools.
 MEMORY_HEAVY_INSTANCE_TYPES = {
-    "x86_64-linux": ("m7i.8xlarge", "m6i.8xlarge", "r6i.4xlarge", "r7i.4xlarge"),
-    "aarch64-linux": ("m7g.8xlarge", "m6g.8xlarge"),
+    "x86_64-linux": ("r8a.4xlarge", "m7i.8xlarge", "r7i.4xlarge", "m8i.8xlarge"),
+    "aarch64-linux": ("r8g.4xlarge", "m8g.8xlarge", "m7g.8xlarge"),
 }
 
 
@@ -80,7 +80,7 @@ PROFILES: dict[tuple[str, str], BuildProfile] = {
         3000,
         125,
         4,
-        ("c7i.4xlarge", "m7i.4xlarge", "c6i.4xlarge", "m6i.4xlarge"),
+        ("c7i.4xlarge", "c6a.4xlarge", "c8a.4xlarge", "m7i.4xlarge"),
     ),
     ("x86_64-linux", "large"): BuildProfile(
         "large",
@@ -90,7 +90,7 @@ PROFILES: dict[tuple[str, str], BuildProfile] = {
         6000,
         250,
         10,
-        ("c7i.8xlarge", "m7i.8xlarge", "c6i.8xlarge", "m6i.8xlarge"),
+        ("c8i.8xlarge", "c6a.8xlarge", "c7i.8xlarge", "m7i.8xlarge"),
         max_jobs=4,
         job_spot_hourly_cap=0.70,
     ),
@@ -102,7 +102,7 @@ PROFILES: dict[tuple[str, str], BuildProfile] = {
         3000,
         125,
         4,
-        ("c7g.4xlarge", "m7g.4xlarge", "c6g.4xlarge", "m6g.4xlarge"),
+        ("c8g.4xlarge", "c7g.4xlarge", "m8g.4xlarge", "m7g.4xlarge"),
     ),
     ("aarch64-linux", "large"): BuildProfile(
         "large",
@@ -112,7 +112,7 @@ PROFILES: dict[tuple[str, str], BuildProfile] = {
         6000,
         250,
         10,
-        ("c7g.8xlarge", "m7g.8xlarge", "c6g.8xlarge", "m6g.8xlarge"),
+        ("c8g.8xlarge", "c7g.8xlarge", "m8g.8xlarge", "m7g.8xlarge"),
         max_jobs=4,
         job_spot_hourly_cap=0.70,
     ),
@@ -1164,7 +1164,7 @@ class App:
                     "set -euo pipefail",
                     f"printf '%s\\n' {shlex.quote(self.region)} > /etc/nix-aws-runner/aws-region",
                     f"printf '%s\\n' {shlex.quote(parameter_name)} > /etc/nix-aws-runner/run-parameter",
-                    "systemctl enable --now nix-aws-runner.service",
+                    "systemctl start nix-aws-runner.service",
                 ]
             )
             launch_data = {
@@ -1956,7 +1956,7 @@ class App:
                 "set -euo pipefail",
                 f"printf '%s\\n' {shlex.quote(self.region)} > /etc/nix-aws-runner/aws-region",
                 f"printf '%s\\n' {shlex.quote(parameter_name)} > /etc/nix-aws-runner/run-parameter",
-                "systemctl enable --now nix-aws-runner.service",
+                "systemctl start nix-aws-runner.service",
             ]
         )
         launch_data = {

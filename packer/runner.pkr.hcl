@@ -17,6 +17,17 @@ variable "project_name" {
   default = "nix-aws-build-infra"
 }
 
+variable "nixos_release" {
+  type    = string
+  default = "26.11"
+}
+
+variable "flake" {
+  description = "Exact public revision that defines the NixOS worker, such as github:OWNER/REPO/COMMIT."
+  type        = string
+  default     = ""
+}
+
 variable "nix_version" {
   type    = string
   default = "2.31.4"
@@ -81,43 +92,30 @@ source "amazon-ebs" "runner_x86_64" {
   }
 }
 
-source "amazon-ebs" "runner_aarch64" {
-  region        = var.aws_region
-  instance_type = "t4g.large"
-  ssh_username  = "ubuntu"
+# Official NixOS images: https://nixos.org/download/#nixos-amazon
+source "amazon-ebs" "nixos" {
+  region       = var.aws_region
+  ssh_username = "root"
 
   temporary_security_group_source_public_ip = true
   ssh_clear_authorized_keys                 = true
 
-  source_ami_filter {
-    filters = {
-      architecture        = "arm64"
-      name                = "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-arm64-server-*"
-      root-device-type    = "ebs"
-      virtualization-type = "hvm"
-    }
-    most_recent = true
-    owners      = ["099720109477"]
-  }
-
-  ami_name        = "${var.project_name}-aarch64-${local.build_timestamp}"
-  ami_description = "Ephemeral aarch64 GitHub and remote Nix builder"
+  ami_description = "Ephemeral NixOS builder"
   encrypt_boot    = true
 
   launch_block_device_mappings {
-    device_name           = "/dev/sda1"
+    device_name           = "/dev/xvda"
     volume_type           = "gp3"
     volume_size           = 30
     delete_on_termination = true
     encrypted             = true
   }
+}
 
-  tags = {
-    ManagedBy        = var.project_name
-    Project          = var.project_name
-    Purpose          = "github-actions-runner"
-    Architecture     = "aarch64-linux"
-    BuildJobProtocol = "6"
+locals {
+  nixos = {
+    x86_64-linux  = { arch = "x86_64", instance_type = "t3.large" }
+    aarch64-linux = { arch = "arm64", instance_type = "t4g.large" }
   }
 }
 
@@ -154,28 +152,51 @@ build {
 }
 
 build {
-  name    = "aarch64-linux"
-  sources = ["source.amazon-ebs.runner_aarch64"]
+  name = "nixos"
 
-  provisioner "shell" {
-    inline = ["mkdir -p /tmp/nix-aws-runtime"]
+  dynamic "source" {
+    for_each = local.nixos
+    iterator = target
+    labels   = ["source.amazon-ebs.nixos"]
+    content {
+      name          = target.key
+      instance_type = target.value.instance_type
+      ami_name      = "${var.project_name}-nixos-${target.value.arch}-${local.build_timestamp}"
+
+      source_ami_filter {
+        filters = {
+          architecture        = target.value.arch
+          name                = "nixos/${var.nixos_release}.*"
+          root-device-type    = "ebs"
+          virtualization-type = "hvm"
+        }
+        most_recent = true
+        owners      = ["427812963091"]
+      }
+
+      tags = {
+        ManagedBy        = var.project_name
+        Project          = var.project_name
+        Purpose          = "github-actions-runner"
+        Architecture     = target.key
+        OperatingSystem  = "NixOS ${var.nixos_release}"
+        BuildJobProtocol = "6"
+      }
+    }
   }
 
   provisioner "file" {
-    source      = "runtime/"
-    destination = "/tmp/nix-aws-runtime/"
+    source      = "runtime/amazon-cloudwatch-agent.json"
+    destination = "/tmp/amazon-cloudwatch-agent.json"
   }
 
   provisioner "shell" {
-    script = "scripts/provision.sh"
+    script          = "nixos/install.sh"
+    execute_command = "{{ .Vars }} bash {{ .Path }}"
     environment_vars = [
-      "AWS_REGION=${var.aws_region}",
-      "BUILD_ARCH=aarch64",
-      "NIX_VERSION=${var.nix_version}",
+      "FLAKE=${var.flake}",
+      "NIX_SYSTEM=${source.name}",
       "PROJECT_NAME=${var.project_name}",
-      "RUNNER_ARCH=arm64",
-      "RUNNER_SHA256=${var.runner_arm64_sha256}",
-      "RUNNER_VERSION=${var.runner_version}",
     ]
   }
 

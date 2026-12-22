@@ -151,7 +151,7 @@ user_data="$(printf '%s\n' \
   'set -euo pipefail' \
   "printf '%s\\n' '${aws_region}' > /etc/nix-aws-runner/aws-region" \
   "printf '%s\\n' '${parameter_name}' > /etc/nix-aws-runner/run-parameter" \
-  'systemctl enable --now nix-aws-runner.service' | base64 -w0)"
+  'systemctl start nix-aws-runner.service' | base64 -w0)"
 
 launch_data="$(jq -cn \
   --arg ami_id "${ami_id}" \
