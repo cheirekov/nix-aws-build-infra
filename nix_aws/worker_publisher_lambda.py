@@ -19,6 +19,7 @@ from .worker_publish import (
     _nix,
     _verify_cache,
     _verify_content_addressed_entries,
+    _write_unsigned_metadata,
     has_verified_closure,
     publish_s3_fixture,
     publish_trusted_stream,
@@ -154,6 +155,10 @@ def _deliver_closure(s3, config, source, root, paths, cache, signing_key, public
     with ThreadPoolExecutor(max_workers=8) as pool:
         delivered = {path for path, present in zip(
             order, pool.map(lambda item: _origin_has_root(s3, bucket, item), order), strict=True) if present}
+    for path in delivered:
+        # Nix copies a path only when its references exist in the destination.
+        # This local entry satisfies that check and is never uploaded.
+        _write_unsigned_metadata(cache, path, paths[path], "nar/delivered-earlier.nar")
     for index, path in enumerate(item for item in order if item not in delivered):
         _nix("copy", "--from", source, "--to", destination, "--no-recursive", "--no-check-sigs", path)
         _verify_cache(cache, {path: paths[path]}, public_key)

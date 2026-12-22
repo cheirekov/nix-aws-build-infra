@@ -109,16 +109,20 @@ def _nix(*args, stdin=None):
 def _make_unsigned_cache(directory, paths, cache):
     (cache / "nix-cache-info").write_text("StoreDir: /nix/store\nWantMassQuery: 1\n")
     for path, meta in paths.items():
-        name = Path(path).name.split("-", 1)[0]
-        nar = f"{name}.nar"
+        nar = Path(path).name.split("-", 1)[0] + ".nar"
         _copy_verified_nar(directory, nar, cache / nar, meta)
-        nar_hash = _nix("hash", "convert", "--hash-algo", "sha256", "--to", "nix32", meta["narHash"])
-        references = " ".join(Path(ref).name for ref in sorted(meta["references"]))
-        (cache / f"{name}.narinfo").write_text(
-            f"StorePath: {path}\nURL: {nar}\nCompression: none\n"
-            f"NarHash: sha256:{nar_hash}\nNarSize: {meta['narSize']}\nReferences: {references}\n"
-            + (f"CA: {meta['ca']}\n" if meta.get("ca") else "")
-        )
+        _write_unsigned_metadata(cache, path, meta, nar)
+
+
+def _write_unsigned_metadata(cache, path, meta, url):
+    name = Path(path).name.split("-", 1)[0]
+    digest = base64.b64decode(meta["narHash"].removeprefix("sha256-"), validate=True).hex()
+    references = " ".join(Path(ref).name for ref in sorted(meta["references"]))
+    (cache / f"{name}.narinfo").write_text(
+        f"StorePath: {path}\nURL: {url}\nCompression: none\n"
+        f"NarHash: sha256:{digest}\nNarSize: {meta['narSize']}\nReferences: {references}\n"
+        + (f"CA: {meta['ca']}\n" if meta.get("ca") else "")
+    )
 
 
 def _compare_cache_metadata(expected, actual):
