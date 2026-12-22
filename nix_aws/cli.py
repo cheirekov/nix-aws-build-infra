@@ -2257,6 +2257,8 @@ def parser() -> argparse.ArgumentParser:
     contained_lease.add_argument("--control", required=True, type=pathlib.Path)
     contained_lease.add_argument("--nar", required=True, type=pathlib.Path)
     contained_lease.add_argument("--wait", required=True, type=float)
+    contained_lease.add_argument("--idle-wait", type=float,
+                                 help="wait this long for any approved job without shortening its window")
     contained_lease.add_argument("--console", type=pathlib.Path, help="read the guest's bounded progress log")
     contained_lease.add_argument("--capacity", type=pathlib.Path, help="operator-verified worker profile")
     contained_lease.add_argument("--recover-expired", action="store_true",
@@ -2412,10 +2414,12 @@ def run(args: argparse.Namespace) -> int:
                                          wait_seconds=args.wait, worker_plan=plan, public_git=args.public_git,
                                          console=args.console,
                                          capacity=json.loads(args.capacity.read_text()) if args.capacity else None,
-                                         recover_expired=args.recover_expired)
+                                         recover_expired=args.recover_expired, idle_seconds=args.idle_wait)
             print(json.dumps(result, indent=2))
             if result["state"] == "queued":
                 return 75
+            if args.idle_wait is not None and result["state"] == "no_assignment":
+                return 0
             return 0 if (result["state"] == "staged" or result.get("previous_state") == "staged") else 1
         if args.worker_command == "enroll":
             from .worker_client import enroll_worker

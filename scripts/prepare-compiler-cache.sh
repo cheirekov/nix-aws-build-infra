@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Give one approved plan a private compiler cache volume for its project.
+# The host supervisor calls this while it holds the worker slot, so no guest is
+# using a volume. Operator configuration in host.json is optional:
+#   compiler_cache.default_volume_bytes and max_total_bytes
+#   compiler_cache.projects["owner/repository"].scope and volume_bytes
+set -eEuo pipefail
+umask 077
+
+config=$1
+plan=$2
+image_sha=$3
+available=$4 # Bytes that caches may use after the job and the host reserve.
+minimum=$((2 ** 30))
+
+fail() {
+  printf 'Compiler cache: %s\n' "$1" >&2
+  exit 1
+}
+[[ "$image_sha" =~ ^[0-9a-f]{64}$ && "$available" =~ ^-?[0-9]+$ ]] || fail 'invalid arguments'
+directory=$(jq -er .compiler_cache_directory "$config")
+[[ "$directory" == /* && -d "$directory" && ! -L "$directory" && $(stat -c %a "$directory") == 700 ]] ||
+  fail 'the cache directory must be private'
+repository=$(jq -er .repository "$plan")
+system=$(jq -er .system "$plan")
+plan_sha=$(sha256sum "$plan" | cut -d ' ' -f1)
+policy="$directory/$plan_sha.json"
+
+setting() {
+  jq -r --arg repository "$repository" "$1" "$config"
+}
+volume_name() {
+  printf '%s.raw\n' "$(printf %s "$1" | sha256sum | cut -d ' ' -f1)"
+}
+default_bytes=$(setting '.compiler_cache.default_volume_bytes // 17179869184')
+total_limit=$(setting '.compiler_cache.max_total_bytes // 137438953472')
+if [[ -f "$policy" && ! -L "$policy" ]]; then
+  # Keep the scope that the operator approved for this exact plan. The guest
+  # image may change, since ccache keys objects by the compiler contents.
+  scope=$(jq -er .scope "$policy")
+  wanted=$(jq -er .volume_bytes "$policy")
+else
+  # shellcheck disable=SC2016 # jq expands $repository.
+  scope=$(setting '.compiler_cache.projects[$repository].scope // ""')
+  [[ -n "$scope" ]] || scope="nix-build-service/public-github/$repository/$system"
+  # shellcheck disable=SC2016 # jq expands $repository.
+  wanted=$(setting '.compiler_cache.projects[$repository].volume_bytes // ""')
+  [[ -n "$wanted" ]] || wanted=$default_bytes
+fi
+[[ "$scope" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,255}$ ]] || fail 'invalid scope'
+for value in "$default_bytes" "$wanted" "$total_limit"; do
+  [[ "$value" =~ ^[1-9][0-9]{0,14}$ ]] || fail 'invalid size'
+done
+((wanted >= 16 * 2 ** 20 && wanted % 2 ** 20 == 0)) || fail 'invalid volume size'
+volume="$directory/$(volume_name "$scope")"
+
+usable() {
+  local status=0
+  [[ -f "$volume" && ! -L "$volume" ]] || return 1
+  [[ $(stat -c '%u %h %a' "$volume") == "$(id -u) 1 600" ]] || return 1
+  (($(stat -c '%b * %B' "$volume") >= $(stat -c %s "$volume"))) || return 1
+  # Replay the journal after an interrupted guest. Attempt a full repair only
+  # when the automatic check cannot finish.
+  nice -n 10 e2fsck -p "$volume" >/dev/null 2>&1 || status=$?
+  ((status < 4)) && return 0
+  status=0
+  nice -n 10 e2fsck -fy "$volume" >/dev/null 2>&1 || status=$?
+  ((status < 4))
+}
+declare -A reserved=()
+while IFS= read -r name; do
+  reserved[$(volume_name "$name")]=1
+done < <(jq -r '(.compiler_cache.projects // {})[] | .scope // empty' "$config")
+used() {
+  find "$directory" -maxdepth 1 -type f -name '*.raw' -printf '%s\n' | awk '{sum += $1} END {printf "%.0f\n", sum}'
+}
+
+if usable; then
+  action=reused
+else
+  [[ ! -L "$volume" ]] || fail 'the cache volume cannot be a symbolic link'
+  action=created
+  if [[ -e "$volume" ]]; then
+    available=$((available + $(stat -c %s "$volume")))
+    unlink "$volume"
+    action=replaced
+  fi
+  # Remove the least recently used projects that the operator did not reserve.
+  while IFS=$'\t' read -r _ size name; do
+    (($(used) + wanted > total_limit || wanted > available)) || break
+    [[ -z ${reserved[$name]:-} ]] || continue
+    unlink "$directory/$name"
+    available=$((available + size))
+    printf 'Compiler cache: removed the least recently used volume %s\n' "$name"
+  done < <(find "$directory" -maxdepth 1 -type f -name '*.raw' -printf '%T@\t%s\t%f\n' | sort -n)
+  room=$((total_limit - $(used)))
+  ((room <= available)) || room=$available
+  # A smaller cache costs hits, while refusing the job costs the whole build.
+  ((wanted <= room)) || wanted=$((room / 2 ** 20 * 2 ** 20))
+  ((wanted >= minimum || wanted >= default_bytes)) || fail "only $room bytes remain for a cache volume"
+  pending=$(mktemp "$directory/volume.XXXXXX")
+  trap 'unlink "$pending" 2>/dev/null || true' EXIT
+  truncate -s "$wanted" "$pending"
+  nice -n 10 mkfs.ext4 -q -F -E nodiscard "$pending"
+  fallocate --keep-size -l "$wanted" "$pending"
+  mv -T -- "$pending" "$volume"
+  trap - EXIT
+fi
+touch "$volume"
+size=$(stat -c %s "$volume")
+pending=$(mktemp "$directory/policy.XXXXXX")
+jq -n --arg scope "$scope" --arg plan "$plan_sha" --arg image "$image_sha" --argjson bytes "$size" \
+  '{scope: $scope, plan_sha256: $plan, image_sha256: $image, volume_bytes: $bytes}' >"$pending"
+mv -T -- "$pending" "$policy"
+printf 'Compiler cache: %s %s bytes for %s\n' "$action" "$size" "$scope"

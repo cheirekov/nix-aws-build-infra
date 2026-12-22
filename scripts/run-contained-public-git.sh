@@ -41,6 +41,33 @@ if [[ ${1:-} == --check-compiler-cache ]]; then
   exit
 fi
 
+# Keep a registered worker available. Each pass serves at most one job from a
+# clean attempt directory. The coordinator decides which approved jobs this
+# host may take, and its worker mode pauses or drains the host.
+if [[ ${1:-} == --agent ]]; then
+  [[ $# == 3 ]] || exit 2
+  child=
+  stop_agent() {
+    trap - TERM INT
+    if [[ -n "$child" ]]; then
+      kill -TERM "$child" 2>/dev/null || true
+      wait "$child" || true
+    fi
+    exit 0
+  }
+  trap stop_agent TERM INT
+  while :; do
+    bash "$0" --attempt "$2" any "$3" &
+    child=$!
+    status=0
+    wait "$child" || status=$?
+    [[ "$status" == 0 ]] || printf 'Worker attempt ended with status %s\n' "$status"
+    sleep 15 &
+    child=$!
+    wait "$child" || true
+  done
+fi
+
 # Retry only after the coordinator explicitly requeues the same job and the
 # child has released the host lock and removed the previous containers.
 if [[ ${1:-} != --attempt ]]; then
@@ -64,7 +91,8 @@ shift
 runtime_dir=$1
 job=$2
 state=$3
-[[ "$job" =~ ^[0-9a-f]{64}$ && "$state" == /* && "$runtime_dir" == "$state/"* ]]
+[[ "$job" == any || "$job" =~ ^[0-9a-f]{64}$ ]]
+[[ "$state" == /* && "$runtime_dir" == "$state/"* ]]
 [[ -d "$runtime_dir/code/nix_aws" && -r "$runtime_dir/guest.raw" ]]
 config="$runtime_dir/host.json"
 profile="$runtime_dir/profile.json"
@@ -80,9 +108,13 @@ existing=$(docker ps -a --filter 'name=^/nix-pg-' --format '{{.Names}}')
   printf 'Existing worker containers require confirmed cleanup\n' >&2
   exit 1
 }
-logs="$state/logs/$job"
 install -d -m 700 "$state/logs"
-if ! mkdir -m 700 "$logs" 2>/dev/null; then
+if [[ "$job" == any ]]; then
+  logs=$(mktemp -d "$state/logs/agent.XXXXXX")
+else
+  logs="$state/logs/$job"
+fi
+if [[ "$job" != any ]] && ! mkdir -m 700 "$logs" 2>/dev/null; then
   [[ -d "$logs" && ! -L "$logs" ]] || exit 1
   logs=$(mktemp -d "$logs/attempt.XXXXXX")
 fi
@@ -134,12 +166,15 @@ clean() {
     printf '%s\n' 'Kept the finished export for a later delivery attempt.'
   fi
   rm -r -- "$work" || exit 1
+  # An idle agent pass has no job log worth keeping.
+  if [[ "$job" == any ]]; then rm -r -- "$logs"; fi
   exit "$status"
 }
 trap clean EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 mkdir "$work/control" "$work/egress"
+touch "$work/control/not-ready"
 touch "$work/control/retention-enabled"
 cp "$runtime_dir/cache-policy.json" "$work/cache-policy.json"
 
@@ -172,10 +207,14 @@ fi
 (($(df -B1 --output=avail "$work" | tail -1) >= reserve))
 mapfile -t services < <(jq -r '.protect_services[]' "$config")
 declare -A before=()
-for service in "${services[@]}"; do
-  systemctl is-active --quiet "$service"
-  before[$service]=$(systemctl show "$service" --property=MainPID --value)
-done
+record_services() {
+  local service
+  for service in "${services[@]}"; do
+    systemctl is-active --quiet "$service" || return 1
+    before[$service]=$(systemctl show "$service" --property=MainPID --value)
+  done
+}
+record_services
 health_url=$(jq -r '.health_url // ""' "$config")
 healthy() {
   local service
@@ -211,11 +250,21 @@ common=(--rm --pull=never --read-only --user 0:0 --cap-drop=ALL --security-opt=n
   --env PYTHONDONTWRITEBYTECODE=1 --env PYTHONPATH=/code --env "PATH=$qemu"
   --mount "type=bind,source=$runtime_dir/code,target=/code,readonly" --entrypoint "$python")
 auth=$(jq -er .credential_directory "$config")
+# A guest may start only when its full memory and disk fit beside the reserve.
+# While the host is idle, a service restart is routine and sets a new baseline.
+host_ready() {
+  record_services && healthy &&
+    (($(awk '$1 == "MemAvailable:" {print $2}' /proc/meminfo) >= (mib + min_mem) * 1024)) &&
+    (($(df -B1 --output=avail "$work" | tail -1) >= disk_bytes + reserve))
+}
+pickup=(--job "$job")
+if [[ "$job" == any ]]; then pickup=(--idle-wait 3600); fi
+if [[ "$job" != any ]] || host_ready; then unlink "$work/control/not-ready"; fi
 docker run "${common[@]}" --name "$broker" --network=host --memory=256m --pids-limit=32 --cpus=1 \
   --mount "type=bind,source=$auth,target=/auth,readonly" \
   --mount "type=bind,source=$work/control,target=/control" --mount "type=bind,source=$work,target=/result,readonly" \
   --mount "type=bind,source=$logs,target=/logs,readonly" \
-  "$runtime" -m nix_aws worker serve-contained-lease --public-git --recover-expired --job "$job" \
+  "$runtime" -m nix_aws worker serve-contained-lease --public-git --recover-expired "${pickup[@]}" \
   --credential /auth/worker-auth.json --control /control --nar /result/closure.export --wait "$lease_seconds" \
   --console /logs/guest.log --capacity /result/capacity.json \
   >"$logs/broker.log" 2>&1 &
@@ -223,6 +272,12 @@ broker_pid=$!
 for ((i = 0; i < 120; i++)); do
   [[ -s "$work/control/lease-deadline" ]] && break
   kill -0 "$broker_pid" 2>/dev/null || break
+  if [[ "$job" == any ]]; then
+    i=0
+    if ((SECONDS % 5 == 0)); then
+      if host_ready; then rm -f "$work/control/not-ready"; else touch "$work/control/not-ready"; fi
+    fi
+  fi
   sleep 1
 done
 if [[ ! -s "$work/control/lease-deadline" ]]; then
@@ -235,6 +290,12 @@ if [[ ! -s "$work/control/lease-deadline" ]]; then
   broker_pid=
   cat "$logs/broker.log"
   exit "$broker_rc"
+fi
+if [[ "$job" == any ]]; then
+  job=$(cat "$work/control/job")
+  [[ "$job" =~ ^[0-9a-f]{64}$ ]]
+  ln -sfn "$logs" "$state/logs/$job.latest"
+  printf 'Serving job %s\n' "$job"
 fi
 
 python3 - "$work" "$profile" "$image_sha" "$device" <<'PY'
@@ -288,6 +349,8 @@ if [[ ${keep_export:-no} != yes && -e "$work/control/delivery-only" ]]; then
 elif [[ ${keep_export:-no} != yes ]]; then
   (($(awk '$1 == "MemAvailable:" {print $2}' /proc/meminfo) >= (mib + min_mem) * 1024))
   (($(df -B1 --output=avail "$work" | tail -1) >= disk_bytes + reserve))
+  bash "$(dirname "$0")/prepare-compiler-cache.sh" "$config" "$work/control/plan.json" "$image_sha" \
+    "$(($(df -B1 --output=avail "$work" | tail -1) - disk_bytes - reserve))"
   check_compiler_cache "$runtime_dir" "$work" "$plan_sha"
 
   mapfile -t permit < <(jq -er '.egress_hosts[]' "$config")

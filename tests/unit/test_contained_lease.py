@@ -194,3 +194,43 @@ def test_large_closure_retries_only_the_interrupted_part(tmp_path, monkeypatch):
     }
     assert [entry.kwargs["part"] for entry in request.call_args_list] == [0, 1, 1, 2]
     assert [entry.kwargs["span"] for entry in put.call_args_list] == [(0, 4), (4, 4), (4, 4), (8, 2)]
+
+
+def test_idle_worker_waits_for_host_readiness_and_keeps_the_full_job_window(tmp_path, monkeypatch):
+    tick = [0.0]
+    client = Mock()
+    served = Mock(return_value={"state": "staged"})
+    not_ready = tmp_path / "not-ready"
+    not_ready.touch()
+    client.request.side_effect = [
+        {"state": "idle"}, {"state": "idle"},
+        {"state": "assigned", "job": "a" * 64, "lease": "lease-1", "worker_plan": {"commit": "c"}},
+    ]
+
+    def sleep(seconds):
+        tick[0] += seconds
+        if tick[0] >= 30:
+            not_ready.unlink(missing_ok=True)
+
+    monkeypatch.setattr("nix_aws.worker_client.time", SimpleNamespace(monotonic=lambda: tick[0], sleep=sleep))
+    monkeypatch.setattr("nix_aws.worker_client._serve_contained_lease", served)
+    assert run_contained_lease(client, None, tmp_path, tmp_path / "closure.export", wait_seconds=1000,
+                               public_git=True, idle_seconds=60) == {"state": "staged"}
+    assert [entry.kwargs["ready"] for entry in client.request.call_args_list] == [False, False, True]
+    assert all("job" not in entry.kwargs for entry in client.request.call_args_list)
+    started, stop_at = served.call_args.args[6:8]
+    assert (started, stop_at) == (30, 1030)
+
+
+def test_idle_worker_ends_its_pass_without_an_assignment(tmp_path, monkeypatch):
+    tick = [0.0]
+    client = Mock()
+    client.request.return_value = {"state": "idle"}
+    clock = SimpleNamespace(monotonic=lambda: tick[0], sleep=lambda n: tick.__setitem__(0, tick[0] + n))
+    monkeypatch.setattr("nix_aws.worker_client.time", clock)
+    assert run_contained_lease(client, None, tmp_path, tmp_path / "closure.export", wait_seconds=1000,
+                               public_git=True, idle_seconds=60) == {"state": "no_assignment"}
+    assert client.request.call_count == 4
+    with pytest.raises(ValueError, match="job identity"):
+        run_contained_lease(client, "a" * 64, tmp_path, tmp_path / "closure.export", wait_seconds=10,
+                            public_git=True, idle_seconds=60)

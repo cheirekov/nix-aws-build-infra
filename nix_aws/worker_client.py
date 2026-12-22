@@ -241,6 +241,9 @@ def enroll_worker(endpoint: str, host: str, credential: Path, invitation: str) -
     return {"host": host, "mode": "observe", "authenticated": True}
 
 
+IDLE_POLL_SECONDS = 15
+
+
 def _console_progress(console: Path) -> dict[str, int]:
     try:
         with console.open("rb") as stream:
@@ -262,19 +265,26 @@ def _console_progress(console: Path) -> dict[str, int]:
 def run_contained_lease(client: WorkerClient, job: str | None, control: Path, nar: Path,
                         *, wait_seconds: float, worker_plan: dict | None = None, public_git: bool = False,
                         console: Path | None = None, capacity: dict | None = None,
-                        recover_expired: bool = False) -> dict:
-    """Keep the coordinator connection outside the network-isolated build container."""
+                        recover_expired: bool = False, idle_seconds: float | None = None) -> dict:
+    """Keep the coordinator connection outside the network-isolated build container.
+
+    A persistent worker passes idle_seconds. It then waits for any approved job,
+    and the wait does not shorten the window of the job it receives.
+    """
     if public_git and worker_plan is not None:
         raise ValueError("Select public Git pickup or a locally pinned worker plan")
     protocol = GIT_PROTOCOL if public_git else (worker_plan or {}).get("protocol")
     is_closure = protocol in ("offline-closure-v1", GIT_PROTOCOL)
     wait_limit = PUBLIC_GIT_TTL_LIMIT if protocol == GIT_PROTOCOL else 1800 if is_closure else 900
     if ((job is None and not public_git) or (job is not None and not re.fullmatch(r"[a-f0-9]{64}", job))
-            or not 1 <= wait_seconds <= wait_limit):
+            or not 1 <= wait_seconds <= wait_limit
+            or (idle_seconds is not None and (job is not None or not 1 <= idle_seconds <= 86400))):
         raise ValueError("Invalid job identity or wait time")
     expiry = control / "lease-deadline"
     completed = control / "completed"
-    stop_at = time.monotonic() + wait_seconds
+    not_ready = control / "not-ready"
+    poll_seconds = 2 if idle_seconds is None else IDLE_POLL_SECONDS
+    stop_at = time.monotonic() + (wait_seconds if idle_seconds is None else idle_seconds)
     with (control / ".worker.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if any(os.path.lexists(path) for path in (expiry, completed, nar, control / "plan.json", control / "inputs.export")):
@@ -289,13 +299,17 @@ def run_contained_lease(client: WorkerClient, job: str | None, control: Path, na
                         request["capacity"] = capacity
                 if is_closure and job is not None:
                     request["job"] = job
-                grant = client.request("/claim", ready=True, **request)
+                # The host supervisor withholds readiness while other services
+                # need the memory or disk that a guest would take.
+                grant = client.request("/claim", ready=not not_ready.exists(), **request)
             except (OSError, http.client.HTTPException):
-                time.sleep(2)
+                time.sleep(poll_seconds)
                 continue
             if grant["state"] == "assigned":
                 if public_git:
                     worker_plan = grant.get("worker_plan")
+                if idle_seconds is not None:
+                    stop_at = started + wait_seconds
                 return _serve_contained_lease(client, grant, job, expiry, completed, nar, started,
                                               stop_at, worker_plan, protocol, console)
             if grant["state"] == "cleanup_required" and recover_expired:
@@ -308,7 +322,7 @@ def run_contained_lease(client: WorkerClient, job: str | None, control: Path, na
                     continue
             elif grant["state"] != "idle":
                 return grant
-            time.sleep(2)
+            time.sleep(poll_seconds)
     return {"state": "no_assignment"}
 
 
@@ -381,6 +395,7 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
             if "resources" in grant:
                 with (expiry.parent / "resources.json").open("x") as file:
                     json.dump(grant["resources"], file)
+            expiry.with_name("job").write_text(assigned + "\n")
             if grant.get("delivery_only") is True:
                 expiry.with_name("delivery-only").touch()
         elif is_closure:
