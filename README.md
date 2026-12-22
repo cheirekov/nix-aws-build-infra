@@ -27,6 +27,8 @@ and commercial pilot work.
   estimates;
 - `nix-aws cache push-local` reconciliation of locally built outputs and
   `nix-aws plan` dry-run estimation with a threshold-gated remote decision;
+- `nix-aws advise` comparison of time, extra cost and interruption risk on this
+  computer, own workers, Spot and On-Demand ([how it works](docs/build-advisor.md));
 - a durable Step Functions build orchestrator with content-addressed jobs,
   auto-retry and a worker-side status report (`nix-aws job start`, `status`, `fetch`);
 - DynamoDB concurrency lease, unconditional cleanup and a 12-hour watchdog;
