@@ -83,6 +83,9 @@ run "shared_fixture_has_independent_terminal_paths" {
       local.shared_worker_states.SharedWait.Next == "SharedStatus" &&
       local.shared_worker_states.SharedStaged.Type == "Succeed" &&
       local.shared_worker_states.SharedCleanupPending.Type == "Fail" &&
+      local.shared_worker_states.SharedFailChoice.Choices[0].StringEquals == "cancelled" &&
+      local.shared_worker_states.SharedFailChoice.Choices[0].Next == "SharedCancelled" &&
+      local.shared_worker_states.SharedCancelled.Error == "SharedWorkerCancelled" &&
       local.shared_worker_states.SharedFailed.Type == "Fail"
     )
     error_message = "Shared-worker execution should stage or fail within its independent route."

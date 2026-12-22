@@ -8,6 +8,7 @@ import subprocess
 
 import pytest
 
+from nix_aws import cli
 from nix_aws.cli import PROFILES, App, NixAwsError, SessionState, SignalExit, parser, run
 
 
@@ -1336,3 +1337,44 @@ def test_publication_resume_recovers_the_same_execution_after_lost_response(tmp_
         "execution_policy": "resume-publication",
     }
     assert json.loads(capsys.readouterr().out)["execution_arn"] == prefix + launch["name"]
+
+
+def test_failed_aws_command_reports_its_reason(monkeypatch, capsys):
+    def fail(_args):
+        raise subprocess.CalledProcessError(255, ["aws", "ssm"], stderr="Renew the Vault window.\n")
+
+    monkeypatch.setattr(cli, "run", fail)
+    assert cli.main(["job", "status", "example"]) == 1
+    assert "Renew the Vault window." in capsys.readouterr().err
+
+
+def test_vault_identity_failure_reports_its_reason(tmp_path, monkeypatch):
+    app = _job_app(tmp_path, monkeypatch)
+    monkeypatch.setenv("NIX_AWS_AUTH_MODE", "vault")
+
+    def fail(*_args):
+        raise subprocess.CalledProcessError(255, ["aws", "sts"], stderr="Too little Vault time remains")
+
+    monkeypatch.setattr(app, "aws_json", fail)
+    with pytest.raises(NixAwsError, match="Too little Vault time remains"):
+        app.require_operator_identity()
+
+
+@pytest.mark.parametrize(("execution", "worker_state", "expected"), [
+    ({"status": "RUNNING"}, "queued", "running"),
+    ({"status": "FAILED", "error": "SharedWorkerCancelled"}, "cancelled", "cancelled"),
+    ({"status": "FAILED", "error": "SharedWorkerAttemptLimit"}, "failed", "failed"),
+])
+def test_shared_status_separates_cancellation_from_failure(
+    tmp_path, monkeypatch, execution, worker_state, expected,
+):
+    app = _job_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(app, "job_state_for_client", lambda _job: {
+        "job_id": "job", "shared_closure": True, "execution_arn": "arn", "execution": execution,
+    })
+    output = json.dumps({"state": worker_state, "detail": {"cleanup": "released"}})
+    monkeypatch.setattr(app, "aws_json", lambda *_args: {
+        "events": [{"lambdaFunctionSucceededEventDetails": {"output": output}}],
+    })
+    status = app.job_status("arn")
+    assert (status["state"], status["worker_state"]) == (expected, worker_state)

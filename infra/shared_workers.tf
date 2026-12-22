@@ -211,6 +211,7 @@ locals {
     SharedFailChoice = {
       Type = "Choice"
       Choices = [
+        { Variable = "$.shared_worker.state", StringEquals = "cancelled", Next = "SharedCancelled" },
         { Variable = "$.shared_worker.state", StringEquals = "cleanup_pending", Next = "SharedCleanupPending" },
         { Variable = "$.shared_worker.state", StringEquals = "expired", Next = "SharedExpired" },
         { Variable = "$.shared_worker.state", StringEquals = "cache_failed", Next = "SharedCacheFailed" },
@@ -223,6 +224,11 @@ locals {
       Type  = "Fail"
       Error = "SharedWorkerCleanupPending"
       Cause = "Deadline passed; the slot remains fenced until the worker confirms cleanup"
+    }
+    SharedCancelled = {
+      Type  = "Fail"
+      Error = "SharedWorkerCancelled"
+      Cause = "The operator requested cancellation"
     }
     SharedExpired = {
       Type  = "Fail"

@@ -226,7 +226,9 @@ class App:
             identity = self.aws_json("sts", "get-caller-identity")
         except subprocess.CalledProcessError as exc:
             if os.environ.get("NIX_AWS_AUTH_MODE") == "vault":
-                raise NixAwsError("AWS credentials from the Codex Vault session are unavailable") from exc
+                raise NixAwsError(
+                    f"AWS credentials from the Codex Vault session are unavailable: {failure_message(exc)}"
+                ) from exc
             raise NixAwsError(
                 f"AWS SSO profile '{self.aws_profile}' is unavailable; run "
                 f"'aws sso login --profile {self.aws_profile}'"
@@ -2007,6 +2009,7 @@ class App:
                 return {"job_id": job_id, "state": "completed", "result_path": shared["store_path"],
                         "attempt": shared["attempt"], "cached": shared["attempt"] == 0}
             detail = {}
+            phase = None
             try:
                 history = self.aws_json(
                     "stepfunctions", "get-execution-history", "--execution-arn", state["execution_arn"],
@@ -2018,12 +2021,15 @@ class App:
                         candidate = json.loads(output)
                         if isinstance(candidate, dict) and isinstance(candidate.get("detail"), dict):
                             detail = candidate["detail"]
+                            phase = candidate.get("state")
                             break
             except (NixAwsError, subprocess.CalledProcessError, ValueError):
                 pass
-            return {"job_id": job_id, "state": "running" if status == "RUNNING" else "failed",
+            finished = "cancelled" if execution.get("error") == "SharedWorkerCancelled" else "failed"
+            return {"job_id": job_id, "state": "running" if status == "RUNNING" else finished,
                     "execution_status": status, "execution_arn": state["execution_arn"],
-                    "error": execution.get("error"), **({"worker": detail} if detail else {})}
+                    "error": execution.get("error"), **({"worker_state": phase} if phase else {}),
+                    **({"worker": detail} if detail else {})}
         if state.get("cached") and state.get("cache_verified") and state.get("result_path"):
             return {
                 "job_id": job_id, "state": "completed", "cached": True,
@@ -2660,6 +2666,14 @@ def run(args: argparse.Namespace) -> int:
     raise NixAwsError("unknown command")
 
 
+def failure_message(exc: BaseException) -> str:
+    """Include the reason printed by a failed command, which its exception omits."""
+    stderr = getattr(exc, "stderr", None)
+    if isinstance(exc, subprocess.CalledProcessError) and isinstance(stderr, str) and stderr.strip():
+        return f"{exc}\n{stderr.strip()[-2000:]}"
+    return str(exc)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parser().parse_args(argv)
     for required in ("nix", "nom"):
@@ -2685,7 +2699,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 128 + exc.signum
     except (LeaseError, NixAwsError, subprocess.CalledProcessError, KeyError, ValueError, OSError) as exc:
-        print(f"nix-aws: {exc}", file=sys.stderr)
+        print(f"nix-aws: {failure_message(exc)}", file=sys.stderr)
         return 1
     finally:
         for signum, handler in previous_handlers.items():
