@@ -331,7 +331,8 @@ if [[ "${run_mode}" == "build-job" ]]; then
   }
   oom_before="$(oom_kills)"
   started_at="$(date +%s)"
-  nix_flags=()
+  # Compiler output shows progress in CloudWatch and to the orchestrator.
+  nix_flags=(--print-build-logs)
   if [[ "${managed_cache_policy}" == true ]]; then
     # Keep stored interactive flake approvals out of the managed build.
     export XDG_DATA_HOME="${job_dir}/nix-data"

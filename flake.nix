@@ -71,7 +71,7 @@
       nixosConfigurations = nixpkgs.lib.genAttrs [ "spot-worker-x86_64-linux" "spot-worker-aarch64-linux" ] (name:
         nixpkgs.lib.nixosSystem {
           system = nixpkgs.lib.removePrefix "spot-worker-" name;
-          modules = [ ./packer/nixos/worker.nix { ec2.efi = true; } ];
+          modules = [ ./packer/nixos/worker.nix ];
         }) // { inherit acceptance; };
 
       packages = forAllSystems (system:
