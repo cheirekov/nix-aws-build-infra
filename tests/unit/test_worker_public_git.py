@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import socket
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -182,8 +183,15 @@ def test_dns_resolution_denies_local_answers_even_alongside_public(monkeypatch):
     asyncio.run(check())
 
 
-def test_qemu_connection_uses_restricted_network_and_only_socket(tmp_path):
-    path = tmp_path / "broker socket"
+@pytest.fixture
+def short_directory():
+    # Unix socket paths are limited to about 108 bytes, less than some CI temp paths.
+    with tempfile.TemporaryDirectory(prefix="nix-aws-", dir="/tmp") as directory:
+        yield Path(directory)
+
+
+def test_qemu_connection_uses_restricted_network_and_only_socket(short_directory):
+    path = short_directory / "broker socket"
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(str(path))
         mode, options = worker_egress.guest_network(path)
