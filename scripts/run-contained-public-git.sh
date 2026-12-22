@@ -187,13 +187,16 @@ compat=$(jq -r '.compat_sha256 // ""' "$config")
 read -r device backing < <(findmnt -rn -T "$work" -o MAJ:MIN,SOURCE)
 [[ -b "$backing" && $(findmnt -rn -T "$policy_dir" -o MAJ:MIN) == "$device" ]]
 [[ $(docker image inspect "$runtime" --format '{{.Id}}') == "$(jq -er .runtime_id "$config")" ]]
-cpus=$(jq -er .limits.cpus "$profile")
-mib=$(jq -er .limits.memory_mib "$profile")
 io_bps=$(jq -er .limits.io_bytes_per_second "$profile")
 tasks=$(jq -er .limits.max_tasks "$profile")
 seconds=$(jq -er .limits.timeout_seconds "$profile")
 min_mem=$(jq -er .minimum_available_mib "$profile")
-disk_bytes=$(jq -er .limits.disk_bytes "$profile")
+size_guest() {
+  cpus=$(jq -er .limits.cpus "$profile")
+  mib=$(jq -er .limits.memory_mib "$profile")
+  disk_bytes=$(jq -er .limits.disk_bytes "$profile")
+}
+size_guest
 reserve=$(jq -er .limits.reserve_disk_bytes "$profile")
 lease_seconds=$(jq -er .lease_seconds "$config")
 retained="$state/.public-git-retained"
@@ -298,6 +301,12 @@ if [[ "$job" == any ]]; then
   printf 'Serving job %s\n' "$job"
 fi
 
+if [[ -s "$work/control/resources.json" ]]; then
+  python3 "$runtime_dir/code/nix_aws/worker_profile.py" "$profile" "$work/control/resources.json" \
+    >"$work/profile.json"
+  profile="$work/profile.json"
+  size_guest
+fi
 python3 - "$work" "$profile" "$image_sha" "$device" <<'PY'
 import hashlib
 import json
@@ -313,9 +322,6 @@ request.update(
     expression="/work/control/plan.json", expression_sha256=hashlib.sha256(raw).hexdigest(),
 )
 request["output"].update(store_path=result)
-resources = w / "control/resources.json"
-if resources.is_file():
-    request["output"]["max_bytes"] = json.loads(resources.read_text())["result_disk_bytes"]
 (w / "request.json").write_text(json.dumps(request))
 PY
 plan_sha=$(sha256sum "$work/control/plan.json" | cut -d ' ' -f1)
