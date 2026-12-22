@@ -35,12 +35,15 @@ in
   };
   publicGitClosure = pkgs.runCommand "nix-aws-hybrid-large-result" {
     nativeBuildInputs = [ pkgs.openssl ];
+    # Change this value when a live test needs a result that no cache holds yet.
+    acceptanceRevision = "persistent-agent-1";
   } ''
     mkdir "$out"
     head -c 142606336 /dev/zero | openssl enc -aes-256-ctr -nosalt \
       -K 0000000000000000000000000000000000000000000000000000000000000000 \
       -iv 00000000000000000000000000000000 > "$out/stage-one.bin"
     printf '%s\n' '${dependency}' > "$out/dependency-path"
+    printf '%s\n' "$acceptanceRevision" > "$out/acceptance-revision"
   '';
   largeDeliveryClosure = pkgs.linkFarm "nix-aws-hybrid-delivery-acceptance" (
     pkgs.lib.imap0 (index: path: { name = "part-${toString index}"; inherit path; }) deliveryParts
