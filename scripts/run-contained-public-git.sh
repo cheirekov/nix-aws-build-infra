@@ -103,6 +103,12 @@ flock -n 9 || {
   printf 'A worker supervisor already holds the host slot\n' >&2
   exit 1
 }
+if [[ "$job" == any ]]; then
+  # The lock proves that no supervisor owns these leftovers of a killed attempt.
+  # Remove them before the broker confirms to the coordinator that work stopped.
+  docker ps -a --filter 'name=^/nix-pg-' --format '{{.Names}}' | xargs -r docker rm -f >/dev/null
+  find "$state" -xdev -mindepth 1 -maxdepth 1 -type d -name 'public-git-attempt.??????' -exec rm -r -- {} +
+fi
 existing=$(docker ps -a --filter 'name=^/nix-pg-' --format '{{.Names}}')
 [[ -z "$existing" ]] || {
   printf 'Existing worker containers require confirmed cleanup\n' >&2
