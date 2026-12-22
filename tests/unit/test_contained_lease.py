@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
+from nix_aws.worker_bundle import git_plan_bytes
 from nix_aws.worker_client import CoordinatorRefused, WorkerClient, run_contained_lease
 
 
@@ -234,3 +235,89 @@ def test_idle_worker_ends_its_pass_without_an_assignment(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="job identity"):
         run_contained_lease(client, "a" * 64, tmp_path, tmp_path / "closure.export", wait_seconds=10,
                             public_git=True, idle_seconds=60)
+
+
+def finished_public_build(tmp_path, monkeypatch, answer):
+    """Serve one finished export and record every request with its time."""
+    tick = [0.0]
+    archive = tmp_path / "closure.export"
+    client = WorkerClient("test-worker", None, 443, None)
+    calls = []
+    plan = {"protocol": "public-git-v1", "repository": "example/project", "commit": "a" * 40,
+            "attribute": "packages.x86_64-linux.large", "system": "x86_64-linux",
+            "source_nar_hash": "sha256-" + "A" * 43 + "=", "drv_path": f"/nix/store/{'a' * 32}-large.drv",
+            "store_path": f"/nix/store/{'b' * 32}-large"}
+    plan["expression_sha256"] = hashlib.sha256(git_plan_bytes(plan)).hexdigest()
+
+    def request(route, **data):
+        calls.append((route, tick[0], data))
+        if route == "/claim":
+            return {"state": "assigned", "job": "a" * 64, "lease": "lease-1", "valid_for_seconds": 60,
+                    "adaptive": True, "worker_plan": plan}
+        if route == "/release":
+            return {"state": "staged" if "result" in data else "queued"}
+        return answer(route, tick, len([call for call in calls if call[0] == route]))
+
+    def put(grant, source, sha256=None, *, heartbeat=None, span=None):
+        calls.append(("PUT", tick[0], {}))
+        heartbeat()
+
+    def sleep(seconds):
+        tick[0] += seconds
+        if not (tmp_path / "completed").exists() and tick[0] >= 29:
+            archive.write_bytes(b"closure bytes")
+            (tmp_path / "retention-enabled").touch()
+            (tmp_path / "completed").write_text("success")
+            tick[0] = 30.0  # A renewal is due and 29 seconds of the lease remain.
+
+    monkeypatch.setattr(client, "request", request)
+    monkeypatch.setattr(client, "_put_artifact", put)
+    monkeypatch.setattr("nix_aws.worker_client.time", SimpleNamespace(monotonic=lambda: tick[0], sleep=sleep))
+
+    def serve():
+        return run_contained_lease(client, "a" * 64, tmp_path, archive, wait_seconds=600, public_git=True,
+                                   console=tmp_path / "guest.log")
+
+    return serve, calls
+
+
+@pytest.mark.parametrize("failing", ["/renew", "/closure-result"])
+def test_one_temporary_coordinator_error_does_not_fail_a_finished_build(tmp_path, monkeypatch, failing):
+    def answer(route, tick, count):
+        if route == failing and count == 1:
+            tick[0] += 3
+            raise OSError("Temporary coordinator error")
+        return {"valid_for_seconds": 60} if route == "/renew" else {"result_ref": "lease-1"}
+
+    serve, calls = finished_public_build(tmp_path, monkeypatch, answer)
+    assert serve()["state"] == "staged"
+    assert calls[-1][0] == "/release" and "outcome" not in calls[-1][2]
+
+
+def test_upload_stops_when_the_confirmed_lease_expires_during_an_outage(tmp_path, monkeypatch):
+    def answer(route, tick, _count):
+        tick[0] += 3
+        raise OSError("Temporary coordinator error")
+
+    serve, calls = finished_public_build(tmp_path, monkeypatch, answer)
+    assert serve()["state"] == "queued"
+    route, _, release = calls[-1]
+    assert route == "/release" and release["outcome"]["reason"] == "delivery_retry"
+    # The confirmed lease ends one second early, at 59 seconds.
+    assert len(calls) > 4 and all(began < 59 for _, began, _ in calls[:-1])
+    assert not any(route == "PUT" for route, _, _ in calls)
+
+
+@pytest.mark.parametrize("rejecting", ["/renew", "/closure-result"])
+def test_explicit_rejection_still_stops_the_upload_at_once(tmp_path, monkeypatch, rejecting):
+    def answer(route, _tick, _count):
+        if route == rejecting:
+            raise CoordinatorRefused("Coordinator rejected the lease")
+        return {"valid_for_seconds": 60}
+
+    serve, calls = finished_public_build(tmp_path, monkeypatch, answer)
+    with pytest.raises(CoordinatorRefused, match="rejected the lease"):
+        serve()
+    assert [call[0] for call in calls].count(rejecting) == 1
+    assert calls[-1][2]["outcome"]["reason"] == "worker_failed"
+    assert not any(call[0] == "PUT" for call in calls)

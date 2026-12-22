@@ -45,10 +45,15 @@ MIN_RETRY_SECONDS = STARTUP_GRACE_SECONDS + 60
 RETRYABLE_FAILURES = {"oom", "heartbeat_lost", "spot_interruption"}
 SPOT_STATE_REASONS = {"Server.SpotInstanceTermination", "Server.SpotInstanceShutdown"}
 STOPPED_STATES = {"terminated", "absent"}
+CONTENTION_REASONS = {"TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded"}
 
 
 class BudgetExceeded(RuntimeError):
     """The atomic monthly reservation did not fit the approved budget."""
+
+
+class BudgetContention(RuntimeError):
+    """Another job used the shared budget counters first. Step Functions retries this name."""
 
 
 class CleanupIncomplete(RuntimeError):
@@ -96,7 +101,8 @@ ssm = boto3.client("ssm", region_name=REGION)
 sns = boto3.client("sns", region_name=REGION)
 lambda_client = boto3.client(
     "lambda", region_name=REGION,
-    config=Config(connect_timeout=10, read_timeout=900),
+    # Leave time inside this Lambda's own 900 s limit to act on a slow verifier.
+    config=Config(connect_timeout=10, read_timeout=840, retries={"total_max_attempts": 1}),
 )
 dynamodb = boto3.resource("dynamodb", region_name=REGION)
 table = dynamodb.Table(JOBS_TABLE)
@@ -198,6 +204,10 @@ def _budget_admission(projected):
     return amount, budget
 
 
+def _cancellation_codes(exc):
+    return {reason.get("Code") for reason in exc.response.get("CancellationReasons", [])} - {None, "None"}
+
+
 def _month_start(year, month):
     return int(calendar.timegm((year, month, 1, 0, 0, 0, 0, 0, 0)))
 
@@ -258,7 +268,10 @@ def _release_budget(job, actual_cost):
             {"Update": {
                 "TableName": JOBS_TABLE,
                 "Key": {"job_id": {"S": job["job_id"]}},
-                "UpdateExpression": "SET budget_released_micros = :reserved, budget_settled_cost_micros = :spent",
+                "UpdateExpression": (
+                    "SET budget_released_micros = :reserved, budget_settled_cost_micros = :spent, "
+                    "budget_settlement_pending = :pending"
+                ),
                 "ConditionExpression": (
                     "execution_id = :owner AND "
                     "(attribute_not_exists(budget_released_micros) OR budget_released_micros = :zero)"
@@ -268,12 +281,40 @@ def _release_budget(job, actual_cost):
                     ":reserved": {"N": str(amount)},
                     ":spent": {"N": str(settled)},
                     ":zero": {"N": "0"},
+                    ":pending": {"BOOL": False},
                 },
             }},
         ],
     )
     job["budget_released_micros"] = amount
     job["budget_settled_cost_micros"] = settled
+
+
+def _settle_budget(job, now):
+    """Record the job's cost, or mark it pending while cleanup is unconfirmed. Safe to repeat."""
+    if job.get("cleanup_error") and job.get("adaptive_disk_max_gib"):
+        # Settlement remains blocked. Estimate at the admitted ceiling even
+        # when the read failure causing pending cleanup also affects DynamoDB.
+        job["attempt_volume_upper_gib"] = job["adaptive_disk_max_gib"]
+    cost = round(_attempt_cost(job, PROFILES[(job["system"], job["profile"])], now), 4)
+    job["budget_settlement_pending"] = False
+    if job.get("budget_month") and int(job.get("budget_reserved_micros", 0)):
+        if _budget_already_settled(job):
+            cost = job["budget_settled_cost_micros"] / 1_000_000
+        elif job.get("cleanup_error"):
+            job["budget_settlement_pending"] = True
+        else:
+            try:
+                _release_budget(job, cost)
+            except ClientError as exc:
+                if (exc.response["Error"]["Code"] != "TransactionCanceledException"
+                        or not _budget_already_settled(job)):
+                    codes = _cancellation_codes(exc)
+                    if codes and codes <= CONTENTION_REASONS:
+                        raise BudgetContention("budget settlement was contended") from exc
+                    raise
+            cost = job["budget_settled_cost_micros"] / 1_000_000
+    job["cost_usd"] = cost
 
 
 def _spot_disk(job, profile):
@@ -503,11 +544,13 @@ def reserve(job):
             or ("budget_month" in existing and not _stored_number(existing, "budget_released_micros"))
         )
         reasons = exc.response.get("CancellationReasons", [])
-        if not blocked and (not reasons or reasons[0].get("Code") != "ConditionalCheckFailed"):
+        if not existing or (
+            not blocked and (not reasons or reasons[0].get("Code") != "ConditionalCheckFailed")
+        ):
             # A different job may have updated the monthly counters. Step
-            # Functions retries ClientError with a new, strongly consistent read.
-            raise
-        if not existing:
+            # Functions repeats the step with a new, strongly consistent read.
+            if _cancellation_codes(exc) <= CONTENTION_REASONS | {"ConditionalCheckFailed"}:
+                raise BudgetContention("budget reservation was contended") from exc
             raise
         result_path = existing.get("result_path", "")
         verified = (
@@ -961,13 +1004,21 @@ def _read_attempt_result(job):
     return True
 
 
-def _reclassify_interrupted_exit(job):
+def _reclassify_interrupted_exit(job, *, final=False):
     """A reclaimed Spot worker reports a generic failure while it shuts down."""
     reported = job["error"]
+    diagnostics = job.setdefault("attempt_diagnostics", {})
+    attempt = str(job["attempts"])
+    earlier = diagnostics.get(attempt, {})
     state, instance = _describe_instance(job["instance_id"])
     _record_worker_exit(job, state, instance)
+    # A terminated instance can lack details that the first reading had.
+    diagnostics[attempt] = earlier | diagnostics[attempt]
     if job["error"]["kind"] != "spot_interruption":
         job["error"] = reported
+        if not final and "ec2_state_reason" not in diagnostics[attempt]:
+            # EC2 can report the interruption late. Look again after cleanup.
+            job["recheck_worker_exit"] = True
 
 
 def _observe_worker_activity(job, heartbeat, now):
@@ -1260,6 +1311,8 @@ def _failed(job, kind, message):
 
 
 def retry_decision(job):
+    if job.get("attempt_cleanup_confirmed") and job.pop("recheck_worker_exit", False):
+        _reclassify_interrupted_exit(job, final=True)
     failure = job.get("error") or {}
     eligible = (
         job.get("build_state") == "failed"
@@ -1393,50 +1446,22 @@ def capacity_retry_decision(job):
     return job
 
 
-def finalize(job):
-    if not job.get("reserved"):
-        job["state"] = "failed"
-        return job
-    cache_verified = bool(job.get("build_state") == "completed" and job.get("result_path")
-                          and (not job.get("out_path") or job["result_path"] == job["out_path"]))
-    if cache_verified:
-        cache_verified = (
-            verify_result_closure(job["result_path"]) is True
-            if CACHE_VERIFIER_ARN else job.get("result_cache_verified") is True
-        )
-    job["cache_verified"] = cache_verified
-    completed = cache_verified and not job.get("cleanup_error")
-    job["state"] = "completed" if completed else "failed"
-    if job.get("build_state") == "completed" and not cache_verified:
-        job["error"] = {"kind": "cache", "message": "result is not verified in the project cache"}
-    now = _now()
-    profile = PROFILES[(job["system"], job["profile"])]
-    if job.get("cleanup_error") and job.get("adaptive_disk_max_gib"):
-        # Settlement remains blocked. Estimate at the admitted ceiling even
-        # when the read failure causing pending cleanup also affects DynamoDB.
-        job["attempt_volume_upper_gib"] = job["adaptive_disk_max_gib"]
-    cost = round(_attempt_cost(job, profile, now), 4)
-    job["budget_settlement_pending"] = False
-    if job.get("budget_month") and int(job.get("budget_reserved_micros", 0)):
-        if _budget_already_settled(job):
-            cost = job["budget_settled_cost_micros"] / 1_000_000
-        elif job.get("cleanup_error"):
-            job["budget_settlement_pending"] = True
-        else:
-            try:
-                _release_budget(job, cost)
-            except ClientError as exc:
-                if (exc.response["Error"]["Code"] != "TransactionCanceledException"
-                        or not _budget_already_settled(job)):
-                    raise
-            cost = job["budget_settled_cost_micros"] / 1_000_000
-    job["cost_usd"] = cost
-    error = job.get("error")
+def _public_error(error):
+    """Turn an error caught by Step Functions into the job error format."""
     if isinstance(error, dict) and "Error" in error:
-        error = {"kind": "infra", "message": str(error.get("Cause", error["Error"]))[:700]}
+        kind = "cache_unknown" if error["Error"] == "CacheProbeUnavailable" else "infra"
+        return {"kind": kind, "message": str(error.get("Cause", error["Error"]))[:700]}
+    return error
+
+
+def _record_result(job, now, *, status_required=True):
+    """Write the final status and the terminal job row."""
+    completed, cache_verified = job["state"] == "completed", job["cache_verified"]
+    error = _public_error(job.get("error"))
+    attempts = job.get("attempts", 0)
     fields = {
         "state": job["state"], "result_path": job.get("result_path", ""),
-        "cost_usd": cost, "ended_at": now, "attempts": job["attempts"],
+        "cost_usd": job["cost_usd"], "ended_at": now, "attempts": attempts,
         "capacity_retries": job.get("capacity_retries", 0), "next_retry_at": 0,
         "error": json.dumps(error),
         "attempt_metrics": json.dumps(job.get("attempt_metrics", {})),
@@ -1451,7 +1476,7 @@ def finalize(job):
         fields["attempt_billing"] = json.dumps(job["attempt_billing"])
     marker = {
         "state": job["state"], "result_path": job.get("result_path", ""),
-        "error": error, "attempts": job["attempts"], "exit_code": 0 if completed else 1,
+        "error": error, "attempts": attempts, "exit_code": 0 if completed else 1,
         "capacity_retries": job.get("capacity_retries", 0), "cache_verified": cache_verified,
         "budget_settlement_pending": job["budget_settlement_pending"],
     }
@@ -1462,10 +1487,38 @@ def finalize(job):
     for field in ("attempt_metrics", "attempt_diagnostics", "attempt_billing"):
         if job.get(field):
             marker[field] = job[field]
-    _put_status(job["job_id"], marker)
+    # Status goes first. A settled terminal row lets an identical job reuse this name.
+    try:
+        _put_status(job["job_id"], marker)
+    except ClientError as exc:
+        if status_required:
+            raise
+        print(f"[orchestrator] final status was not written: {exc}"[:600])
     remove = ("cleanup_pending",) if job.get("attempt_cleanup_confirmed") else ()
     _update_job(job, remove=remove, **fields)
-    if (error or {}).get("kind") == "cancelled" and not job.get("cleanup_error"):
+    return marker
+
+
+def finalize(job):
+    if not job.get("reserved"):
+        job["state"] = "failed"
+        return job
+    now = _now()
+    # Cleanup fixed the cost. Settle it before the slow closure check.
+    _settle_budget(job, now)
+    cache_verified = bool(job.get("build_state") == "completed" and job.get("result_path")
+                          and (not job.get("out_path") or job["result_path"] == job["out_path"]))
+    if cache_verified:
+        cache_verified = (verify_result_closure(job["result_path"]) if CACHE_VERIFIER_ARN
+                          else job.get("result_cache_verified") is True)
+        if cache_verified is None:
+            raise CacheProbeUnavailable("Project cache could not establish whether the result exists")
+    job["cache_verified"] = cache_verified
+    job["state"] = "completed" if cache_verified and not job.get("cleanup_error") else "failed"
+    if job.get("build_state") == "completed" and not cache_verified:
+        job["error"] = {"kind": "cache", "message": "result is not verified in the project cache"}
+    marker = _record_result(job, now)
+    if (marker["error"] or {}).get("kind") == "cancelled" and not job.get("cleanup_error"):
         _ignore_not_found(lambda: ssm.delete_parameter(Name=_parameter(job, _cancel_name(job))),
                           "ParameterNotFound")
     if NOTIFY_TOPIC_ARN:
@@ -1477,6 +1530,36 @@ def finalize(job):
             )
         except ClientError as exc:
             print(f"[orchestrator] notification failed: {exc}")
+    return job
+
+
+def record_failure(job):
+    """Close a job whose Reserve or Finalize step kept failing. Safe to repeat."""
+    row = table.get_item(Key={"job_id": job["job_id"]}, ConsistentRead=True).get("Item", {})
+    owned = row.get("execution_id") == job["execution_id"]
+    caught = job.pop("control_error", None)
+    if owned and row.get("state") == "completed":
+        # Finalize recorded the result before its response was lost.
+        job.update(state="completed", cache_verified=row.get("cache_verified") is True,
+                   result_path=row.get("result_path", ""))
+        return job
+    job.update(state="failed", cache_verified=False,
+               error=_public_error(job.get("error") or caught)
+               or {"kind": "infra", "message": "the orchestrator could not finish this job"})
+    if not owned:
+        return job  # This execution holds no reservation.
+    job.update(budget_month=row.get("budget_month"),
+               budget_reserved_micros=_stored_number(row, "budget_reserved_micros"))
+    now = _now()
+    if row.get("state") != "failed":
+        # Record the pending settlement first, so another failure leaves it visible.
+        profile = PROFILES[(job["system"], job["profile"])]
+        settled = _budget_already_settled(job)
+        job["cost_usd"] = (job["budget_settled_cost_micros"] / 1_000_000 if settled
+                           else round(_attempt_cost(job, profile, now), 4))
+        job["budget_settlement_pending"] = not settled
+        _record_result(job, now, status_required=False)
+    _settle_budget(job, now)
     return job
 
 
@@ -1609,6 +1692,7 @@ ACTIONS = {
     "retry_decision": retry_decision,
     "capacity_retry_decision": capacity_retry_decision,
     "finalize": finalize,
+    "record_failure": record_failure,
     "cleanup": cleanup,
 }
 
@@ -1616,6 +1700,6 @@ ACTIONS = {
 def handler(event, context):
     action = event["action"]
     job = event["job"]
-    if action == "reserve":
+    if "execution_id" in event:
         job["execution_id"] = event["execution_id"]
     return ACTIONS[action](job)

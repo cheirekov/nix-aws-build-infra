@@ -200,3 +200,44 @@ def test_qemu_connection_uses_restricted_network_and_only_socket(short_directory
     assert "restrict=on,ipv6=off" in options
     assert "guestfwd=tcp:10.0.2.100:3128-cmd:" in options
     assert "hostfwd" not in options
+
+
+@pytest.mark.parametrize("origin_sends", [True, False])
+def test_proxy_idle_limit_counts_traffic_in_either_direction(monkeypatch, origin_sends):
+    real_wait, real_open = asyncio.wait_for, asyncio.open_connection
+    monkeypatch.setattr(worker_egress, "IDLE_SECONDS", 0.6, raising=False)
+    # Shorten only the 60 second idle limit.
+    monkeypatch.setattr(worker_egress.asyncio, "wait_for",
+                        lambda task, limit: real_wait(task, 0.6 if limit == 60 else limit))
+
+    async def check():
+        async def origin(reader, writer):
+            await reader.readline()
+            for _ in range(15 if origin_sends else 0):
+                writer.write(b"x" * 100)
+                await writer.drain()
+                await asyncio.sleep(0.1)
+            if not origin_sends:
+                await reader.read()
+            writer.close()
+
+        async def address(_host):
+            return "127.0.0.1"
+
+        async with await asyncio.start_server(origin, "127.0.0.1", 0) as upstream:
+            port = upstream.sockets[0].getsockname()[1]
+            monkeypatch.setattr(worker_egress, "_public_address", address)
+            monkeypatch.setattr(worker_egress.asyncio, "open_connection",
+                                lambda host, _port, **options: real_open(host, port, **options))
+            proxy = worker_egress.Proxy(["cache.example.org"], 10**6)
+            async with await asyncio.start_server(proxy.handle, "127.0.0.1", 0) as server:
+                reader, writer = await real_open("127.0.0.1", server.sockets[0].getsockname()[1])
+                writer.write(b"CONNECT cache.example.org:443 HTTP/1.1\r\n\r\n")
+                await reader.readuntil(b"\r\n\r\n")
+                writer.write(b"GET\n")
+                received = await real_wait(reader.read(), 10)
+                writer.close()
+        assert proxy.active == 0
+        return len(received)
+
+    assert asyncio.run(check()) == (1500 if origin_sends else 0)

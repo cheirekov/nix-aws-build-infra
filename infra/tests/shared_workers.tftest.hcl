@@ -64,6 +64,60 @@ run "default_keeps_shared_fixture_off" {
     condition     = alltrue([for choice in jsondecode(aws_sfn_state_machine.build.definition).States.ExecutionPolicy.Choices : choice.Next == "SourceChoice"])
     error_message = "The default state machine must preserve the existing EC2 path."
   }
+
+  assert {
+    condition = alltrue([
+      for name in ["Reserve", "Finalize", "RecordFailure"] : anytrue([
+        for rule in jsondecode(aws_sfn_state_machine.build.definition).States[name].Retry :
+        contains(rule.ErrorEquals, "BudgetContention") && rule.MaxAttempts >= 8 && try(rule.JitterStrategy, "") == "FULL"
+      ])
+    ])
+    error_message = "Every step that writes the shared budget must retry contention with jitter."
+  }
+
+  assert {
+    condition = (
+      toset([
+        for name, state in jsondecode(aws_sfn_state_machine.build.definition).States : name
+        if anytrue([for rule in try(state.Retry, []) : contains(rule.ErrorEquals, "Sandbox.Timedout") && contains(rule.ErrorEquals, "Lambda.Unknown")])
+      ]) == toset(["Reserve", "Cleanup", "CleanupRetry", "Finalize", "RecordFailure"])
+    )
+    error_message = "Only repeatable orchestrator steps may retry an unknown Lambda outcome."
+  }
+
+  assert {
+    condition = (
+      jsondecode(aws_sfn_state_machine.build.definition).States.Reserve.Catch[0].Next == "RecordFailure" &&
+      jsondecode(aws_sfn_state_machine.build.definition).States.Finalize.Catch[0].Next == "RecordFailure" &&
+      jsondecode(aws_sfn_state_machine.build.definition).States.Finalize.Catch[0].ResultPath == "$.control_error" &&
+      jsondecode(aws_sfn_state_machine.build.definition).States.RecordFailure.Parameters["execution_id.$"] == "$$.Execution.Id" &&
+      jsondecode(aws_sfn_state_machine.build.definition).States.RecordFailure.Next == "ReportChoice"
+    )
+    error_message = "A failed Reserve or Finalize step must record a terminal job and settle its reservation."
+  }
+
+  assert {
+    condition = (
+      one([for choice in jsondecode(aws_sfn_state_machine.build.definition).States.CleanupChoice.Choices : choice if choice.Next == "RetryDecision"]).And == [
+        { Variable = "$.recheck_worker_exit", IsPresent = true },
+        { Variable = "$.recheck_worker_exit", BooleanEquals = true },
+        { Variable = "$.control_error", IsPresent = false },
+      ] &&
+      [for choice in jsondecode(aws_sfn_state_machine.build.definition).States.RetryChoice.Choices : choice.Next] == ["AfterCleanupChoice", "CleanupRetry"] &&
+      jsondecode(aws_sfn_state_machine.build.definition).States.AfterCleanupChoice.Choices[0].Next == "PrepareAttempt" &&
+      jsondecode(aws_sfn_state_machine.build.definition).States.AfterCleanupChoice.Default == "Finalize"
+    )
+    error_message = "A generic worker exit must be checked once more after cleanup, without repeating the cleanup."
+  }
+
+  assert {
+    condition = one([
+      for statement in data.aws_iam_policy_document.local_operator.statement : statement if statement.sid == "ReadMonthlyBudget"
+      ]).actions == toset(["dynamodb:GetItem"]) && one([
+      for statement in data.aws_iam_policy_document.local_operator.statement : statement if statement.sid == "ReadMonthlyBudget"
+    ]).resources == toset([aws_dynamodb_table.budget.arn])
+    error_message = "The operator role may only read items from the budget table."
+  }
 }
 
 run "shared_fixture_has_independent_terminal_paths" {
@@ -248,5 +302,13 @@ run "offline_closure_checks_cache_before_queueing" {
       aws_lambda_function.shared_worker_publisher[0].memory_size == 6144
     )
     error_message = "An approved closure must verify the cache before queueing, report on GitHub, and have bounded transfer and publisher resources."
+  }
+
+  assert {
+    condition = [
+      for statement in jsondecode(aws_iam_role_policy.shared_worker_staging[0].policy).Statement : statement.Resource
+      if contains(statement.Action, "s3:ListBucket")
+    ] == [aws_s3_bucket.shared_worker_staging[0].arn]
+    error_message = "The coordinator needs to list only the staging bucket, so S3 reports a missing upload as 404."
   }
 }

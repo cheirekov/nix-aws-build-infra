@@ -520,27 +520,32 @@ class App:
         )
         return result.returncode == 0
 
-    def verified_cache_closure(self, cache_url: str, path: str) -> bool:
-        """Verify signatures and contents of the full runtime closure."""
+    def verified_cache_closure(self, cache_url: str, path: str) -> bool | None:
+        """Verify the full runtime closure. None means the answer is unknown."""
         try:
             policy = self.provisioner_config().get("build_job_cache_policy")
             keys = (policy or {}).get("trusted_public_keys")
             if not isinstance(keys, list) or not keys or not all(isinstance(key, str) for key in keys):
-                return False
+                return None
             result = subprocess.run(
                 ["nix", "store", "verify", "--store", cache_url, "--recursive",
                  "--sigs-needed", "1", "--option", "trusted-public-keys", " ".join(keys),
                  "--option", "extra-trusted-public-keys", "",
                  "--option", "narinfo-cache-negative-ttl", "0", path],
                 check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                text=True,
+                capture_output=True,
                 timeout=600,
             )
         except (OSError, NixAwsError, ValueError, subprocess.CalledProcessError,
                 subprocess.TimeoutExpired):
+            return None
+        if result.returncode == 0:
+            return True
+        # Nix reports an absent result this way. Outages and bad contents differ.
+        if f"path '{path}' is not valid" in result.stderr:
             return False
-        return result.returncode == 0
+        return None
 
     def filter_public_paths(self, paths: Iterable[str]) -> list[str]:
         """Drop output paths an upstream public substituter already serves."""
@@ -935,20 +940,22 @@ class App:
             float(item.get("estimated_cost", {}).get("N", "0")) for item in data.get("Items", [])
         )
 
-    def orchestrated_month(self) -> dict[str, float] | None:
-        """Read the orchestrator's ledger, or None when it cannot be read."""
+    def orchestrated_month(self) -> dict[str, float]:
+        """Read the orchestrator's ledger of the current month."""
         month = dt.datetime.now(dt.UTC).strftime("%Y-%m")
         try:
-            item = self.aws_json(
+            output = self.aws(
                 "dynamodb", "get-item", "--table-name", f"{self.project}-budget",
-                "--key", json.dumps({"month": {"S": month}}), "--consistent-read",
-            ).get("Item", {})
-        except (NixAwsError, subprocess.CalledProcessError):
-            return None
-        return {
-            name: int(item.get(f"{name}_micros", {}).get("N", "0")) / 1_000_000
-            for name in ("spent", "reserved")
-        }
+                "--key", json.dumps({"month": {"S": month}}), "--consistent-read", "--output", "json",
+            ).stdout
+            # The AWS CLI prints nothing when the month has no record yet.
+            item = json.loads(output.strip() or "{}").get("Item", {})
+            return {
+                name: int(item.get(f"{name}_micros", {}).get("N", "0")) / 1_000_000
+                for name in ("spent", "reserved")
+            }
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            raise NixAwsError(f"the orchestrator ledger cannot be read: {failure_message(exc)}") from exc
 
     def budget_preflight(
         self,
@@ -961,6 +968,16 @@ class App:
         profile = PROFILES[(system, profile_name)]
         projected = high * profile.ttl_hours
         month = self.monthly_estimate(table)
+        try:
+            ledger = self.orchestrated_month()
+            month += ledger["spent"] + ledger["reserved"]
+        except NixAwsError as exc:
+            print(f"[nix-aws] warning: {exc}; the recorded month covers sessions only", file=sys.stderr)
+            if not allow_override:
+                raise NixAwsError(
+                    "spending on orchestrated builds is unknown; "
+                    "use --allow-budget-override after reviewing it"
+                ) from exc
         print(
             f"[nix-aws] estimated hourly cost: ${low:.2f}-${high:.2f}; "
             f"TTL upper estimate: ${projected:.2f}; recorded month: ${month:.2f}"
@@ -1876,7 +1893,8 @@ class App:
         self.require_operator_identity()
         config = self.provisioner_config()
         cache_url = str(config["cache_url"])
-        if self.verified_cache_closure(cache_url, out_path):
+        cached = self.verified_cache_closure(cache_url, out_path)
+        if cached:
             return self.job_record_cached(job_id, system, profile_name, installable, out_path)
         if orchestrated:
             legacy = self.job_existing(job_id)
@@ -1902,6 +1920,11 @@ class App:
                 job_id, installable, system, profile_name, config, out_path, _drv_path,
                 **({"spot_disk": spot_disk} if spot_disk is not None else {}),
                 **({"build_to_end": True} if build_to_end else {}),
+            )
+        if cached is None:
+            raise NixAwsError(
+                f"The project cache could not be verified for {out_path}, so no builder was started. "
+                "Check access to the cache and try again."
             )
         lock_table = str(config["build_lock_table"])
         profile = PROFILES[(system, profile_name)]
@@ -2001,14 +2024,16 @@ class App:
         print(json.dumps({"job_id": job_id, "instance_id": instance_id, "status_parameter": status_parameter, "source_kind": source_kind}, indent=2))
         return job_id
 
-    def execution_status(self, execution_arn: str) -> str:
+    def describe_execution(self, execution_arn: str) -> dict[str, Any]:
         try:
-            data = self.aws_json(
+            return self.aws_json(
                 "stepfunctions", "describe-execution", "--execution-arn", execution_arn
             )
         except (NixAwsError, subprocess.CalledProcessError):
-            return ""
-        return str(data.get("status", ""))
+            return {}
+
+    def execution_status(self, execution_arn: str) -> str:
+        return str(self.describe_execution(execution_arn).get("status", ""))
 
     def job_status(self, job_id: str) -> dict[str, Any]:
         state = self.job_state_for_client(job_id)
@@ -2051,45 +2076,52 @@ class App:
                 "result_path": state["result_path"],
             }
         marker = self.job_marker(state)
-        result = {"job_id": job_id, **marker}
-        if (
-            state.get("orchestrated")
-            and state.get("execution_arn")
-            and marker.get("state") not in ("completed", "failed")
-        ):
-            status = state.get("execution", {}).get("status") or self.execution_status(state["execution_arn"])
-            if status == "SUCCEEDED":
-                try:
-                    execution = state.get("execution") or self.aws_json(
-                        "stepfunctions", "describe-execution",
-                        "--execution-arn", state["execution_arn"],
-                    )
-                    payload = json.loads(execution.get("output") or "{}")
-                except (NixAwsError, subprocess.CalledProcessError, ValueError):
-                    payload = {}
-                if (
-                    isinstance(payload, dict)
-                    and payload.get("state") == "completed"
-                    and payload.get("cache_verified") is True
-                    and payload.get("result_path")
-                ):
-                    return {
-                        "job_id": job_id,
-                        "state": "completed",
-                        "cached": bool(
-                            payload.get("cached")
-                            or payload.get("deduplicated_state") == "completed"
-                        ),
-                        "cache_verified": True,
-                        "result_path": payload["result_path"],
-                    }
-            if status in ("FAILED", "TIMED_OUT", "ABORTED"):
-                result["state"] = "failed"
-                result["error"] = {
-                    "kind": "infra",
-                    "message": f"orchestrator execution {status}",
+        if state.get("orchestrated") and state.get("execution_arn"):
+            execution = state.get("execution") or self.describe_execution(state["execution_arn"])
+            return {"job_id": job_id, **self.orchestrated_status(execution, marker)}
+        return {"job_id": job_id, **marker}
+
+    @staticmethod
+    def orchestrated_status(execution: dict[str, Any], marker: dict[str, Any]) -> dict[str, Any]:
+        """Describe one execution. Other runs of the same job share its marker."""
+        status = execution.get("status")
+        finished = marker.get("state") in ("completed", "failed")
+        if status == "RUNNING" and finished:
+            return {"state": "running"}
+        if status == "SUCCEEDED":
+            try:
+                payload = json.loads(execution.get("output") or "{}")
+            except ValueError:
+                payload = {}
+            if (
+                isinstance(payload, dict)
+                and payload.get("state") == "completed"
+                and payload.get("cache_verified") is True
+                and payload.get("result_path")
+            ):
+                same = marker.get("state") == "completed" and marker.get("result_path") == payload["result_path"]
+                return {
+                    **(marker if same else {}),
+                    "state": "completed",
+                    "cached": bool(
+                        payload.get("cached")
+                        or payload.get("deduplicated_state") == "completed"
+                    ),
+                    "cache_verified": True,
+                    "result_path": payload["result_path"],
                 }
-        return result
+        if status in ("FAILED", "TIMED_OUT", "ABORTED"):
+            # Any other error ended the execution before it wrote a marker.
+            wrote_marker = execution.get("error") in (None, "BuildFailed", "States.Timeout")
+            if wrote_marker and marker.get("state") == "failed":
+                return marker
+            cause = f": {execution['cause']}" if execution.get("cause") else ""
+            return {
+                **(marker if wrote_marker and not finished else {}),
+                "state": "failed",
+                "error": {"kind": "infra", "message": f"orchestrator execution {status}{cause}"},
+            }
+        return marker
 
     def job_fetch(self, job_id: str) -> int:
         marker = self.job_status(job_id)
@@ -2132,20 +2164,29 @@ class App:
         prefix = source.replace(":stateMachine:", ":execution:", 1) + ":"
         if not original.startswith(prefix):
             raise NixAwsError("Execution ARN does not identify a build in this deployment")
-        recovery_id = "publish-" + hashlib.sha256(original.encode()).hexdigest()[:32]
-        request = {"execution_policy": "resume-publication", "original_execution_id": original,
-                   "job_id": recovery_id}
-        execution_arn = prefix + recovery_id
-        try:
-            response = self.aws_json(
-                "stepfunctions", "start-execution", "--state-machine-arn", source,
-                "--name", recovery_id, "--input", json.dumps(request, separators=(",", ":")),
-            )
-        except subprocess.CalledProcessError:
-            previous = self.aws_json("stepfunctions", "describe-execution", "--execution-arn", execution_arn)
+        base = "publish-" + hashlib.sha256(original.encode()).hexdigest()[:32]
+        # A finished execution keeps its name, so each new recovery gets the next one.
+        for attempt in range(1, 21):
+            recovery_id = base if attempt == 1 else f"{base}-{attempt}"
+            request = {"execution_policy": "resume-publication", "original_execution_id": original,
+                       "job_id": recovery_id}
+            try:
+                response = self.aws_json(
+                    "stepfunctions", "start-execution", "--state-machine-arn", source,
+                    "--name", recovery_id, "--input", json.dumps(request, separators=(",", ":")),
+                )
+                break
+            except subprocess.CalledProcessError:
+                previous = self.describe_execution(prefix + recovery_id)
+                if not previous:
+                    raise
             if json.loads(previous["input"]) != request:
                 raise NixAwsError("Existing publication recovery has different inputs")
-            response = previous
+            if previous["status"] not in ("FAILED", "TIMED_OUT", "ABORTED"):
+                response = previous
+                break
+        else:
+            raise NixAwsError("Publication recovery failed 20 times. Check the publisher before another attempt.")
         print(json.dumps({"job_id": recovery_id, "execution_arn": response["executionArn"]}, indent=2))
 
 
@@ -2644,21 +2685,21 @@ def run(args: argparse.Namespace) -> int:
             return 0
         table = str(config["build_lock_table"])
         sessions = app.monthly_estimate(table)
-        ledger = app.orchestrated_month()
-        print(
-            json.dumps(
-                {
-                    # The ledger starts each month from the recorded sessions.
-                    "recorded_month_usd": round(max(sessions, (ledger or {}).get("spent", 0)), 2),
-                    "reserved_usd": round(ledger["reserved"], 2) if ledger else None,
-                    "orchestrator_ledger_read": ledger is not None,
-                    "soft_ceiling_usd": float(
-                        os.environ.get("NIX_AWS_MONTHLY_BUDGET_USD", str(DEFAULT_BUDGET))
-                    ),
-                },
-                indent=2,
-            )
-        )
+        report = {
+            "recorded_month_usd": None,
+            "sessions_usd": round(sessions, 2),
+            "reserved_usd": None,
+            "orchestrator_ledger_read": False,
+            "soft_ceiling_usd": float(os.environ.get("NIX_AWS_MONTHLY_BUDGET_USD", str(DEFAULT_BUDGET))),
+        }
+        try:
+            ledger = app.orchestrated_month()
+            # Sessions are recorded separately and never enter the ledger.
+            report.update(recorded_month_usd=round(sessions + ledger["spent"], 2),
+                          reserved_usd=round(ledger["reserved"], 2), orchestrator_ledger_read=True)
+        except NixAwsError as exc:
+            report["unknown_reason"] = str(exc)
+        print(json.dumps(report, indent=2))
         return 0
     if args.command == "lease":
         app.require_operator_identity()
@@ -2718,7 +2759,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 128 + exc.signum
-    except (LeaseError, NixAwsError, subprocess.CalledProcessError, KeyError, ValueError, OSError) as exc:
+    except (LeaseError, NixAwsError, subprocess.SubprocessError, KeyError, ValueError, OSError) as exc:
         print(f"nix-aws: {failure_message(exc)}", file=sys.stderr)
         return 1
     finally:

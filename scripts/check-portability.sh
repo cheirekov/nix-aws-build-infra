@@ -26,6 +26,22 @@ reject() {
   fi
 }
 
+# Private names stay in an ignored local file. Report only the affected files,
+# because CI logs of a public repository are public too.
+private_names="${NIX_AWS_PRIVATE_NAMES_FILE:-${repo_root}/.deployment/private-names.txt}"
+if [[ -f "${private_names}" ]]; then
+  # An empty pattern would match every file.
+  if rg --hidden --fixed-strings --ignore-case --files-with-matches \
+    --file <(sed '/^[[:space:]]*$/d' "${private_names}") \
+    "${generic_paths[@]}" "${repo_root}/AGENTS.md" >&2; then
+    printf 'Portability check failed (private name in the files above).\n' >&2
+    exit 1
+  fi
+elif [[ -n "${NIX_AWS_PRIVATE_NAMES_FILE:-}" ]]; then
+  printf 'The private name list does not exist: %s\n' "${private_names}" >&2
+  exit 1
+fi
+
 # Tenant-specific values are permitted only in an explicitly named public
 # reference deployment under deployments/. Generic code and documentation must
 # remain usable by a fork without editing source files.

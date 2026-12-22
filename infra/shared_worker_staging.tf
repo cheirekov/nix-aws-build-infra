@@ -109,6 +109,11 @@ resource "aws_iam_role_policy" "shared_worker_staging" {
           "${aws_s3_bucket.shared_worker_staging[0].arn}/attempts/*/closure.export",
           "${aws_s3_bucket.shared_worker_staging[0].arn}/attempts/*/closure.parts/*",
         ]
+        }] : [], local.github_closure_enabled ? [{
+        # Without this, S3 answers 403 for a missing upload and the worker slot stays held.
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket"]
+        Resource = aws_s3_bucket.shared_worker_staging[0].arn
     }] : [])
   })
 }

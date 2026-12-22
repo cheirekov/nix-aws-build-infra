@@ -163,6 +163,7 @@
               nodejs
               opentofu
               packer
+              python3Packages.boto3
               python3Packages.pytest
               ripgrep
               ruff

@@ -41,6 +41,7 @@ export async function publish(job, appId, privateKey) {
     cleanup_pending: "cleanup",
     expired: "timeout",
     cache_failed: "cache",
+    cancelled: "cancelled",
     failed: "attempt_limit",
   };
   const reason = job.cleanup_error ? "cleanup"
@@ -58,7 +59,6 @@ export async function publish(job, appId, privateKey) {
     attempt_limit: "The worker could not deliver a result within the allowed attempts.",
     build_deadline: "The worker began controlled shutdown at its approved build deadline.",
     progress_unverified: "The worker could not confirm build progress within the observation window.",
-    cancelled: "The build was cancelled.",
     lease_lost: "The worker lost its execution lease.",
     startup_failed: "The isolated build guest failed before compilation.",
     build_failed: "The isolated build did not finish successfully.",

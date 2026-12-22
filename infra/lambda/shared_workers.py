@@ -50,12 +50,19 @@ class DynamoQueue:
         return int(item["version"]["N"]), json.loads(item["record"]["S"])
 
     def candidates(self, scope, now):
-        response = self.client.query(
-            TableName=self.table, IndexName="pending", Limit=16,
-            KeyConditionExpression="queue_scope = :scope AND queue_order > :now",
-            ExpressionAttributeValues={":scope": {"S": scope}, ":now": {"S": f"{now:012d}~"}},
-        )
-        return [item["id"]["S"] for item in response["Items"]]
+        """Yield up to 64 queued jobs. Later pages are read only when earlier jobs do not fit."""
+        start = {}
+        for _ in range(_CANDIDATE_PAGES):
+            response = self.client.query(
+                TableName=self.table, IndexName="pending", Limit=16,
+                KeyConditionExpression="queue_scope = :scope AND queue_order > :now",
+                ExpressionAttributeValues={":scope": {"S": scope}, ":now": {"S": f"{now:012d}~"}},
+                **start,
+            )
+            yield from (item["id"]["S"] for item in response["Items"])
+            if "LastEvaluatedKey" not in response:
+                return
+            start = {"ExclusiveStartKey": response["LastEvaluatedKey"]}
 
     def write(self, *changes):
         requests = []
@@ -100,6 +107,7 @@ _MIN_PUBLICATION_WINDOW = 960  # Deployed closure Lambda timeout (900 s) plus co
 _OBSERVATION_WINDOW = 300
 _PROGRESS_WINDOW = 900
 _MAX_CONSOLE_BYTES = 64 * 1024**2
+_CANDIDATE_PAGES = 4
 _ATTEMPT_REASONS = frozenset({
     "build_deadline", "progress_unverified", "cancelled", "lease_lost",
     "startup_failed", "build_failed", "export_failed", "host_pressure",

@@ -285,7 +285,27 @@ locals {
     MaxAttempts     = 3
     BackoffRate     = 2
   }]
-  job_cleanup_retry = concat(local.job_task_retry, [{
+  # Only for steps that can repeat after Lambda stopped without an answer.
+  job_unknown_retry = [{
+    ErrorEquals     = ["Sandbox.Timedout", "Lambda.Unknown"]
+    IntervalSeconds = 15
+    MaxAttempts     = 1
+  }]
+  # Matrix jobs compete for one monthly counter, so spread out their retries.
+  job_budget_retry = [{
+    ErrorEquals     = ["BudgetContention"]
+    IntervalSeconds = 1
+    MaxAttempts     = 8
+    BackoffRate     = 2
+    MaxDelaySeconds = 20
+    JitterStrategy  = "FULL"
+  }]
+  job_cache_retry = [{
+    ErrorEquals     = ["CacheProbeUnavailable"]
+    IntervalSeconds = 5
+    MaxAttempts     = 1
+  }]
+  job_cleanup_retry = concat(local.job_task_retry, local.job_unknown_retry, [{
     ErrorEquals     = ["CleanupIncomplete"]
     IntervalSeconds = 15
     MaxAttempts     = 2
@@ -337,11 +357,9 @@ resource "aws_sfn_state_machine" "build" {
         Resource   = aws_lambda_function.orchestrator.arn
         Parameters = { action = "check_cache", "job.$" = "$" }
         ResultPath = "$"
-        Retry = concat(local.job_task_retry, [{
-          ErrorEquals = ["CacheProbeUnavailable"], IntervalSeconds = 5, MaxAttempts = 1
-        }])
-        Catch = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "CacheProbeUnavailable" }]
-        Next  = "CacheChoice"
+        Retry      = concat(local.job_task_retry, local.job_cache_retry)
+        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "CacheProbeUnavailable" }]
+        Next       = "CacheChoice"
       }
       CacheChoice = {
         Type    = "Choice"
@@ -358,11 +376,9 @@ resource "aws_sfn_state_machine" "build" {
         Resource   = aws_lambda_function.orchestrator.arn
         Parameters = { action = "reserve", "job.$" = "$", "execution_id.$" = "$$.Execution.Id" }
         ResultPath = "$"
-        Retry = concat(local.job_task_retry, [{
-          ErrorEquals = ["CacheProbeUnavailable"], IntervalSeconds = 5, MaxAttempts = 1
-        }])
-        Catch = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "InfrastructureFailed" }]
-        Next  = "ReserveChoice"
+        Retry      = concat(local.job_task_retry, local.job_budget_retry, local.job_cache_retry, local.job_unknown_retry)
+        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "RecordFailure" }]
+        Next       = "ReserveChoice"
       }
       ReserveChoice = {
         Type = "Choice"
@@ -490,9 +506,23 @@ resource "aws_sfn_state_machine" "build" {
         Next       = "RetryChoice"
       }
       RetryChoice = {
-        Type    = "Choice"
-        Choices = [{ Variable = "$.retry_build", BooleanEquals = true, Next = "CleanupRetry" }]
+        Type = "Choice"
+        Choices = [
+          {
+            And = [
+              { Variable = "$.attempt_cleanup_confirmed", IsPresent = true },
+              { Variable = "$.attempt_cleanup_confirmed", BooleanEquals = true },
+            ]
+            Next = "AfterCleanupChoice"
+          },
+          { Variable = "$.retry_build", BooleanEquals = true, Next = "CleanupRetry" },
+        ]
         Default = "Cleanup"
+      }
+      AfterCleanupChoice = {
+        Type    = "Choice"
+        Choices = [{ Variable = "$.retry_build", BooleanEquals = true, Next = "PrepareAttempt" }]
+        Default = "Finalize"
       }
       CleanupRetry = {
         Type       = "Task"
@@ -514,10 +544,24 @@ resource "aws_sfn_state_machine" "build" {
       }
       CleanupChoice = {
         Type = "Choice"
-        Choices = [{ And = [
-          { Variable = "$.capacity_unavailable", IsPresent = true },
-          { Variable = "$.capacity_unavailable", BooleanEquals = true },
-        ], Next = "CapacityRetryDecision" }]
+        Choices = [
+          {
+            And = [
+              { Variable = "$.capacity_unavailable", IsPresent = true },
+              { Variable = "$.capacity_unavailable", BooleanEquals = true },
+            ]
+            Next = "CapacityRetryDecision"
+          },
+          {
+            # EC2 can report a Spot interruption late. Check once more after termination.
+            And = [
+              { Variable = "$.recheck_worker_exit", IsPresent = true },
+              { Variable = "$.recheck_worker_exit", BooleanEquals = true },
+              { Variable = "$.control_error", IsPresent = false },
+            ]
+            Next = "RetryDecision"
+          },
+        ]
         Default = "Finalize"
       }
       CapacityRetryDecision = {
@@ -544,7 +588,16 @@ resource "aws_sfn_state_machine" "build" {
         Resource   = aws_lambda_function.orchestrator.arn
         Parameters = { action = "finalize", "job.$" = "$" }
         ResultPath = "$"
-        Retry      = local.job_task_retry
+        Retry      = concat(local.job_task_retry, local.job_budget_retry, local.job_cache_retry, local.job_unknown_retry)
+        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.control_error", Next = "RecordFailure" }]
+        Next       = "ReportChoice"
+      }
+      RecordFailure = {
+        Type       = "Task"
+        Resource   = aws_lambda_function.orchestrator.arn
+        Parameters = { action = "record_failure", "job.$" = "$", "execution_id.$" = "$$.Execution.Id" }
+        ResultPath = "$"
+        Retry      = concat(local.job_task_retry, local.job_budget_retry, local.job_unknown_retry)
         Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "InfrastructureFailed" }]
         Next       = "ReportChoice"
       }

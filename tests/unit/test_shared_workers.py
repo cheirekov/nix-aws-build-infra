@@ -49,18 +49,21 @@ class FakeDynamo:
             return {"Item": deepcopy(item)} if item else {}
 
     def query(self, *, TableName, IndexName, Limit, KeyConditionExpression,
-              ExpressionAttributeValues):
+              ExpressionAttributeValues, ExclusiveStartKey=None):
         assert TableName == "test" and IndexName == "pending"
         assert KeyConditionExpression == "queue_scope = :scope AND queue_order > :now"
         scope = ExpressionAttributeValues[":scope"]
         cutoff = ExpressionAttributeValues[":now"]["S"]
+        if ExclusiveStartKey:
+            cutoff = ExclusiveStartKey["queue_order"]["S"]
         with self.lock:
             rows = sorted(
                 (i for i in self.items.values() if i.get("queue_scope") == scope
                  and i["queue_order"]["S"] > cutoff),
                 key=lambda i: i["queue_order"]["S"],
             )
-            return {"Items": [{"id": i["id"]} for i in rows[:Limit]]}
+            page = [{field: i[field] for field in ("id", "queue_scope", "queue_order")} for i in rows[:Limit]]
+            return {"Items": page} | ({"LastEvaluatedKey": page[-1]} if len(rows) > Limit else {})
 
     def transact_write_items(self, *, TransactItems):
         if self.before_write:
@@ -447,6 +450,58 @@ def test_closure_only_authorizes_the_right_worker_attempt_and_immutable_result(q
     assert coordinator.store.get("host#host-a")[1].get("lease") is None
 
 
+class S3ClientError(Exception):
+    def __init__(self, code):
+        self.response = {"Error": {"Code": code}}
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_missing_upload_frees_the_worker_and_denied_access_does_not(queue, recover):
+    _, clock, coordinator = queue
+    plan = {"protocol": "offline-closure-v1", "commit": "a" * 40, "attribute": "packages.x86_64-linux.report",
+            "expression_sha256": "b" * 64, "input_sha256": "c" * 64, "input_bytes": 159,
+            "store_path": f"/nix/store/{'a' * 32}-report", "trusted_hosts": ["host-a"]}
+    launch(coordinator, clock[0], execution_policy="shared-closure", worker_plan=plan,
+           target=f".#{plan['attribute']}", commit=plan["commit"])
+    token = enroll(coordinator)
+    lease = coordinator.claim("host-a", token, "session", True, plan["protocol"])["lease"]
+    s3 = Mock(exceptions=SimpleNamespace(ClientError=S3ClientError))
+    stage = shared_workers.S3Staging(s3, "stage", clock=lambda: clock[0])
+    coordinator.closure_transfer("host-a", token, lease, "session", stage, {"size": 312, "sha256": "d" * 64})
+    if recover:
+        clock[0] += 61
+    event = {
+        "routeKey": "POST /release",
+        "headers": {"content-type": "application/json", "authorization": f"Bearer {token}"},
+        "body": json.dumps({"host": "host-a", "session": "session", "lease": lease, "stopped": True}
+                           | ({"recover_expired": True} if recover else {})),
+    }
+    # S3 hides a missing key behind 403 without s3:ListBucket. The code must not guess.
+    s3.head_object.side_effect = S3ClientError("403")
+    with pytest.raises(S3ClientError):
+        shared_workers.worker_http(coordinator, event, stage)
+    assert coordinator.store.get("host#host-a")[1]["lease"] == lease
+
+    s3.head_object.side_effect = S3ClientError("404")
+    reply = shared_workers.worker_http(coordinator, event, stage)
+    assert reply["statusCode"] == 200 and json.loads(reply["body"]) == {"state": "queued"}
+    assert "lease" not in coordinator.store.get("host#host-a")[1]
+
+
+@pytest.mark.parametrize(("blocked", "expected"), [(16, "assigned"), (63, "assigned"), (64, "idle")])
+def test_claim_looks_past_ineligible_jobs_up_to_a_limit(queue, blocked, expected):
+    _, clock, coordinator = queue
+    plan = {"protocol": "offline-closure-v1", "commit": "a" * 40, "attribute": "packages.x86_64-linux.report",
+            "expression_sha256": "b" * 64, "input_sha256": "c" * 64, "input_bytes": 159,
+            "store_path": f"/nix/store/{'a' * 32}-report", "trusted_hosts": ["another-host"]}
+    for index in range(blocked):
+        launch(coordinator, clock[0], execution=f"blocked-{index}", execution_policy="shared-closure",
+               worker_plan=plan, target=f".#{plan['attribute']}", commit=plan["commit"])
+    launch(coordinator, clock[0], execution="eligible", ttl_seconds=600)
+    token = enroll(coordinator)
+    assert coordinator.claim("host-a", token, "session", True)["state"] == expected
+
+
 def test_staging_and_execution_identity(queue):
     client, clock, coordinator = queue
     assert launch(coordinator, clock[0])["state"] == "queued"
@@ -475,7 +530,7 @@ def test_two_claims_cannot_own_one_slot_or_job(queue, same_host):
     if same_host:
         launch(coordinator, clock[0], execution="other")
         candidates = other.store.candidates
-        other.store.candidates = lambda scope, now: list(reversed(candidates(scope, now)))
+        other.store.candidates = lambda scope, now: list(candidates(scope, now))[::-1]
     client.before_write = Barrier(2, timeout=5).wait
 
     def claim(service, host, token, session):

@@ -29,6 +29,10 @@ class CoordinatorRefused(ValueError):
     pass
 
 
+class LeaseExpired(CoordinatorRefused):
+    """The last confirmed lease ended before the coordinator renewed it."""
+
+
 class WorkerClient:
     def __init__(self, host: str, token: str | None, port: int, ca: Path | None,
                  *, hostname: str = "127.0.0.1"):
@@ -103,7 +107,7 @@ class WorkerClient:
                 digest.update(chunk)
             source.seek(0)
             result = {"size": os.fstat(source.fileno()).st_size, "sha256": digest.hexdigest()}
-            grant = self.request("/closure-result", lease=lease, result=result)
+            grant = self._closure_grant(lease, heartbeat, result=result)
             try:
                 self._put_artifact(grant, source, result["sha256"], heartbeat=heartbeat)
             except (OSError, http.client.HTTPException):
@@ -112,11 +116,21 @@ class WorkerClient:
                 # The previous PUT may already have reached S3. Use a fresh
                 # grant for the same immutable object and let release check it.
                 heartbeat()
-                renewed = self.request("/closure-result", lease=lease, result=result)
+                renewed = self._closure_grant(lease, heartbeat, result=result)
                 if renewed["result_ref"] != grant["result_ref"]:
                     raise CoordinatorRefused("Renewed upload grant changed the result reference")
                 self._put_artifact(renewed, source, result["sha256"], heartbeat=heartbeat)
         return {"result_ref": grant["result_ref"], "result": result}
+
+    def _closure_grant(self, lease, heartbeat, **fields):
+        for attempt in range(10):
+            try:
+                return self.request("/closure-result", lease=lease, **fields)
+            except (OSError, http.client.HTTPException):
+                if heartbeat is None or attempt == 9:
+                    raise
+                time.sleep(1)
+                heartbeat()  # Stops the retries when the lease has expired.
 
     def _upload_closure_parts(self, lease, source, size, heartbeat):
         whole = hashlib.sha256()
@@ -136,10 +150,10 @@ class WorkerClient:
         for index, offset, length in result_parts(size):
             for attempt in range(3):
                 heartbeat()
+                grant = self._closure_grant(lease, heartbeat, result=receipt, part=index)
+                if grant["result_ref"] != lease:
+                    raise CoordinatorRefused("Upload grant does not belong to the current lease")
                 try:
-                    grant = self.request("/closure-result", lease=lease, result=receipt, part=index)
-                    if grant["result_ref"] != lease:
-                        raise CoordinatorRefused("Upload grant does not belong to the current lease")
                     self._put_artifact(grant, source, parts[index], heartbeat=heartbeat, span=(offset, length))
                     break
                 except (OSError, http.client.HTTPException):
@@ -377,10 +391,13 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
             drain_reason = "host_pressure"
             raise CoordinatorRefused("Host services require the worker to stop transferring")
         began = time.monotonic()
-        if began >= until:
-            raise CoordinatorRefused("Contained worker lease expired")
-        if began >= renew_at:
-            until, renew_at = renew_time(renew_request(), began)
+        if renew_at <= began < until:
+            try:
+                until, renew_at = renew_time(renew_request(), began)
+            except (OSError, http.client.HTTPException):
+                renew_at = began + 1  # The confirmed lease still applies.
+        if time.monotonic() >= until:
+            raise LeaseExpired("Contained worker lease expired")
         if drain_reason:
             raise CoordinatorRefused("Coordinator requested drain before publication")
 
@@ -437,7 +454,7 @@ def _serve_contained_lease(client, grant, job, expiry, completed, nar, started, 
                     try:
                         heartbeat()
                         release.update(client.upload_closure(lease, nar, heartbeat=heartbeat))
-                    except (OSError, http.client.HTTPException):
+                    except (OSError, http.client.HTTPException, LeaseExpired):
                         if not adaptive:
                             raise
                         reason = "delivery_retry" if expiry.with_name("retention-enabled").is_file() else "transfer_failed"

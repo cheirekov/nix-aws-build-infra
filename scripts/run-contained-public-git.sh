@@ -124,7 +124,7 @@ if [[ "$job" != any ]] && ! mkdir -m 700 "$logs" 2>/dev/null; then
   [[ -d "$logs" && ! -L "$logs" ]] || exit 1
   logs=$(mktemp -d "$logs/attempt.XXXXXX")
 fi
-exec > >(tee -a "$logs/supervisor.log") 2>&1
+exec > >(exec tee -a "$logs/supervisor.log" 9>&-) 2>&1
 
 work=$(mktemp -d "$state/public-git-attempt.XXXXXX")
 short=${work##*.}
@@ -134,6 +134,10 @@ proxy="nix-pg-proxy-$short"
 broker_pid=
 proxy_pid=
 monitor_pid=
+prepare_pid=
+retained="$state/.public-git-retained"
+incoming="$retained.new"
+kept= # The directory above that holds this attempt's finished export.
 mark() {
   printf '%s\n' "$1" >"$work/control/.completed"
   mv "$work/control/.completed" "$work/control/completed"
@@ -142,12 +146,36 @@ container_absent() {
   local matches
   matches=$(docker ps -a --filter "name=^/$1$" --format '{{.Names}}') && [[ -z "$matches" ]]
 }
+export_usable() {
+  [[ -d "$retained" && ! -L "$retained" && -f "$retained/plan-sha" &&
+    -f "$retained/closure.export" && ! -L "$retained/closure.export" ]]
+}
+# Rename before deleting, so an interrupted cleanup leaves no partial export.
+drop_export() {
+  [[ -e "$1" || -L "$1" ]] || return 0
+  mv -T -- "$1" "$work/dropped" && rm -r -- "$work/dropped"
+}
+# The host retains one export, keyed by the coordinator-approved plan digest.
+# Store the new one beside the older one until its delivery outcome is known.
+store_export() {
+  [[ -s "$work/closure.export" ]] && mkdir -m 700 "$work/retained" &&
+    printf '%s\n' "$plan_sha" >"$work/retained/plan-sha" &&
+    ln -- "$work/closure.export" "$work/retained/closure.export" &&
+    mv -T -- "$work/retained" "$incoming"
+}
+promote_export() {
+  drop_export "$retained" && mv -T -- "$incoming" "$retained"
+}
 clean() {
   local status=$?
   trap - EXIT
   if [[ -n "$monitor_pid" ]]; then
     kill "$monitor_pid" 2>/dev/null || true
     wait "$monitor_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$prepare_pid" ]]; then
+    kill -TERM "$prepare_pid" 2>/dev/null || true
+    wait "$prepare_pid" 2>/dev/null || true
   fi
   docker rm -f "$builder" "$proxy" >/dev/null 2>&1 || true
   if [[ -n "$proxy_pid" ]]; then wait "$proxy_pid" 2>/dev/null || true; fi
@@ -162,13 +190,7 @@ clean() {
   for name in "$builder" "$broker" "$proxy"; do
     container_absent "$name" || exit 1
   done
-  if [[ ${keep_export:-no} == yes && -s "$work/closure.export" && ! -e "$retained" ]]; then
-    # Move on the same filesystem after all writers stopped. Retain one
-    # bounded result, keyed by the coordinator-approved plan digest.
-    mkdir -m 700 "$work/retained"
-    printf '%s\n' "$plan_sha" >"$work/retained/plan-sha"
-    mv -- "$work/closure.export" "$work/retained/closure.export"
-    mv -T -- "$work/retained" "$retained"
+  if [[ "$kept" == "$retained" ]] || { [[ "$kept" == "$incoming" ]] && promote_export; }; then
     printf '%s\n' 'Kept the finished export for a later delivery attempt.'
   fi
   rm -r -- "$work" || exit 1
@@ -181,7 +203,6 @@ trap 'exit 143' TERM
 trap 'exit 130' INT
 mkdir "$work/control" "$work/egress"
 touch "$work/control/not-ready"
-touch "$work/control/retention-enabled"
 cp "$runtime_dir/cache-policy.json" "$work/cache-policy.json"
 
 runtime=$(jq -er .runtime "$config")
@@ -205,12 +226,10 @@ size_guest() {
 size_guest
 reserve=$(jq -er .limits.reserve_disk_bytes "$profile")
 lease_seconds=$(jq -er .lease_seconds "$config")
-retained="$state/.public-git-retained"
-if [[ -d "$retained" && ! -L "$retained" && -f "$retained/closure.export" ]] &&
-  (($(date +%s) - $(stat -c %Y "$retained/closure.export") > 86400)); then
-  unlink "$retained/plan-sha"
-  unlink "$retained/closure.export"
-  rmdir -- "$retained"
+# An attempt killed during delivery leaves its complete export here.
+if [[ -d "$incoming" ]]; then promote_export; fi
+if ! export_usable || (($(date +%s) - $(stat -c %Y "$retained/closure.export") > 86400)); then
+  drop_export "$retained"
 fi
 (($(awk '$1 == "MemAvailable:" {print $2}' /proc/meminfo) >= (min_mem + 256) * 1024))
 (($(df -B1 --output=avail "$work" | tail -1) >= reserve))
@@ -331,19 +350,16 @@ request["output"].update(store_path=result)
 (w / "request.json").write_text(json.dumps(request))
 PY
 plan_sha=$(sha256sum "$work/control/plan.json" | cut -d ' ' -f1)
-if [[ -d "$retained" && ! -L "$retained" && -f "$retained/closure.export" &&
-  ! -L "$retained/closure.export" && $(cat "$retained/plan-sha") == "$plan_sha" ]] &&
+if export_usable && [[ $(cat "$retained/plan-sha") == "$plan_sha" ]] &&
   (($(stat -c %s "$retained/closure.export") <= $(jq -er .output.max_bytes "$work/request.json") - 16)); then
   # The current lease authorizes the same immutable output. The broker still
   # rehashes the bytes and the independent publisher verifies the closure.
-  mv -- "$retained/closure.export" "$work/closure.export"
-  unlink "$retained/plan-sha"
-  rmdir -- "$retained"
-  keep_export=yes
+  ln -- "$retained/closure.export" "$work/closure.export"
+  kept=$retained
 fi
 # Another process may have taken memory between the claim and this point. Hold
 # the renewed lease for a short time before giving up on an approved build.
-if [[ ${keep_export:-no} != yes && ! -e "$work/control/delivery-only" ]]; then
+if [[ -z "$kept" && ! -e "$work/control/delivery-only" ]]; then
   for ((i = 0; i < 60; i++)); do
     host_ready && break
     kill -0 "$broker_pid" 2>/dev/null || break
@@ -358,20 +374,26 @@ fi
       printf '%s\n' 'Host service or resource reserve check failed; stopping the isolated job.'
       printf '%s\n' '{"reason":"host_pressure","cache_shutdown":"unconfirmed"}' >"$work/.host-stop"
       touch "$work/control/host-pressure"
-      docker stop -t 2 "$builder" >/dev/null 2>&1 || true
-      exit 1
+      # The guest container may still be starting. Repeat until cleanup ends this loop.
+      while :; do
+        docker stop -t 2 "$builder" >/dev/null 2>&1 || true
+        sleep 1
+      done
     fi
   done
-) &
+) 9>&- & # A leftover sleep must not hold the host slot.
 monitor_pid=$!
-if [[ ${keep_export:-no} != yes && -e "$work/control/delivery-only" ]]; then
+if [[ -z "$kept" && -e "$work/control/delivery-only" ]]; then
   outcome=failed
   printf '%s\n' 'The retained export is unavailable for this delivery-only lease.'
-elif [[ ${keep_export:-no} != yes ]]; then
+elif [[ -z "$kept" ]]; then
   (($(awk '$1 == "MemAvailable:" {print $2}' /proc/meminfo) >= (mib + min_mem) * 1024))
   (($(df -B1 --output=avail "$work" | tail -1) >= disk_bytes + reserve))
   bash "$(dirname "$0")/prepare-compiler-cache.sh" "$config" "$work/control/plan.json" "$image_sha" \
-    "$((disk_bytes + reserve))"
+    "$((disk_bytes + reserve))" &
+  prepare_pid=$!
+  wait "$prepare_pid"
+  prepare_pid=
   check_compiler_cache "$runtime_dir" "$work" "$plan_sha"
 
   mapfile -t permit < <(jq -er '.egress_hosts[]' "$config")
@@ -411,13 +433,16 @@ elif [[ ${keep_export:-no} != yes ]]; then
       --mount "type=bind,source=$runtime_dir/close-range-compat.so,target=/close-range-compat.so,readonly")
   fi
   outcome=failed
-  # Wait for a tracked child, so a stop request reaches the cleanup trap at once.
-  timeout --kill-after=5 "$((seconds + 45))" docker run "${common[@]}" "${opts[@]}" "$runtime" \
-    -m nix_aws worker build-contained --request /work/request.json --lease-file /work/control/lease-deadline \
-    --worker-plan /work/control/plan.json --compiler-cache-policy-dir /compiler-policy \
-    --https-proxy /egress/proxy.sock --outcome-file /work/outcome.json &
-  if wait "$!"; then
-    outcome=success
+  # The host check can fail while the cache is prepared. Start no guest then.
+  if [[ ! -e "$work/.host-stop" ]]; then
+    # Wait for a tracked child, so a stop request reaches the cleanup trap at once.
+    timeout --kill-after=5 "$((seconds + 45))" docker run "${common[@]}" "${opts[@]}" "$runtime" \
+      -m nix_aws worker build-contained --request /work/request.json --lease-file /work/control/lease-deadline \
+      --worker-plan /work/control/plan.json --compiler-cache-policy-dir /compiler-policy \
+      --https-proxy /egress/proxy.sock --outcome-file /work/outcome.json &
+    if wait "$!"; then
+      outcome=success
+    fi
   fi
 else
   outcome=success
@@ -428,9 +453,11 @@ if ! container_absent "$builder"; then
   outcome=failed
 fi
 container_absent "$builder" || exit 1
-if [[ "$outcome" == success && -s "$work/closure.export" ]]; then
-  keep_export=yes
+if [[ "$outcome" == success && -z "$kept" ]] && store_export; then
+  kept=$incoming
 fi
+# The broker offers a delivery retry only when this marker exists.
+if [[ -n "$kept" ]]; then touch "$work/control/retention-enabled"; fi
 if [[ -f "$work/.host-stop" ]]; then
   mv "$work/.host-stop" "$work/outcome.json"
   outcome=failed
@@ -439,8 +466,9 @@ mark "$outcome"
 broker_rc=0
 wait "$broker_pid" || broker_rc=$?
 broker_pid=
-if [[ "$broker_rc" == 0 ]]; then
-  keep_export=no
+if [[ "$broker_rc" == 0 && -n "$kept" ]]; then
+  drop_export "$kept"
+  kept=
 fi
 cat "$logs/broker.log"
 healthy

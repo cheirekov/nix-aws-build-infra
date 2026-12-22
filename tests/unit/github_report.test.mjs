@@ -77,5 +77,8 @@ test("reports the exact SHA and updates the same Check on delivery retry", async
   await publish({ github, state: "failed", error: { kind: "disk_space", message: "private disk log" },
     operator_action: { reason: "disk_capacity" } }, "42", privateKey);
   assert.match(writes[6].payload.output.summary, /Review the disk budget and check the cache/);
+  await publish({ github, state: "failed", worker_status: "cancelled", execution_policy: "shared-closure",
+    shared_worker: { state: "cancelled", attempt: 0, detail: { cleanup: "released" } } }, "42", privateKey);
+  assert.equal(writes[7].payload.output.summary, "The operator requested cancellation.");
   assert.ok(!JSON.stringify(writes).includes("private disk log"));
 });

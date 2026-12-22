@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 
 import pytest
@@ -1233,7 +1234,7 @@ def test_job_status_orchestrated_execution_failed(
         "execution_arn": "arn:aws:states:eu-central-1:123:execution:sm:j1",
     }))
     monkeypatch.setattr(app, "ssm_value", lambda *_a: (_ for _ in ()).throw(NixAwsError("missing")))
-    monkeypatch.setattr(app, "execution_status", lambda _arn: "FAILED")
+    monkeypatch.setattr(app, "aws_json", lambda *_args: {"status": "FAILED"})
     result = app.job_status("j1")
     assert result["state"] == "failed"
     assert result["error"]["kind"] == "infra"
@@ -1249,7 +1250,6 @@ def test_job_status_orchestrated_execution_cache_hit(
         "execution_arn": "arn:aws:states:eu-central-1:123:execution:sm:j1",
     }))
     monkeypatch.setattr(app, "ssm_value", lambda *_a: (_ for _ in ()).throw(NixAwsError("missing")))
-    monkeypatch.setattr(app, "execution_status", lambda _arn: "SUCCEEDED")
     monkeypatch.setattr(app, "aws_json", lambda *_args: {
         "status": "SUCCEEDED",
         "output": json.dumps({
@@ -1328,7 +1328,7 @@ def test_publication_resume_recovers_the_same_execution_after_lost_response(tmp_
         if args[-1] == original:
             return {"status": "FAILED", "input": '{"job_id":"original","execution_policy":"shared-closure"}'}
         assert args[-1] == prefix + launch["name"]
-        return {"executionArn": args[-1], "input": launch["request"]}
+        return {"executionArn": args[-1], "status": "RUNNING", "input": launch["request"]}
 
     monkeypatch.setattr(app, "aws_json", aws_json)
     app.job_resume_publication(original)
@@ -1337,6 +1337,107 @@ def test_publication_resume_recovers_the_same_execution_after_lost_response(tmp_
         "execution_policy": "resume-publication",
     }
     assert json.loads(capsys.readouterr().out)["execution_arn"] == prefix + launch["name"]
+
+
+def test_publication_resume_starts_again_after_a_failed_recovery(tmp_path, monkeypatch, capsys):
+    app = _job_app(tmp_path, monkeypatch)
+    prefix = "arn:aws:states:eu-central-1:123:execution:sm:"
+    original = prefix + "original"
+    monkeypatch.setattr(app, "provisioner_config", lambda: {
+        "build_state_machine_arn": "arn:aws:states:eu-central-1:123:stateMachine:sm",
+    })
+    monkeypatch.setattr(app, "require_operator_identity", dict)
+    executions = {original: {
+        "status": "FAILED", "input": '{"job_id":"original","execution_policy":"shared-closure"}',
+    }}
+
+    def aws_json(*args):
+        if args[1] == "describe-execution":
+            return executions[args[-1]]
+        arn = prefix + args[args.index("--name") + 1]
+        if arn in executions:
+            raise subprocess.CalledProcessError(254, args, stderr="ExecutionAlreadyExists")
+        executions[arn] = {"executionArn": arn, "status": "RUNNING", "input": args[args.index("--input") + 1]}
+        return executions[arn]
+
+    def resume():
+        app.job_resume_publication(original)
+        return json.loads(capsys.readouterr().out)["execution_arn"]
+
+    monkeypatch.setattr(app, "aws_json", aws_json)
+    first = resume()
+    assert resume() == first
+    executions[first]["status"] = "FAILED"
+    second = resume()
+    assert second != first and executions[second]["status"] == "RUNNING"
+    assert json.loads(executions[second]["input"])["original_execution_id"] == original
+    executions[second]["status"] = "SUCCEEDED"
+    assert resume() == second
+    assert len(executions) == 3
+
+
+def test_publication_resume_reports_why_it_could_not_start(tmp_path, monkeypatch):
+    app = _job_app(tmp_path, monkeypatch)
+    original = "arn:aws:states:eu-central-1:123:execution:sm:original"
+    monkeypatch.setattr(app, "provisioner_config", lambda: {
+        "build_state_machine_arn": "arn:aws:states:eu-central-1:123:stateMachine:sm",
+    })
+    monkeypatch.setattr(app, "require_operator_identity", dict)
+
+    def aws_json(*args):
+        if args[-1] == original:
+            return {"status": "FAILED", "input": '{"job_id":"original","execution_policy":"shared-closure"}'}
+        reason = "AccessDenied" if args[1] == "start-execution" else "ExecutionDoesNotExist"
+        raise subprocess.CalledProcessError(254, args, stderr=reason)
+
+    monkeypatch.setattr(app, "aws_json", aws_json)
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        app.job_resume_publication(original)
+    assert error.value.stderr == "AccessDenied"
+
+
+@pytest.mark.parametrize(("execution", "marker", "expected"), [
+    # The marker belongs to a later run of the same job.
+    ({"status": "SUCCEEDED", "output": {"state": "completed", "cache_verified": True, "result_path": "/nix/store/a"}},
+     {"state": "failed", "error": {"kind": "oom"}}, ("completed", None)),
+    ({"status": "FAILED", "error": "BuildFailed"},
+     {"state": "completed", "result_path": "/nix/store/b"}, ("failed", "infra")),
+    # The marker belongs to an earlier run of the same job.
+    ({"status": "RUNNING"}, {"state": "failed", "error": {"kind": "oom"}}, ("running", None)),
+    ({"status": "FAILED", "error": "BuildBudgetExceeded", "cause": "monthly budget ceiling"},
+     {"state": "failed", "error": {"kind": "oom"}}, ("failed", "infra")),
+    # The marker belongs to this run.
+    ({"status": "RUNNING"}, {"state": "building"}, ("building", None)),
+    ({"status": "FAILED", "error": "BuildFailed"},
+     {"state": "failed", "error": {"kind": "oom"}}, ("failed", "oom")),
+])
+def test_status_by_arn_describes_the_requested_execution(tmp_path, monkeypatch, execution, marker, expected):
+    app = _job_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(app, "provisioner_config", lambda: {
+        "build_state_machine_arn": "arn:aws:states:eu-central-1:123:stateMachine:sm",
+    })
+    described = execution | {
+        "input": json.dumps({"job_id": "op-1", "execution_policy": "aws-spot"}),
+        "output": json.dumps(execution.get("output", {})),
+    }
+    monkeypatch.setattr(app, "aws_json", lambda *_args: described)
+    monkeypatch.setattr(app, "ssm_value", lambda _name: json.dumps(marker))
+    status = app.job_status("arn:aws:states:eu-central-1:123:execution:sm:run1")
+    assert (status["state"], (status.get("error") or {}).get("kind")) == expected
+    if expected[0] != "completed":
+        assert "result_path" not in status
+
+
+def test_completed_status_keeps_the_measurements_of_the_same_result(tmp_path, monkeypatch):
+    app = _job_app(tmp_path, monkeypatch)
+    app.job_state_file("j1").write_text(json.dumps({
+        "status_parameter": "/p/jobs/j1/status", "orchestrated": True, "execution_arn": "arn",
+    }))
+    marker = {"state": "completed", "result_path": "/nix/store/a", "attempts": 2}
+    monkeypatch.setattr(app, "ssm_value", lambda _name: json.dumps(marker))
+    monkeypatch.setattr(app, "aws_json", lambda *_args: {"status": "SUCCEEDED", "output": json.dumps(
+        {"state": "completed", "cache_verified": True, "result_path": "/nix/store/a"})})
+    assert app.job_status("j1")["attempts"] == 2
 
 
 def test_failed_aws_command_reports_its_reason(monkeypatch, capsys):
@@ -1380,22 +1481,133 @@ def test_shared_status_separates_cancellation_from_failure(
     assert (status["state"], status["worker_state"]) == (expected, worker_state)
 
 
-@pytest.mark.parametrize(("readable", "recorded"), [(True, 5.45), (False, 1.26)])
-def test_cost_status_includes_orchestrated_builds(tmp_path, monkeypatch, capsys, readable, recorded):
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+LEDGER = '{"Item": {"spent_micros": {"N": "5452400"}, "reserved_micros": {"N": "2000000"}}}'
+
+
+def _spending(monkeypatch, ledger):
+    """Serve USD 1.26 of recorded sessions and the given ledger output."""
     monkeypatch.setattr(App, "require_operator_identity", lambda _app: {})
     monkeypatch.setattr(App, "provisioner_config", lambda _app: {"build_lock_table": "locks"})
 
-    def aws_json(_app, *args):
+    def aws(_app, *args, **_kwargs):
         if args[1] == "scan":
-            return {"Items": [{"estimated_cost": {"N": "1.26"}}]}
-        if not readable:
-            raise subprocess.CalledProcessError(255, args)
-        return {"Item": {"spent_micros": {"N": "5452400"}, "reserved_micros": {"N": "0"}}}
+            return subprocess.CompletedProcess(args, 0, '{"Items": [{"estimated_cost": {"N": "1.26"}}]}')
+        if ledger is None:
+            raise subprocess.CalledProcessError(254, args, stderr="AccessDeniedException")
+        return subprocess.CompletedProcess(args, 0, ledger)
 
-    monkeypatch.setattr(App, "aws_json", aws_json)
+    monkeypatch.setattr(App, "aws", aws)
+
+
+# The AWS CLI prints nothing when the month has no ledger record yet.
+@pytest.mark.parametrize(("ledger", "recorded", "reserved"), [(LEDGER, 6.71, 2.0), ("", 1.26, 0.0)],
+                         ids=["ledger", "new-month"])
+def test_cost_status_adds_sessions_and_orchestrated_builds(tmp_path, monkeypatch, capsys, ledger, recorded, reserved):
+    _job_app(tmp_path, monkeypatch)
+    _spending(monkeypatch, ledger)
     assert run(parser().parse_args(["cost", "status"])) == 0
     report = json.loads(capsys.readouterr().out)
-    assert report["recorded_month_usd"] == recorded
-    assert report["orchestrator_ledger_read"] is readable
+    assert (report["recorded_month_usd"], report["reserved_usd"]) == (recorded, reserved)
+    assert report["orchestrator_ledger_read"] is True
+
+
+def test_cost_status_is_unknown_without_the_ledger(tmp_path, monkeypatch, capsys):
+    _job_app(tmp_path, monkeypatch)
+    _spending(monkeypatch, None)
+    assert run(parser().parse_args(["cost", "status"])) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["recorded_month_usd"] is None
+    assert report["orchestrator_ledger_read"] is False
+    assert "AccessDeniedException" in report["unknown_reason"]
+
+
+def test_budget_preflight_counts_the_orchestrator_ledger(tmp_path, monkeypatch, capsys):
+    app = _job_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(app, "estimate", lambda *_args: (0.1, 0.1))
+    # Sessions 1.26, spent 5.45 and reserved 2.00 leave no room for a USD 0.40 session.
+    monkeypatch.setenv("NIX_AWS_MONTHLY_BUDGET_USD", "9")
+    _spending(monkeypatch, LEDGER)
+    with pytest.raises(NixAwsError, match="soft ceiling"):
+        app.budget_preflight("locks", "x86_64-linux", "standard", False)
+    _spending(monkeypatch, "")
+    assert app.budget_preflight("locks", "x86_64-linux", "standard", False) == 0.1
+
+    _spending(monkeypatch, None)
+    with pytest.raises(NixAwsError, match="--allow-budget-override"):
+        app.budget_preflight("locks", "x86_64-linux", "standard", False)
+    assert "AccessDeniedException" in capsys.readouterr().err
+    assert app.budget_preflight("locks", "x86_64-linux", "standard", True) == 0.1
+    assert "warning" in capsys.readouterr().err
+
+
+def test_job_submit_stops_when_the_cache_cannot_be_verified(tmp_path, monkeypatch):
+    app = _job_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        app, "resolve_target", lambda _i: ("jhash", "/nix/store/jhash-x.drv", "/nix/store/out-x")
+    )
+    monkeypatch.setattr(app, "require_operator_identity", dict)
+    monkeypatch.setattr(app, "provisioner_config", lambda: {
+        "cache_url": "https://cache.example.test", "build_lock_table": "t",
+        "build_job_cache_policy": {"trusted_public_keys": ["key"]},
+    })
+    monkeypatch.setattr(app, "job_existing", lambda _job: None)
+    launched = []
+    monkeypatch.setattr(app, "budget_preflight", lambda *_args: launched.append("budget"))
+    monkeypatch.setattr(app, "lock_acquire", lambda *_args: pytest.fail("a builder was reserved"))
+
+    def slow(command, **_kwargs):
+        raise subprocess.TimeoutExpired(command, 600)
+
+    monkeypatch.setattr("nix_aws.cli.subprocess.run", slow)
+    with pytest.raises(NixAwsError, match="could not be verified"):
+        app.job_submit(".#x", "x86_64-linux", "standard", False)
+    assert not launched
+
+
+@pytest.mark.skipif(shutil.which("nix") is None, reason="Nix CLI required for a local cache")
+def test_cache_check_separates_a_miss_from_an_unverified_result(tmp_path, monkeypatch):
+    app = _job_app(tmp_path, monkeypatch)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache-home"))
+    monkeypatch.setenv("NIX_CONFIG", "extra-experimental-features = nix-command")
+    store, cache = f"local?root={tmp_path / 'store'}", tmp_path / "cache"
+
+    def nix(*args, **kwargs):
+        return subprocess.run(["nix", *args], check=True, capture_output=True, text=True, **kwargs).stdout.strip()
+
+    secret = nix("key", "generate-secret", "--key-name", "fixture")
+    public = nix("key", "convert-secret-to-public", input=secret)
+    (tmp_path / "secret").write_text(secret)
+    path = nix("--store", store, "eval", "--impure", "--raw", "--expr", 'builtins.toFile "result" "test"')
+    nix("copy", "--from", store, "--to", f"{cache.as_uri()}?secret-key={tmp_path / 'secret'}", path)
+    monkeypatch.setattr(app, "provisioner_config", lambda: {
+        "build_job_cache_policy": {"trusted_public_keys": [public]},
+    })
+    assert app.verified_cache_closure(cache.as_uri(), path) is True
+    assert app.verified_cache_closure(cache.as_uri(), "/nix/store/" + "a" * 32 + "-missing") is False
+    assert app.verified_cache_closure("http://127.0.0.1:1", path) is None
+    next((cache / "nar").iterdir()).write_bytes(b"corrupt")
+    assert app.verified_cache_closure(cache.as_uri(), path) is None
+
+
+def test_command_timeout_is_reported_without_a_traceback(monkeypatch, capsys):
+    def slow(_args):
+        raise subprocess.TimeoutExpired(["nix", "eval"], 180)
+
+    monkeypatch.setattr(cli, "run", slow)
+    assert cli.main(["job", "status", "example"]) == 1
+    assert "timed out after 180 seconds" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep required")
+def test_portability_check_rejects_private_names_without_printing_them(tmp_path):
+    script = pathlib.Path(__file__).resolve().parents[2] / "scripts/check-portability.sh"
+    names = tmp_path / "names"
+    # Stands for a private name, and occurs in the public documentation.
+    names.write_text("\nIDENTITY center\n")
+    result = subprocess.run(
+        ["bash", str(script)], capture_output=True, text=True, check=False,
+        env={**os.environ, "NIX_AWS_PRIVATE_NAMES_FILE": str(names)},
+    )
+    assert result.returncode == 1
+    assert "docs/identity-center.md" in result.stderr
+    assert "identity center" not in (result.stdout + result.stderr).lower()

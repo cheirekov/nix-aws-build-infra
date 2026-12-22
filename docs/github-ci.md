@@ -19,10 +19,13 @@ exact submitted commit. A successful submission is an acknowledgement.
    `github_checks_key_secret_arn` in the deployment variables. Both values are
    required to enable this integration. The Actions runner and the EC2 worker
    receive no App private key.
-3. Deploy the reviewed infrastructure and rebuild both AMIs. Deploy AMIs with
-   the `BuildJobProtocol=4` tag before enabling a disk envelope. Jobs without
-   a disk envelope can also use protocol 3. Coordinate the rollout after
-   active executions finish.
+3. Deploy the reviewed infrastructure and rebuild both AMIs. New AMIs carry the
+   `BuildJobProtocol=6` tag. A deployment with the shared-worker publisher uses
+   it to verify the cache and accepts protocols 4, 5 and 6. Without that
+   publisher the orchestrator accepts protocols 5 and 6. Every Spot job on an
+   older AMI fails at provisioning, so make the new AMIs available together with
+   the orchestrator. Growing the disk of a running worker requires protocol 6.
+   Coordinate the rollout after active executions finish.
 4. Read `tofu -chdir=infra output -json github_job_submission`. For each repository,
    set `NIX_AWS_JOB_ROLE_ARN` to its `role_arn` and `NIX_AWS_JOB_SUBMIT_ARN`
    to its `function_arn` in the matching GitHub environment. Each role can invoke
@@ -158,8 +161,10 @@ nix-aws worker stage-offline --bundle "$BUNDLE" --repository-id "$REPOSITORY_ID"
 
 The reusable workflow submits with `execution_policy: shared-closure`. Step
 Functions checks the signed cache before it can enqueue a worker. A verified
-hit reports **Signed closure verified in cache**. An unverified cache response
-may proceed to the approved worker route. The route has no transition to EC2.
+hit reports **Signed closure verified in cache**. A confirmed miss proceeds to
+the approved worker route. If the cache is unavailable or an existing entry
+cannot be verified, the execution fails with the reason `cache_unknown` before
+a worker is assigned. The route has no transition to EC2.
 Only the trusted worker holding the active lease receives transfer grants. The
 publisher signs after rechecking the accepted attempt and staged bytes, then
 verifies delivery from the project cache before reporting success.
@@ -220,7 +225,9 @@ For an enrolled public-Git worker with progress reporting, set
 `public_git_review_seconds` in the repository's closure policy. The first
 review checks fresh Ninja progress. The coordinator can continue the same
 attempt, keep observing when progress is uncertain, or request a drain on
-cancellation or the build deadline. Each adaptive submission allows one attempt.
+cancellation or the build deadline. `public_git_max_attempts` allows one or two
+attempts and defaults to two. The second attempt follows a lost lease with a
+confirmed stop, or repeats only the delivery.
 `public_git_ttl_seconds` caps the whole job. Adaptive jobs reserve the last
 30 minutes for delivery and cleanup. The worker's independent resource
 limits and renewable lease still apply. The CLI status and final GitHub
@@ -262,8 +269,10 @@ After a shared build failed during publication, an operator can use
 `nix-aws job resume-publication "$EXECUTION_ARN"` with the recovery route
 deployed. The original staging objects must still exist. The recovery
 execution verifies the original attempt, records the receipt on that attempt
-and returns a separate execution ARN. A repeated request resolves to the same
-recovery execution. An existing receipt is checked against the project cache.
+and returns a separate execution ARN. A repeated request returns the same
+recovery while it runs or after it succeeds. After a failed recovery the same
+command starts a new one. Staged objects expire after two days. An existing
+receipt is checked against the project cache.
 
 Preflight each configured substituter through the worker's HTTPS proxy.
 If a cache responds with a redirect, include its exact approved backend
@@ -358,7 +367,7 @@ passes preflight without the compatibility library.
 
 For long jobs, configure `public_git_ttl_seconds` and
 `public_git_max_attempts` for the repository. The public Git deadline can
-extend to twelve hours. Offline jobs keep their own shorter deadline. The
+extend to 24 hours. Offline jobs keep their own shorter deadline. The
 orchestrator polls longer jobs at a lower rate, while the worker renews its
 lease independently.
 

@@ -15,6 +15,7 @@ PROXY = "http://10.0.2.100:3128"
 HOSTNAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62})(?:\.[a-z0-9](?:[a-z0-9-]{0,62}))+")
 HEADER_BYTES = 8192
 CONNECTION_LIMIT = 32
+IDLE_SECONDS = 60
 
 
 def guest_network(proxy: Path) -> list[str]:
@@ -53,14 +54,16 @@ class Proxy:
         self.remaining = max_bytes
         self.active = 0
 
-    async def pump(self, reader, writer):
-        while data := await asyncio.wait_for(reader.read(64 * 1024), 60):
+    async def pump(self, reader, writer, active):
+        while data := await reader.read(64 * 1024):
+            active()
             if len(data) > self.remaining:
                 self.remaining = 0
                 raise ValueError("Worker egress byte limit exceeded")
             self.remaining -= len(data)
             writer.write(data)
-            await asyncio.wait_for(writer.drain(), 60)
+            await writer.drain()
+            active()
 
     async def handle(self, reader, writer):
         upstream = None
@@ -78,10 +81,21 @@ class Proxy:
             )
             writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await writer.drain()
-            tasks = [asyncio.create_task(self.pump(reader, upstream)),
-                     asyncio.create_task(self.pump(remote, writer))]
+            clock = asyncio.get_running_loop().time
+            last_active = clock()
+
+            def active():
+                nonlocal last_active
+                last_active = clock()
+
+            tasks = [asyncio.create_task(self.pump(reader, upstream, active)),
+                     asyncio.create_task(self.pump(remote, writer, active))]
             try:
-                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                # A download can be silent in one direction, so both share one idle limit.
+                while (left := last_active + IDLE_SECONDS - clock()) > 0:
+                    done, _ = await asyncio.wait(tasks, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+                    if done:
+                        break
             finally:
                 for task in tasks:
                     task.cancel()

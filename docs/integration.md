@@ -145,8 +145,10 @@ nix-aws job fetch <job-id>
 
 `submit` provisions a Spot builder with no tunnel, staging a local flake path to
 the cache bucket `staging/` prefix (excluding `.git`, `*.key`, `.secrets`,
-`.deployment`) or passing a flake reference for the remote to fetch. `status`
-reads the SSM completion marker. `fetch` copies the result closure from the cache
+`.deployment`) or passing a flake reference for the remote to fetch. It starts no
+builder when the project cache cannot be verified. `status` reads the execution
+of an orchestrated job first and adds details from the SSM completion marker.
+For `submit` it reads the marker. `fetch` copies the result closure from the cache
 once the job completes. A Spot reclamation is tolerable: completed derivations
 are cached, so re-submitting resumes from the cache instead of rebuilding.
 

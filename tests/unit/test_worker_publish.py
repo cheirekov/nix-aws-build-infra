@@ -507,3 +507,42 @@ def test_probe_distinguishes_origin_miss_from_unverified_delivery(monkeypatch, e
         assert worker_publisher_lambda.probe_cache(s3, config, root)["state"] == expected
     s3.list_objects_v2.assert_called_once_with(Bucket="cache", Prefix=key, MaxKeys=1)
     assert check.call_count == int(exists)
+
+
+@pytest.mark.parametrize("existing", ["listed", "concurrent", "unreadable"])
+def test_different_existing_dependency_is_rejected_before_the_root(fixture, tmp_path, existing):
+    _, manifest, _, cache, secret, public = fixture
+    root, paths = manifest["root"], manifest["paths"]
+    dependency, = paths[root]["references"]
+    info = {path: Path(path).name.split("-", 1)[0] + ".narinfo" for path in paths}
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    (remote / "nix-cache-info").write_text("StoreDir: /nix/store\n")
+    if existing != "unreadable":
+        other = paths[dependency] | {"narHash": "sha256-" + "A" * 43 + "="}
+        worker_publish._write_unsigned_metadata(remote, dependency, other, "nar/other.nar")
+    client_error = type("ClientError", (Exception,), {"response": {"ResponseMetadata": {"HTTPStatusCode": 412}}})
+    writes = []
+
+    def put_object(*, Bucket, Key, Body, IfNoneMatch):
+        if (remote / Key).exists():
+            raise client_error
+        writes.append(Key)
+        (remote / Key).parent.mkdir(exist_ok=True)
+        (remote / Key).write_bytes(Body.read())
+
+    s3 = Mock()
+    s3.exceptions.ClientError = client_error
+    s3.put_object.side_effect = put_object
+    s3.list_objects_v2.side_effect = lambda *, Bucket, Prefix, MaxKeys: {
+        "Contents": [{"Key": Prefix}] if Prefix == info[dependency] and existing != "concurrent" else [],
+    }
+    config = {"PROJECT_CACHE_BUCKET": "project", "PROJECT_CACHE_URL": remote.as_uri(), "PROJECT_CACHE_KEYS": public}
+    error = worker_publisher_lambda.CacheUnavailable if existing == "unreadable" else PublicationRejected
+    with pytest.raises(error):
+        worker_publisher_lambda._deliver_closure(
+            s3, config, f"local?root={tmp_path / 'trusted-store'}", root, paths, cache, lambda: secret, public,
+        )
+    assert info[root] not in writes
+    if existing != "concurrent":
+        assert writes == []

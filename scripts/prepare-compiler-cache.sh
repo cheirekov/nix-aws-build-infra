@@ -32,13 +32,14 @@ setting() {
 volume_name() {
   printf '%s.raw\n' "$(printf %s "$1" | sha256sum | cut -d ' ' -f1)"
 }
+public_scope=nix-build-service/public-github
 default_bytes=$(setting '.compiler_cache.default_volume_bytes // 17179869184')
 total_limit=$(setting '.compiler_cache.max_total_bytes // 137438953472')
 # Always take the scope from the current configuration, so an operator can move
 # a project to another cache even for a plan that ran before.
 # shellcheck disable=SC2016 # jq expands $repository.
 scope=$(setting '.compiler_cache.projects[$repository].scope // ""')
-[[ -n "$scope" ]] || scope="nix-build-service/public-github/$repository/$system"
+[[ -n "$scope" ]] || scope="$public_scope/$repository/$system"
 # shellcheck disable=SC2016 # jq expands $repository.
 wanted=$(setting '.compiler_cache.projects[$repository].volume_bytes // ""')
 [[ -n "$wanted" ]] || wanted=$default_bytes
@@ -49,10 +50,28 @@ done
 ((wanted >= 16 * 2 ** 20 && wanted % 2 ** 20 == 0)) || fail 'invalid volume size'
 volume="$directory/$(volume_name "$scope")"
 
-# Keep disk maintenance behind every other process on the host.
-background() {
-  timeout 900 ionice -c3 nice -n 19 "$@"
+# Keep disk maintenance behind every other process on the host. Wait for a
+# tracked child, so a stop request ends the work at once.
+child=
+stop() {
+  trap - TERM INT
+  if [[ -n "$child" ]]; then
+    kill -TERM "$child" 2>/dev/null || true
+    wait "$child" || true
+  fi
+  exit 143
 }
+trap stop TERM INT
+background() {
+  local result=0
+  timeout 900 ionice -c3 nice -n 19 "$@" &
+  child=$!
+  wait "$child" || result=$?
+  child=
+  return "$result"
+}
+# The caller holds the worker slot, so these belong to a killed preparation.
+find "$directory" -maxdepth 1 -type f \( -name 'volume.??????' -o -name 'policy.??????' \) -delete
 # Measure the filesystem, since removing a sparse file frees less than its size.
 available() {
   printf '%s\n' "$(($(df -B1 --output=avail "$directory" | tail -1) - held))"
@@ -74,7 +93,8 @@ usable() {
 declare -A reserved=()
 while IFS= read -r name; do
   reserved[$(volume_name "$name")]=1
-done < <(jq -r '(.compiler_cache.projects // {})[] | .scope // empty' "$config")
+done < <(jq -r --arg public "$public_scope" --arg system "$system" '(.compiler_cache.projects // {}) | to_entries[] |
+  if (.value.scope // "") == "" then "\($public)/\(.key)/\($system)" else .value.scope end' "$config")
 used() {
   find "$directory" -maxdepth 1 -type f -name '*.raw' -printf '%s\n' | awk '{sum += $1} END {printf "%.0f\n", sum}'
 }

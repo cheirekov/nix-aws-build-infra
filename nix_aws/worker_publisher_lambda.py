@@ -71,10 +71,12 @@ def _put_if_missing(s3, bucket, key, file):
     try:
         with file.open("rb") as body:
             s3.put_object(Bucket=bucket, Key=key, Body=body, IfNoneMatch="*")
+        return True
     except s3.exceptions.ClientError as exc:
         status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
         if status != 412:
             raise CacheUnavailable("Project cache rejected the conditional write") from exc
+        return False
 
 
 def _origin_has_root(s3, bucket, root):
@@ -107,11 +109,28 @@ def _dependency_order(source):
         raise PublicationRejected("Cache closure contains a reference cycle") from error
 
 
+def _remote_cache(cache_url, allowed_keys):
+    return ("--store", cache_url, "--option", "narinfo-cache-negative-ttl", "0",
+            "--option", "narinfo-cache-positive-ttl", "0", "--option", "download-attempts", "2",
+            "--option", "trusted-public-keys", allowed_keys,
+            "--option", "extra-trusted-public-keys", "")
+
+
+def _compare_existing_entries(paths, existing, cache_url, allowed_keys):
+    """Reject a different build of a shared dependency before its dependents are published."""
+    if not existing:
+        return
+    try:
+        actual = json.loads(_nix(*_remote_cache(cache_url, allowed_keys), "path-info", "--json", *existing))
+    except CalledProcessError as exc:
+        raise CacheUnavailable("Project cache did not return its existing entries") from exc
+    if any(not actual.get(path) for path in existing):
+        raise CacheUnavailable("Project cache did not return its existing entries")
+    _compare_cache_metadata({path: paths[path] for path in existing}, actual)
+
+
 def _verify_delivered_cache(source, root, cache_url, allowed_keys):
-    remote = ("--store", cache_url, "--option", "narinfo-cache-negative-ttl", "0",
-              "--option", "narinfo-cache-positive-ttl", "0", "--option", "download-attempts", "2",
-              "--option", "trusted-public-keys", allowed_keys,
-              "--option", "extra-trusted-public-keys", "")
+    remote = _remote_cache(cache_url, allowed_keys)
     try:
         delivered = json.loads(_nix(*remote, "path-info", "--json", "--recursive", root))
         if set(delivered) != set(source):
@@ -155,6 +174,7 @@ def _deliver_closure(s3, config, source, root, paths, cache, signing_key, public
     with ThreadPoolExecutor(max_workers=8) as pool:
         delivered = {path for path, present in zip(
             order, pool.map(lambda item: _origin_has_root(s3, bucket, item), order), strict=True) if present}
+    _compare_existing_entries(paths, sorted(delivered), cache_url, allowed_keys)
     for path in delivered:
         # Nix copies a path only when its references exist in the destination.
         # This local entry satisfies that check and is never uploaded.
@@ -171,7 +191,9 @@ def _deliver_closure(s3, config, source, root, paths, cache, signing_key, public
         if index == 0:
             _put_if_missing(s3, bucket, "nix-cache-info", cache / "nix-cache-info")
         _put_if_missing(s3, bucket, url, cache / url)
-        _put_if_missing(s3, bucket, name, cache / name)
+        if not _put_if_missing(s3, bucket, name, cache / name):
+            # Another publisher added this path after the comparison above.
+            _compare_existing_entries(paths, [path], cache_url, allowed_keys)
         (cache / url).unlink()
     _verify_delivered_cache(paths, root, cache_url, allowed_keys)
 

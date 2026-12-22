@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import pathlib
+import re
 import sys
 import types
 from unittest import mock
@@ -26,22 +27,41 @@ class FakeClientError(Exception):
         super().__init__(str(response))
 
 
+class TransactionCanceledException(FakeClientError):
+    """Botocore raises a subclass for modeled errors, and Lambda reports that class name."""
+
+    def __init__(self, *codes):
+        super().__init__({
+            "Error": {"Code": "TransactionCanceledException"},
+            "CancellationReasons": [{"Code": code} for code in codes],
+        })
+
+
+ORCHESTRATOR_ENV = {
+    "PROJECT_NAME": "proj",
+    "AWS_REGION": "eu-central-1",
+    "CACHE_URL": "https://cache.example.test",
+    "CACHE_VERIFIER_ARN": "arn:aws:lambda:eu-central-1:123:function:publisher",
+    "JOBS_TABLE": "proj-jobs",
+    "BUDGET_TABLE": "proj-budget",
+    "KMS_KEY_ID": "key-1",
+    "INSTANCE_PROFILE": "proj-local-runner",
+    "SECURITY_GROUP_ID": "sg-1",
+    "SUBNET_IDS": '["subnet-1"]',
+    "MONTHLY_BUDGET_USD": "25",
+}
+
+
+def _load_orchestrator():
+    spec = importlib.util.spec_from_file_location("orchestrator_under_test", ORCHESTRATOR_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 @pytest.fixture
 def orch(monkeypatch):
-    env = {
-        "PROJECT_NAME": "proj",
-        "AWS_REGION": "eu-central-1",
-        "CACHE_URL": "https://cache.example.test",
-        "CACHE_VERIFIER_ARN": "arn:aws:lambda:eu-central-1:123:function:publisher",
-        "JOBS_TABLE": "proj-jobs",
-        "BUDGET_TABLE": "proj-budget",
-        "KMS_KEY_ID": "key-1",
-        "INSTANCE_PROFILE": "proj-local-runner",
-        "SECURITY_GROUP_ID": "sg-1",
-        "SUBNET_IDS": '["subnet-1"]',
-        "MONTHLY_BUDGET_USD": "25",
-    }
-    for key, value in env.items():
+    for key, value in ORCHESTRATOR_ENV.items():
         monkeypatch.setenv(key, value)
 
     clients = {
@@ -75,9 +95,7 @@ def orch(monkeypatch):
     monkeypatch.setitem(sys.modules, "botocore.config", config_mod)
     monkeypatch.setitem(sys.modules, "botocore.exceptions", exceptions_mod)
 
-    spec = importlib.util.spec_from_file_location("orchestrator_under_test", ORCHESTRATOR_PATH)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = _load_orchestrator()
     mod.ddb = ddb_client
     mod.table = table
     mod.lambda_client = clients["lambda"]
@@ -315,17 +333,73 @@ def test_reserve_retries_against_changed_budget_snapshot(orch, monkeypatch):
     mod, _clients, ddb, _table = orch
     snapshots = iter([(19_000_000, 3_000_000, True), (19_000_000, 5_000_000, True)])
     monkeypatch.setattr(mod, "_budget_snapshot", lambda _month: next(snapshots))
-    ddb.transact_write_items.side_effect = FakeClientError({
-        "Error": {"Code": "TransactionCanceledException"},
-        "CancellationReasons": [{"Code": "None"}, {"Code": "ConditionalCheckFailed"}],
-    })
-    with pytest.raises(FakeClientError):
+    ddb.transact_write_items.side_effect = TransactionCanceledException("None", "ConditionalCheckFailed")
+    with pytest.raises(mod.BudgetContention):
         mod.reserve(_job())
     update = ddb.transact_write_items.call_args.kwargs["TransactItems"][1]["Update"]
     assert update["ConditionExpression"] == "spent_micros = :opening AND reserved_micros = :held"
     assert update["ExpressionAttributeValues"][":held"] == {"N": "3000000"}
     assert mod.reserve(_job())["reserved"] is False
     ddb.transact_write_items.assert_called_once()
+
+
+def test_reserve_does_not_report_an_invalid_transaction_as_contention(orch, monkeypatch):
+    mod, _clients, ddb, _table = orch
+    monkeypatch.setattr(mod, "_budget_snapshot", lambda _month: (0, 0, True))
+    ddb.transact_write_items.side_effect = TransactionCanceledException("None", "ValidationError")
+    with pytest.raises(TransactionCanceledException):
+        mod.reserve(_job())
+
+
+@pytest.mark.parametrize(("codes", "expected"), [
+    (("TransactionConflict", "None"), "BudgetContention"),
+    (("ConditionalCheckFailed", "None"), "TransactionCanceledException"),
+])
+def test_settlement_reports_only_contention_as_retryable(orch, codes, expected):
+    mod, clients, ddb, _table = orch
+    ddb.transact_write_items.side_effect = TransactionCanceledException(*codes)
+    with pytest.raises(Exception) as error:
+        mod.finalize(_job(build_state="failed", error={"kind": "build", "message": "failed"},
+                          budget_month="2026-12", budget_reserved_micros=1_000_000))
+    assert type(error.value).__name__ == expected
+    ddb.update_item.assert_not_called()
+    clients["ssm"].put_parameter.assert_not_called()
+
+
+def test_budget_contention_class_with_real_botocore(monkeypatch):
+    # Step Functions matches the class name exactly, so exercise real botocore errors.
+    pytest.importorskip("boto3")
+    stub = pytest.importorskip("botocore.stub")
+    for key, value in (ORCHESTRATOR_ENV | {
+        "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test", "AWS_EC2_METADATA_DISABLED": "true",
+    }).items():
+        monkeypatch.setenv(key, value)
+    mod = _load_orchestrator()
+    mod.table = mock.Mock()
+    mod.table.get_item.return_value = {}
+    mod._budget_snapshot = lambda _month: (0, 0, True)
+    row = {"Item": {"job_id": {"S": "abc123"}}}
+
+    def conflict(client, *codes):
+        client.add_client_error(
+            "transact_write_items", service_error_code="TransactionCanceledException",
+            modeled_fields={"CancellationReasons": [{"Code": code} for code in codes]},
+        )
+
+    with stub.Stubber(mod.ddb) as client:
+        conflict(client, "None", "ConditionalCheckFailed")
+        with pytest.raises(mod.BudgetContention) as reserve_error:
+            mod.reserve(_job())
+        client.add_response("get_item", row)
+        conflict(client, "TransactionConflict", "None")
+        client.add_response("get_item", row)
+        with pytest.raises(mod.BudgetContention) as settle_error:
+            mod.finalize(_job(build_state="failed", error={"kind": "build", "message": "failed"},
+                              budget_month="2026-12", budget_reserved_micros=1_000_000))
+    for error in (reserve_error, settle_error):
+        assert type(error.value).__name__ == "BudgetContention"
+        # The original class is why a ClientError retry rule never matched.
+        assert type(error.value.__cause__).__name__ == "TransactionCanceledException"
 
 
 def test_reserve_budget_transaction_refusal_creates_no_job(orch, monkeypatch):
@@ -814,6 +888,113 @@ def test_finalize_cache_failure_still_releases_budget(orch, monkeypatch):
     assert result["error"]["kind"] == "cache"
     assert result["budget_settlement_pending"] is False
     ddb.transact_write_items.assert_called_once()
+
+
+def test_verifier_call_ends_before_the_orchestrator_times_out(orch):
+    mod = orch[0]
+    config = next(call.kwargs["config"] for call in mod.boto3.client.call_args_list if call.args == ("lambda",))
+    definition = (ORCHESTRATOR_PATH.parents[1] / "jobs.tf").read_text()
+    function = definition.split('resource "aws_lambda_function" "orchestrator"')[1]
+    limit = int(re.search(r"timeout\s+= (\d+)", function)[1])
+    assert config["connect_timeout"] + config["read_timeout"] <= limit - 45
+    assert config["retries"] == {"total_max_attempts": 1}
+
+
+def test_finalize_settles_cost_before_an_inconclusive_verification(orch, monkeypatch):
+    mod, _clients, ddb, _table = orch
+    monkeypatch.setattr(mod, "NOTIFY_TOPIC_ARN", "")
+    ddb.get_item.return_value = {}
+
+    def verify(_path):
+        ddb.transact_write_items.assert_called_once()
+
+    monkeypatch.setattr(mod, "verify_result_closure", verify)
+    job = _job(build_state="completed", result_path="/nix/store/out123-x",
+               budget_month="2026-12", budget_reserved_micros=1_000_000)
+    with pytest.raises(mod.CacheProbeUnavailable):
+        mod.finalize(dict(job))
+    ddb.update_item.assert_not_called()
+    # The repeated step reads the committed settlement and records the result.
+    ddb.get_item.return_value = {"Item": {"budget_released_micros": {"N": "1000000"},
+                                          "budget_settled_cost_micros": {"N": "500000"}}}
+    monkeypatch.setattr(mod, "verify_result_closure", lambda _path: True)
+    result = mod.finalize(dict(job))
+    assert result["state"] == "completed" and result["cost_usd"] == 0.5
+    ddb.transact_write_items.assert_called_once()
+
+
+def _row(**overrides):
+    return {"Item": {"job_id": "abc123", "execution_id": "execution-1", "state": "building",
+                     "budget_month": "2026-12", "budget_reserved_micros": 1_000_000} | overrides}
+
+
+def test_failed_finalize_leaves_a_terminal_row_before_settling(orch):
+    mod, clients, ddb, table = orch
+    table.get_item.return_value = _row()
+    clients["ssm"].put_parameter.side_effect = FakeClientError({"Error": {"Code": "TooManyUpdates"}})
+    ddb.transact_write_items.side_effect = TransactionCanceledException("TransactionConflict", "None")
+    job = _job(build_state="completed", result_path="/nix/store/out123-x", attempts=1,
+               budget_month="2026-12", budget_reserved_micros=1_000_000,
+               control_error={"Error": "CacheProbeUnavailable", "Cause": "timed out"})
+    with pytest.raises(mod.BudgetContention):
+        mod.record_failure(dict(job))
+    fields = ddb.update_item.call_args.kwargs["ExpressionAttributeValues"]
+    assert fields[":state"] == {"S": "failed"}
+    assert fields[":budget_settlement_pending"] == {"BOOL": True}
+
+    # The repeated step only has the settlement left to do.
+    table.get_item.return_value = _row(state="failed", budget_settlement_pending=True)
+    ddb.transact_write_items.side_effect = None
+    ddb.update_item.reset_mock()
+    result = mod.record_failure(dict(job))
+    assert result["state"] == "failed" and result["error"]["kind"] == "cache_unknown"
+    assert result["budget_settlement_pending"] is False
+    ddb.update_item.assert_not_called()
+    update = ddb.transact_write_items.call_args.kwargs["TransactItems"][1]["Update"]
+    assert "budget_settlement_pending = :pending" in update["UpdateExpression"]
+    assert update["ExpressionAttributeValues"][":pending"] == {"BOOL": False}
+
+
+def test_failed_finalize_keeps_the_build_error_and_the_unconfirmed_cleanup(orch):
+    mod, _clients, ddb, table = orch
+    table.get_item.return_value = _row()
+    result = mod.record_failure(_attempt(
+        build_state="failed", error={"kind": "build", "message": "compile error"},
+        cleanup_error={"Cause": "still running"}, control_error={"Error": "ClientError", "Cause": "x"},
+    ))
+    assert result["error"]["kind"] == "build"
+    assert result["budget_settlement_pending"] is True
+    fields = ddb.update_item.call_args.kwargs["ExpressionAttributeValues"]
+    assert "still running" in fields[":cleanup_pending"]["S"]
+    ddb.transact_write_items.assert_not_called()
+
+
+def test_failed_reserve_releases_a_committed_reservation_only_for_its_owner(orch):
+    mod, clients, ddb, table = orch
+    submitted = {key: value for key, value in _job().items()
+                 if key not in {"reserved", "attempts", "execution_id", "build_deadline"}}
+    event = json.dumps({"action": "record_failure", "execution_id": "execution-1",
+                        "job": submitted | {"error": {"Error": "Lambda.Unknown", "Cause": "lost response"}}})
+    table.get_item.return_value = _row(execution_id="another-execution")
+    assert mod.handler(json.loads(event), None)["state"] == "failed"
+    ddb.update_item.assert_not_called()
+    ddb.transact_write_items.assert_not_called()
+    clients["ssm"].put_parameter.assert_not_called()
+
+    table.get_item.return_value = _row(state="provisioning")
+    assert mod.handler(json.loads(event), None)["error"]["kind"] == "infra"
+    budget = ddb.transact_write_items.call_args.kwargs["TransactItems"][0]["Update"]
+    assert budget["ExpressionAttributeValues"] == {":reserved": {"N": "1000000"}, ":spent": {"N": "0"}}
+
+
+def test_failed_finalize_keeps_a_result_that_was_already_recorded(orch):
+    mod, _clients, ddb, table = orch
+    table.get_item.return_value = _row(state="completed", cache_verified=True, result_path="/nix/store/out123-x")
+    result = mod.record_failure(_job(control_error={"Error": "Sandbox.Timedout"}))
+    assert result["state"] == "completed" and result["cache_verified"] is True
+    assert result["result_path"] == "/nix/store/out123-x" and "error" not in result
+    ddb.update_item.assert_not_called()
+    ddb.transact_write_items.assert_not_called()
 
 
 @pytest.mark.parametrize("verification, expected", [(None, False), ("full-closure", True)])
@@ -1569,6 +1750,33 @@ def test_generic_worker_exit_during_spot_reclaim_stays_retryable(orch, instance,
     assert job["error"]["kind"] == expected
     if expected == "infra":
         assert job["error"] == marker["error"]
+
+
+@pytest.mark.parametrize(("reason", "expected"), [
+    ("Server.SpotInstanceTermination", "spot_interruption"),
+    ("Client.UserInitiatedShutdown", "infra"),
+])
+def test_generic_worker_exit_is_checked_again_after_cleanup(orch, reason, expected):
+    mod, clients, _ddb, _table = orch
+    marker = {"state": "failed", "error": {"kind": "infra", "message": "worker exited during nix_build"}}
+    clients["ssm"].get_parameter.side_effect = lambda *, Name: {"Parameter": {"Value": json.dumps(marker)}}
+    instance = {"InstanceId": "i-1", "State": {"Name": "running"}, "InstanceType": "c7i.4xlarge",
+                "Placement": {"AvailabilityZone": "zone-a"}}
+    clients["ec2"].describe_instances.return_value = {"Reservations": [{"Instances": [instance]}]}
+    clients["ec2"].delete_fleets.return_value = {}
+    job = mod.retry_decision(mod.check_status(_attempt()))
+    assert not job["retry_build"] and job["recheck_worker_exit"] is True
+
+    # EC2 can drop placement details from a terminated instance.
+    clients["ec2"].describe_instances.return_value = {"Reservations": [{"Instances": [{
+        "InstanceId": "i-1", "State": {"Name": "terminated"}, "StateReason": {"Code": reason},
+    }]}]}
+    job = mod.retry_decision(mod.cleanup(job))
+    assert "recheck_worker_exit" not in job
+    assert job["error"]["kind"] == expected
+    assert job["retry_build"] is (expected == "spot_interruption")
+    assert job["attempt_diagnostics"]["1"]["availability_zone"] == "zone-a"
+    assert job["attempt_diagnostics"]["1"]["ec2_state_reason"] == reason
 
 
 def test_first_resize_accepts_a_volume_without_modification_history(orch, resize_case):
