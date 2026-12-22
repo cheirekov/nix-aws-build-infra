@@ -1378,3 +1378,24 @@ def test_shared_status_separates_cancellation_from_failure(
     })
     status = app.job_status("arn")
     assert (status["state"], status["worker_state"]) == (expected, worker_state)
+
+
+@pytest.mark.parametrize(("readable", "recorded"), [(True, 5.45), (False, 1.26)])
+def test_cost_status_includes_orchestrated_builds(tmp_path, monkeypatch, capsys, readable, recorded):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(App, "require_operator_identity", lambda _app: {})
+    monkeypatch.setattr(App, "provisioner_config", lambda _app: {"build_lock_table": "locks"})
+
+    def aws_json(_app, *args):
+        if args[1] == "scan":
+            return {"Items": [{"estimated_cost": {"N": "1.26"}}]}
+        if not readable:
+            raise subprocess.CalledProcessError(255, args)
+        return {"Item": {"spent_micros": {"N": "5452400"}, "reserved_micros": {"N": "0"}}}
+
+    monkeypatch.setattr(App, "aws_json", aws_json)
+    assert run(parser().parse_args(["cost", "status"])) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["recorded_month_usd"] == recorded
+    assert report["orchestrator_ledger_read"] is readable

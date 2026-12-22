@@ -935,6 +935,21 @@ class App:
             float(item.get("estimated_cost", {}).get("N", "0")) for item in data.get("Items", [])
         )
 
+    def orchestrated_month(self) -> dict[str, float] | None:
+        """Read the orchestrator's ledger, or None when it cannot be read."""
+        month = dt.datetime.now(dt.UTC).strftime("%Y-%m")
+        try:
+            item = self.aws_json(
+                "dynamodb", "get-item", "--table-name", f"{self.project}-budget",
+                "--key", json.dumps({"month": {"S": month}}), "--consistent-read",
+            ).get("Item", {})
+        except (NixAwsError, subprocess.CalledProcessError):
+            return None
+        return {
+            name: int(item.get(f"{name}_micros", {}).get("N", "0")) / 1_000_000
+            for name in ("spent", "reserved")
+        }
+
     def budget_preflight(
         self,
         table: str,
@@ -2628,10 +2643,15 @@ def run(args: argparse.Namespace) -> int:
             )
             return 0
         table = str(config["build_lock_table"])
+        sessions = app.monthly_estimate(table)
+        ledger = app.orchestrated_month()
         print(
             json.dumps(
                 {
-                    "recorded_month_usd": round(app.monthly_estimate(table), 2),
+                    # The ledger starts each month from the recorded sessions.
+                    "recorded_month_usd": round(max(sessions, (ledger or {}).get("spent", 0)), 2),
+                    "reserved_usd": round(ledger["reserved"], 2) if ledger else None,
+                    "orchestrator_ledger_read": ledger is not None,
                     "soft_ceiling_usd": float(
                         os.environ.get("NIX_AWS_MONTHLY_BUDGET_USD", str(DEFAULT_BUDGET))
                     ),
