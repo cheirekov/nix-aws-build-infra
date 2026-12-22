@@ -2337,6 +2337,19 @@ def parser() -> argparse.ArgumentParser:
         invitation.add_argument("--ledger", type=pathlib.Path, required=True)
         invitation.add_argument("--host", required=True, metavar="HOST_ID")
 
+    advise = commands.add_parser("advise", help="compare local, own-worker, Spot and On-Demand builds")
+    advise.add_argument("installable")
+    advise.add_argument("--system", choices=("x86_64-linux", "aarch64-linux"), default="x86_64-linux")
+    advise.add_argument("--similar", action="append", default=[], metavar="NAME=HYDRA_JOB",
+                        help="use the Hydra timing of a comparable package")
+    advise.add_argument("--prefer", choices=("cost", "time"), default="cost")
+    advise.add_argument("--local-hours", type=float, default=2,
+                        help="longest build to suggest for this computer")
+    advise.add_argument("--workers", type=pathlib.Path, help="private JSON list of own workers")
+    advise.add_argument("--check", action="store_true",
+                        help="then build the small steps that come before the heavy ones on this computer")
+    advise.add_argument("--json", action="store_true")
+
     job = commands.add_parser("job", help="autonomous remote build job decoupled from the SSH tunnel")
     job_commands = job.add_subparsers(dest="job_command", required=True)
     job_submit = job_commands.add_parser("submit")
@@ -2415,6 +2428,29 @@ def latest_log(app: App) -> pathlib.Path:
     if not logs:
         raise NixAwsError("no nix-aws logs exist")
     return logs[-1]
+
+
+def run_advise(args: argparse.Namespace) -> int:
+    """Compare build routes with public data. This needs no AWS credentials."""
+    from .advisor import advise, render
+
+    similar = dict(item.split("=", 1) for item in args.similar if "=" in item)
+    if len(similar) != len(args.similar):
+        raise NixAwsError("--similar expects NAME=HYDRA_JOB")
+    state = pathlib.Path(os.environ.get("XDG_STATE_HOME", pathlib.Path.home() / ".local/state")) / "nix-aws"
+    config = pathlib.Path(os.environ.get("XDG_CONFIG_HOME", pathlib.Path.home() / ".config")) / "nix-aws"
+    report = advise(
+        args.installable, args.system, state=state, workers=args.workers or config / "workers.json",
+        profiles=PROFILES, region=os.environ.get("NIX_AWS_REGION", "eu-central-1"), caches=UPSTREAM_CACHES,
+        parse_dry_run=App.parse_dry_run, similar=similar, prefer=args.prefer, local_hours=args.local_hours,
+    )
+    print(json.dumps(report, indent=2) if args.json else render(report))
+    steps = report["work"]["check_first"]
+    if not args.check or not steps:
+        return 0
+    print(f"[nix-aws] checking {len(steps)} small steps on this computer", file=sys.stderr)
+    return subprocess.run(["nix", "build", "--no-link", "--keep-going", *(f"{drv}^*" for drv in steps)],
+                          check=False).returncode
 
 
 def run(args: argparse.Namespace) -> int:
@@ -2555,6 +2591,8 @@ def run(args: argparse.Namespace) -> int:
         print(json.dumps(diagnose(args.workspace, args.endpoint, min_free_gib=args.min_free_gib),
                          indent=2))
         return 0
+    if args.command == "advise":
+        return run_advise(args)
     app = App(args)
     if args.command == "build":
         if args.remote and args.push:
