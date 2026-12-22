@@ -498,10 +498,13 @@ class Coordinator:
             return {"state": "cleanup_required", "lease": worker["lease"],
                     "recoverable": row["expires"] <= now and worker["mode"] != "revoked",
                     "job": key.removeprefix("job#")}
-        retry_only = worker["mode"] == "draining" and worker.get("retry_job") == f"job#{job}"
+        retry_job = worker.get("retry_job")
+        retry_only = (worker["mode"] == "draining" and retry_job is not None
+                      and (retry_job == f"job#{job}" if job is not None
+                           else adaptive and protocol in _CLOSURE_PROTOCOLS))
         if (worker["mode"] != "enabled" and not retry_only) or not ready:
             return {"state": "idle"}
-        candidates = [f"job#{job}"] if job is not None else self.store.candidates(worker["scope"], now)
+        candidates = [f"job#{job}"] if job is not None else [retry_job] if retry_only else self.store.candidates(worker["scope"], now)
         for key in candidates:
             version, row = self.store.get(key)
             plan = row.get("worker_plan", {})

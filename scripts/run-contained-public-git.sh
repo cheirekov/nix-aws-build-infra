@@ -329,6 +329,15 @@ if [[ -d "$retained" && ! -L "$retained" && -f "$retained/closure.export" &&
   rmdir -- "$retained"
   keep_export=yes
 fi
+# Another process may have taken memory between the claim and this point. Hold
+# the renewed lease for a short time before giving up on an approved build.
+if [[ ${keep_export:-no} != yes && ! -e "$work/control/delivery-only" ]]; then
+  for ((i = 0; i < 60; i++)); do
+    host_ready && break
+    kill -0 "$broker_pid" 2>/dev/null || break
+    sleep 5
+  done
+fi
 (
   while sleep 5; do
     if ! healthy ||
@@ -350,7 +359,7 @@ elif [[ ${keep_export:-no} != yes ]]; then
   (($(awk '$1 == "MemAvailable:" {print $2}' /proc/meminfo) >= (mib + min_mem) * 1024))
   (($(df -B1 --output=avail "$work" | tail -1) >= disk_bytes + reserve))
   bash "$(dirname "$0")/prepare-compiler-cache.sh" "$config" "$work/control/plan.json" "$image_sha" \
-    "$(($(df -B1 --output=avail "$work" | tail -1) - disk_bytes - reserve))"
+    "$((disk_bytes + reserve))"
   check_compiler_cache "$runtime_dir" "$work" "$plan_sha"
 
   mapfile -t permit < <(jq -er '.egress_hosts[]' "$config")
@@ -390,10 +399,12 @@ elif [[ ${keep_export:-no} != yes ]]; then
       --mount "type=bind,source=$runtime_dir/close-range-compat.so,target=/close-range-compat.so,readonly")
   fi
   outcome=failed
-  if timeout --kill-after=5 "$((seconds + 45))" docker run "${common[@]}" "${opts[@]}" "$runtime" \
+  # Wait for a tracked child, so a stop request reaches the cleanup trap at once.
+  timeout --kill-after=5 "$((seconds + 45))" docker run "${common[@]}" "${opts[@]}" "$runtime" \
     -m nix_aws worker build-contained --request /work/request.json --lease-file /work/control/lease-deadline \
     --worker-plan /work/control/plan.json --compiler-cache-policy-dir /compiler-policy \
-    --https-proxy /egress/proxy.sock --outcome-file /work/outcome.json; then
+    --https-proxy /egress/proxy.sock --outcome-file /work/outcome.json &
+  if wait "$!"; then
     outcome=success
   fi
 else

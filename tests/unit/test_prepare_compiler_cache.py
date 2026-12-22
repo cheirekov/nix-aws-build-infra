@@ -24,12 +24,12 @@ def worker(tmp_path):
     settings = {"default_volume_bytes": 16 * MIB, "max_total_bytes": 40 * MIB}
     clock = iter(range(1_000_000_000, 2_000_000_000, 1000))
 
-    def prepare(repository, commit="a", image="b" * 64, available=1000 * MIB, check=True, **extra):
+    def prepare(repository, commit="a", image="b" * 64, held=0, check=True, **extra):
         config = tmp_path / "host.json"
         config.write_text(json.dumps({"compiler_cache_directory": str(directory), "compiler_cache": settings | extra}))
         plan = tmp_path / "plan.json"
         plan.write_text(json.dumps({"repository": repository, "system": "x86_64-linux", "commit": commit}))
-        result = subprocess.run(["bash", SCRIPT, config, plan, image, str(available)],
+        result = subprocess.run(["bash", SCRIPT, config, plan, image, str(held)],
                                 capture_output=True, text=True, check=False)
         if not check:
             return result
@@ -57,6 +57,12 @@ def test_new_project_and_later_revision_and_image_share_one_volume(worker):
     assert other != first
 
 
+def test_operator_can_move_a_known_plan_to_another_scope(worker):
+    _, first = worker("owner/project")
+    _, moved = worker("owner/project", projects={"owner/project": {"scope": "operator/isolated"}})
+    assert moved != first
+
+
 def test_least_recently_used_volume_is_removed_but_reserved_project_stays(worker):
     reserved = {"owner/heavy": {"scope": "operator/heavy", "volume_bytes": 16 * MIB}}
     _, heavy = worker("owner/heavy", projects=reserved)
@@ -75,6 +81,6 @@ def test_damaged_volume_is_replaced_instead_of_blocking_the_build(worker):
 
 
 def test_refuses_to_use_the_host_reserve(worker):
-    result = worker("owner/project", available=8 * MIB, check=False)
+    result = worker("owner/project", held=2**60, check=False)
     assert result.returncode == 1
     assert "remain for a cache volume" in result.stderr

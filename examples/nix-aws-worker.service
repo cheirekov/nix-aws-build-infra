@@ -1,0 +1,17 @@
+[Unit]
+Description=Hybrid Nix build worker
+# Copy to /etc/systemd/system and replace RUNTIME with the prepared runtime directory.
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/bin/bash RUNTIME/supervisor.sh --agent RUNTIME /var/lib/nix-aws-hybrid
+Restart=always
+RestartSec=30
+# Signal only the supervisor, which stops the guest and confirms the release.
+KillMode=mixed
+TimeoutStopSec=180
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

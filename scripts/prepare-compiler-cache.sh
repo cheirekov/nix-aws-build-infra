@@ -10,14 +10,14 @@ umask 077
 config=$1
 plan=$2
 image_sha=$3
-available=$4 # Bytes that caches may use after the job and the host reserve.
+held=$4 # Bytes that must stay free for this job and the host reserve.
 minimum=$((2 ** 30))
 
 fail() {
   printf 'Compiler cache: %s\n' "$1" >&2
   exit 1
 }
-[[ "$image_sha" =~ ^[0-9a-f]{64}$ && "$available" =~ ^-?[0-9]+$ ]] || fail 'invalid arguments'
+[[ "$image_sha" =~ ^[0-9a-f]{64}$ && "$held" =~ ^[0-9]+$ ]] || fail 'invalid arguments'
 directory=$(jq -er .compiler_cache_directory "$config")
 [[ "$directory" == /* && -d "$directory" && ! -L "$directory" && $(stat -c %a "$directory") == 700 ]] ||
   fail 'the cache directory must be private'
@@ -34,25 +34,29 @@ volume_name() {
 }
 default_bytes=$(setting '.compiler_cache.default_volume_bytes // 17179869184')
 total_limit=$(setting '.compiler_cache.max_total_bytes // 137438953472')
-if [[ -f "$policy" && ! -L "$policy" ]]; then
-  # Keep the scope that the operator approved for this exact plan. The guest
-  # image may change, since ccache keys objects by the compiler contents.
-  scope=$(jq -er .scope "$policy")
-  wanted=$(jq -er .volume_bytes "$policy")
-else
-  # shellcheck disable=SC2016 # jq expands $repository.
-  scope=$(setting '.compiler_cache.projects[$repository].scope // ""')
-  [[ -n "$scope" ]] || scope="nix-build-service/public-github/$repository/$system"
-  # shellcheck disable=SC2016 # jq expands $repository.
-  wanted=$(setting '.compiler_cache.projects[$repository].volume_bytes // ""')
-  [[ -n "$wanted" ]] || wanted=$default_bytes
-fi
+# Always take the scope from the current configuration, so an operator can move
+# a project to another cache even for a plan that ran before.
+# shellcheck disable=SC2016 # jq expands $repository.
+scope=$(setting '.compiler_cache.projects[$repository].scope // ""')
+[[ -n "$scope" ]] || scope="nix-build-service/public-github/$repository/$system"
+# shellcheck disable=SC2016 # jq expands $repository.
+wanted=$(setting '.compiler_cache.projects[$repository].volume_bytes // ""')
+[[ -n "$wanted" ]] || wanted=$default_bytes
 [[ "$scope" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,255}$ ]] || fail 'invalid scope'
 for value in "$default_bytes" "$wanted" "$total_limit"; do
   [[ "$value" =~ ^[1-9][0-9]{0,14}$ ]] || fail 'invalid size'
 done
 ((wanted >= 16 * 2 ** 20 && wanted % 2 ** 20 == 0)) || fail 'invalid volume size'
 volume="$directory/$(volume_name "$scope")"
+
+# Keep disk maintenance behind every other process on the host.
+background() {
+  timeout 900 ionice -c3 nice -n 19 "$@"
+}
+# Measure the filesystem, since removing a sparse file frees less than its size.
+available() {
+  printf '%s\n' "$(($(df -B1 --output=avail "$directory" | tail -1) - held))"
+}
 
 usable() {
   local status=0
@@ -61,10 +65,10 @@ usable() {
   (($(stat -c '%b * %B' "$volume") >= $(stat -c %s "$volume"))) || return 1
   # Replay the journal after an interrupted guest. Attempt a full repair only
   # when the automatic check cannot finish.
-  nice -n 10 e2fsck -p "$volume" >/dev/null 2>&1 || status=$?
+  background e2fsck -p "$volume" >/dev/null 2>&1 || status=$?
   ((status < 4)) && return 0
   status=0
-  nice -n 10 e2fsck -fy "$volume" >/dev/null 2>&1 || status=$?
+  background e2fsck -fy "$volume" >/dev/null 2>&1 || status=$?
   ((status < 4))
 }
 declare -A reserved=()
@@ -81,27 +85,26 @@ else
   [[ ! -L "$volume" ]] || fail 'the cache volume cannot be a symbolic link'
   action=created
   if [[ -e "$volume" ]]; then
-    available=$((available + $(stat -c %s "$volume")))
     unlink "$volume"
     action=replaced
   fi
   # Remove the least recently used projects that the operator did not reserve.
-  while IFS=$'\t' read -r _ size name; do
-    (($(used) + wanted > total_limit || wanted > available)) || break
+  while IFS=$'\t' read -r _ name; do
+    (($(used) + wanted > total_limit || wanted > $(available))) || break
     [[ -z ${reserved[$name]:-} ]] || continue
     unlink "$directory/$name"
-    available=$((available + size))
     printf 'Compiler cache: removed the least recently used volume %s\n' "$name"
-  done < <(find "$directory" -maxdepth 1 -type f -name '*.raw' -printf '%T@\t%s\t%f\n' | sort -n)
+  done < <(find "$directory" -maxdepth 1 -type f -name '*.raw' -printf '%T@\t%f\n' | sort -n)
   room=$((total_limit - $(used)))
-  ((room <= available)) || room=$available
+  free=$(available)
+  ((room <= free)) || room=$free
   # A smaller cache costs hits, while refusing the job costs the whole build.
   ((wanted <= room)) || wanted=$((room / 2 ** 20 * 2 ** 20))
   ((wanted >= minimum || wanted >= default_bytes)) || fail "only $room bytes remain for a cache volume"
   pending=$(mktemp "$directory/volume.XXXXXX")
   trap 'unlink "$pending" 2>/dev/null || true' EXIT
   truncate -s "$wanted" "$pending"
-  nice -n 10 mkfs.ext4 -q -F -E nodiscard "$pending"
+  background mkfs.ext4 -q -F -E nodiscard "$pending"
   fallocate --keep-size -l "$wanted" "$pending"
   mv -T -- "$pending" "$volume"
   trap - EXIT

@@ -227,7 +227,7 @@ def test_adaptive_hybrid_review_preserves_assignment_until_confirmed_stop(queue,
             outcome = {"reason": "delivery_retry", "cache_shutdown": "unconfirmed"}
             assert coordinator.release("host-a", worker, lease, "session", True,
                                        outcome=outcome, staging=stage)["state"] == "queued"
-            retry = coordinator.claim("host-a", worker, "second", True, plan["protocol"], job,
+            retry = coordinator.claim("host-a", worker, "second", True, plan["protocol"], None,
                                       adaptive=True, capacity=sizing)
             assert retry["delivery_only"] is True
             assert retry["lease"] != lease and status(coordinator)["attempt"] == 2
