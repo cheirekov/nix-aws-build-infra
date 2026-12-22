@@ -116,6 +116,11 @@ if [[ ! "${ami_id}" =~ ^ami-[[:xdigit:]]+$ ]]; then
   printf 'Builder AMI is not ready: %s\n' "${ami_id}" >&2
   exit 1
 fi
+root_device="$(aws ec2 describe-images \
+  --region "${aws_region}" \
+  --image-ids "${ami_id}" \
+  --query 'Images[0].RootDeviceName' \
+  --output text)"
 
 instance_profile="$(jq -er .instance_profile_name <<<"${provisioner_config}")"
 kms_key_id="$(jq -er .kms_key_id <<<"${provisioner_config}")"
@@ -155,6 +160,7 @@ user_data="$(printf '%s\n' \
 
 launch_data="$(jq -cn \
   --arg ami_id "${ami_id}" \
+  --arg root_device "${root_device}" \
   --arg instance_profile "${instance_profile}" \
   --arg project_name "${project_name}" \
   --arg run_key "${run_key}" \
@@ -171,7 +177,7 @@ launch_data="$(jq -cn \
     UserData:$user_data,
     MetadataOptions:{HttpTokens:"required",HttpEndpoint:"enabled",HttpPutResponseHopLimit:1},
     InstanceInitiatedShutdownBehavior:"terminate",
-    BlockDeviceMappings:[{DeviceName:"/dev/sda1",Ebs:{DeleteOnTermination:true,Encrypted:true,VolumeType:"gp3",VolumeSize:$root_volume_gb,Iops:$root_volume_iops,Throughput:$root_volume_throughput}}],
+    BlockDeviceMappings:[{DeviceName:$root_device,Ebs:{DeleteOnTermination:true,Encrypted:true,VolumeType:"gp3",VolumeSize:$root_volume_gb,Iops:$root_volume_iops,Throughput:$root_volume_throughput}}],
     TagSpecifications:[
       {ResourceType:"instance",Tags:[{Key:"Name",Value:$runner_name},{Key:"ManagedBy",Value:$project_name},{Key:"Project",Value:$project_name},{Key:"GitHubRunId",Value:$run_key},{Key:"RunnerName",Value:$runner_name}]},
       {ResourceType:"volume",Tags:[{Key:"Name",Value:$runner_name},{Key:"ManagedBy",Value:$project_name},{Key:"Project",Value:$project_name},{Key:"GitHubRunId",Value:$run_key}]}

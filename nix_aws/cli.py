@@ -60,7 +60,7 @@ class BuildProfile:
     ttl_hours: int
     instance_types: tuple[str, ...]
     max_jobs: int = 2
-    cores: int = 4
+    cores: int = 16
     job_spot_hourly_cap: float = 0.45
 
 
@@ -91,7 +91,7 @@ PROFILES: dict[tuple[str, str], BuildProfile] = {
         250,
         10,
         ("c8i.8xlarge", "c6a.8xlarge", "c7i.8xlarge", "m7i.8xlarge"),
-        max_jobs=4,
+        cores=32,
         job_spot_hourly_cap=0.70,
     ),
     ("aarch64-linux", "standard"): BuildProfile(
@@ -113,7 +113,7 @@ PROFILES: dict[tuple[str, str], BuildProfile] = {
         250,
         10,
         ("c8g.8xlarge", "c7g.8xlarge", "m8g.8xlarge", "m7g.8xlarge"),
-        max_jobs=4,
+        cores=32,
         job_spot_hourly_cap=0.70,
     ),
 }
@@ -242,6 +242,11 @@ class App:
                 "Identity Center profile assigned to NixAwsBuildOperator"
             )
         return identity
+
+    def root_device(self, ami_id: str) -> str:
+        """Ubuntu and NixOS images name the root device differently."""
+        images = self.aws_json("ec2", "describe-images", "--image-ids", ami_id)["Images"]
+        return str(images[0]["RootDeviceName"])
 
     def ssm_value(self, name: str, *, decrypt: bool = False) -> str:
         args = ["ssm", "get-parameter", "--name", name]
@@ -796,7 +801,7 @@ class App:
             "orchestrated_job": {
                 "workload": workload,
                 "max_jobs": 1 if workload == "memory-heavy" else profile.max_jobs,
-                "cores": 8 if workload == "memory-heavy" else profile.cores,
+                "cores": 16 if workload == "memory-heavy" else profile.cores,
                 "total_time_limit_hours": profile.ttl_hours,
                 "ec2_profile_ebs_gib": profile.volume_gb,
                 "spot_hourly_cap_usd": profile.job_spot_hourly_cap,
@@ -1180,7 +1185,7 @@ class App:
                 "InstanceInitiatedShutdownBehavior": "terminate",
                 "BlockDeviceMappings": [
                     {
-                        "DeviceName": "/dev/sda1",
+                        "DeviceName": self.root_device(ami_id),
                         "Ebs": {
                             "DeleteOnTermination": True,
                             "Encrypted": True,
@@ -1967,7 +1972,7 @@ class App:
             "MetadataOptions": {"HttpTokens": "required", "HttpEndpoint": "enabled", "HttpPutResponseHopLimit": 1},
             "InstanceInitiatedShutdownBehavior": "terminate",
             "BlockDeviceMappings": [
-                {"DeviceName": "/dev/sda1", "Ebs": {"DeleteOnTermination": True, "Encrypted": True, "VolumeType": "gp3", "VolumeSize": profile.volume_gb, "Iops": profile.iops, "Throughput": profile.throughput}}
+                {"DeviceName": self.root_device(ami_id), "Ebs": {"DeleteOnTermination": True, "Encrypted": True, "VolumeType": "gp3", "VolumeSize": profile.volume_gb, "Iops": profile.iops, "Throughput": profile.throughput}}
             ],
             "TagSpecifications": [
                 {"ResourceType": rt, "Tags": [

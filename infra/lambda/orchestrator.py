@@ -69,22 +69,22 @@ PROFILES = {
     ("x86_64-linux", "standard"): {
         "types": ["c7i.4xlarge", "c6a.4xlarge", "c8a.4xlarge", "m7i.4xlarge"],
         "volume_gb": 150, "iops": 3000, "throughput": 125, "ttl_hours": 4,
-        "max_jobs": 2, "cores": 4, "spot_hourly_cap": 0.45,
+        "max_jobs": 2, "cores": 16, "spot_hourly_cap": 0.45,
     },
     ("x86_64-linux", "large"): {
         "types": ["c8i.8xlarge", "c6a.8xlarge", "c7i.8xlarge", "m7i.8xlarge"],
         "volume_gb": 350, "iops": 6000, "throughput": 250, "ttl_hours": 10,
-        "max_jobs": 4, "cores": 4, "spot_hourly_cap": 0.70,
+        "max_jobs": 2, "cores": 32, "spot_hourly_cap": 0.70,
     },
     ("aarch64-linux", "standard"): {
         "types": ["c8g.4xlarge", "c7g.4xlarge", "m8g.4xlarge", "m7g.4xlarge"],
         "volume_gb": 150, "iops": 3000, "throughput": 125, "ttl_hours": 4,
-        "max_jobs": 2, "cores": 4, "spot_hourly_cap": 0.45,
+        "max_jobs": 2, "cores": 16, "spot_hourly_cap": 0.45,
     },
     ("aarch64-linux", "large"): {
         "types": ["c8g.8xlarge", "c7g.8xlarge", "m8g.8xlarge", "m7g.8xlarge"],
         "volume_gb": 350, "iops": 6000, "throughput": 250, "ttl_hours": 10,
-        "max_jobs": 4, "cores": 4, "spot_hourly_cap": 0.70,
+        "max_jobs": 2, "cores": 32, "spot_hourly_cap": 0.70,
     },
 }
 
@@ -570,7 +570,7 @@ def reserve(job):
     return job
 
 
-def _launch_data(job, profile, ami_id, parameter_name, deadline):
+def _launch_data(job, profile, image, parameter_name, deadline):
     job_id = job["job_id"]
     user_data = "\n".join([
         "#!/usr/bin/env bash",
@@ -599,7 +599,7 @@ def _launch_data(job, profile, ami_id, parameter_name, deadline):
         {"Key": "ExpiresAt", "Value": str(deadline)},
     ]
     return {
-        "ImageId": ami_id,
+        "ImageId": image["ImageId"],
         "IamInstanceProfile": {"Name": INSTANCE_PROFILE},
         "SecurityGroupIds": [SECURITY_GROUP_ID],
         "UserData": base64.b64encode(user_data.encode()).decode(),
@@ -608,7 +608,8 @@ def _launch_data(job, profile, ami_id, parameter_name, deadline):
         },
         "InstanceInitiatedShutdownBehavior": "terminate",
         "BlockDeviceMappings": [{
-            "DeviceName": "/dev/sda1",
+            # Ubuntu and NixOS images name the root device differently.
+            "DeviceName": image["RootDeviceName"],
             "Ebs": {
                 "DeleteOnTermination": True, "Encrypted": True, "VolumeType": "gp3",
                 "VolumeSize": profile["volume_gb"], "Iops": profile["iops"],
@@ -804,13 +805,14 @@ def prepare_attempt(job):
 
 
 def _parallelism(job, profile):
+    # One heavy derivation may use every vCPU. An OOM retry halves this.
     reduced = job["attempts"] > 1 and job.get("attempt_failure", {}).get("kind") not in {
         "spot_interruption", "disk_space",
     }
     if job.get("workload") == "memory-heavy":
         if job["profile"] != "large":
             raise ValueError("memory-heavy requires the large profile")
-        return (1, 4) if reduced else (1, 8)
+        return (1, 8) if reduced else (1, 16)
     if not reduced:
         return profile["max_jobs"], profile["cores"]
     return max(1, profile["max_jobs"] // 2), max(1, profile["cores"] // 2)
@@ -890,7 +892,8 @@ def provision(job):
         Name=parameter_name, Type="SecureString", KeyId=KMS_KEY_ID,
         Value=json.dumps(run_config), Overwrite=True,
     )
-    launch_data = _launch_data(job, profile | {"volume_gb": volume}, ami_id, parameter_name, deadline)
+    launch_data = _launch_data(
+        job, profile | {"volume_gb": volume}, compatible["Images"][0], parameter_name, deadline)
     template = ec2.create_launch_template(
         ClientToken=token,
         LaunchTemplateName=f"{PROJECT}-job-{token}",

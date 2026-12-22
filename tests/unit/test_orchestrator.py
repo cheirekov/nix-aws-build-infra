@@ -147,7 +147,7 @@ def _mock_provision(orch):
     clients["ec2"].create_launch_template.return_value = {
         "LaunchTemplate": {"LaunchTemplateId": "lt-1"}
     }
-    clients["ec2"].describe_images.return_value = {"Images": [{"ImageId": "ami-123"}]}
+    clients["ec2"].describe_images.return_value = {"Images": [{"ImageId": "ami-123", "RootDeviceName": "/dev/xvda"}]}
     clients["ec2"].create_fleet.return_value = {
         "FleetId": "fleet-1", "Instances": [{"InstanceIds": ["i-1"]}],
     }
@@ -518,7 +518,7 @@ def test_provision_launches_worker(orch):
     assert fleet["Type"] == "instant"
     assert fleet["SpotOptions"]["MaxTotalPrice"] == "0.45"
     config = _worker_config(clients["ssm"])
-    assert (config["max_jobs"], config["cores"]) == (2, 4)
+    assert (config["max_jobs"], config["cores"]) == (2, 16)
     assert config["cache_policy"]["substituters"] == ["https://cache.example.test"]
     assert config["attempt_token"] == result["attempt_token"]
     ddb.update_item.assert_called_once()
@@ -578,7 +578,7 @@ def test_spot_capacity_retry_cleans_up_and_keeps_build_profile(orch, error_as_ex
     assert all(request["SpotOptions"]["MaxTotalPrice"] == "0.7" for request in configs)
     config = _worker_config(ssm)
     assert config["expires_at"] == 20_000
-    assert (config["max_jobs"], config["cores"]) == (1, 8)
+    assert (config["max_jobs"], config["cores"]) == (1, 16)
     mod._failed(retry, "oom", "kernel OOM")
     assert mod.retry_decision(retry)["retry_build"]
 
@@ -1053,7 +1053,7 @@ def test_retry_keeps_deadline_price_and_reduces_parallelism(orch, system, kind):
     assert retry["attempts"] == 2
     assert config["attempt_token"] != "attempt-1"
     assert config["expires_at"] == 20_000
-    assert (config["max_jobs"], config["cores"]) == (1, 2)
+    assert (config["max_jobs"], config["cores"]) == (1, 8)
     assert clients["ec2"].create_fleet.call_args.kwargs["SpotOptions"]["MaxTotalPrice"] == "0.45"
 
     retry.update(build_state="failed", error={"kind": kind, "message": "second"})
@@ -1230,7 +1230,7 @@ def test_spot_retry_keeps_parallelism_and_avoids_only_interrupted_pool(orch):
     assert len(overrides) == 7
     assert fleet["SpotOptions"]["MaxTotalPrice"] == "0.7"
     config = _worker_config(clients["ssm"])
-    assert (config["max_jobs"], config["cores"], config["expires_at"]) == (1, 8, 20_000)
+    assert (config["max_jobs"], config["cores"], config["expires_at"]) == (1, 16, 20_000)
     assert retry["attempts"] == 2
 
 
@@ -1393,7 +1393,7 @@ def test_memory_heavy_has_explicit_retry_and_more_ram(orch, system, expected_typ
     _mock_provision(orch)
     mod.SUBNET_IDS = ["subnet-1", "subnet-2", "subnet-3"]
     job = _job(system=system, profile="large", workload="memory-heavy")
-    for attempt, expected in [(1, (1, 8)), (2, (1, 4))]:
+    for attempt, expected in [(1, (1, 16)), (2, (1, 8))]:
         mod.provision(mod.prepare_attempt(job))
         config = _worker_config(clients["ssm"])
         assert (config["max_jobs"], config["cores"]) == expected
@@ -1436,7 +1436,7 @@ def test_github_build_requires_verification_capable_ami(orch, monkeypatch, verif
     def describe_images(*, ImageIds, Owners, Filters):
         assert ImageIds == ["ami-123"] and Owners == ["self"]
         assert Filters == [{"Name": "tag:BuildJobProtocol", "Values": expected}]
-        images = [{"ImageId": "ami-123", "Tags": [{"Key": "BuildJobProtocol", "Value": protocol}]}]
+        images = [{"ImageId": "ami-123", "RootDeviceName": "/dev/xvda", "Tags": [{"Key": "BuildJobProtocol", "Value": protocol}]}]
         return {"Images": images if protocol in Filters[0]["Values"] else []}
 
     clients["ec2"].describe_images.side_effect = describe_images
@@ -1464,7 +1464,8 @@ def test_protocol_six_only_enables_growth_with_approved_headroom(orch, opted_in,
     mod, clients, _ddb, _table = orch
     _mock_provision(orch)
     clients["ec2"].describe_images.return_value = {
-        "Images": [{"ImageId": "ami-123", "Tags": [{"Key": "BuildJobProtocol", "Value": "6"}]}],
+        "Images": [{"ImageId": "ami-123", "RootDeviceName": "/dev/xvda",
+                    "Tags": [{"Key": "BuildJobProtocol", "Value": "6"}]}],
     }
     job = _job(build_to_end=opted_in, budget_reserved_micros=budget, volume_gib=152,
                spot_disk={"workspace_gib": 96, "result_gib": 20, "max_ebs_gib": ceiling})
