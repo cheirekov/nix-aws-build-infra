@@ -45,6 +45,16 @@ if [[ "${run_mode}" == "build-job" ]]; then
   fi
   status_parameter="${job_parameter}/status"
   heartbeat_pid=
+  disk_monitor_pid=
+  phase_file="/run/nix-aws-job-phase"
+  disk_sample_file="/run/nix-aws-job-disk"
+  publication_scratch_file="/run/nix-aws-job-publication-scratch"
+  disk_limit="$(jq -er '(.adaptive_disk_max_gib // 0) | select(type == "number" and . == floor and . >= 0 and . <= 1024)' <<<"${run_config}")"
+  if ((disk_limit > 0)); then
+    # shellcheck source=/dev/null
+    source /opt/nix-aws-build-infra/bin/grow-build-disk.sh
+  fi
+  printf '%s\n' bootstrap >"${phase_file}"
   status_published=false
   # Invoked by the EXIT trap below.
   # shellcheck disable=SC2329
@@ -52,7 +62,9 @@ if [[ "${run_mode}" == "build-job" ]]; then
     local code=$?
     if [[ "${status_published}" != true ]]; then
       # Use a short write here so a broken SSM connection cannot prevent termination.
-      local fallback='{"state":"failed","error":{"kind":"infra","message":"worker bootstrap failed"}}'
+      local fallback
+      fallback="$(jq -cn --arg phase "$(cat "${phase_file}" 2>/dev/null || printf bootstrap)" \
+        '{state:"failed",error:{kind:"infra",message:("worker exited during " + $phase)}}')"
       timeout 15s aws ssm put-parameter --region "${aws_region}" --name "${status_parameter}" \
         --type String --value "${marker:-${fallback}}" \
         --overwrite >/dev/null || true
@@ -60,18 +72,54 @@ if [[ "${run_mode}" == "build-job" ]]; then
     if [[ -n "${heartbeat_pid}" ]]; then
       kill "${heartbeat_pid}" 2>/dev/null || true
     fi
+    if [[ -n "${disk_monitor_pid}" ]]; then
+      kill "${disk_monitor_pid}" 2>/dev/null || true
+    fi
     log "job ${job_id} exited (code ${code}); shutting down"
     shutdown -h now
   }
   trap build_job_exit EXIT
   if [[ -n "${attempt_token}" ]]; then
+    if ((disk_limit > 0)); then
+      (
+        trap - EXIT
+        while true; do
+          if [[ "$(cat "${phase_file}")" != bootstrap ]]; then
+            if sample="$(build_disk_sample "${disk_limit}")"; then
+              printf '%s\n' "${sample}" >"${disk_sample_file}.tmp"
+              mv "${disk_sample_file}.tmp" "${disk_sample_file}"
+            fi
+          fi
+          sleep 10
+        done
+      ) &
+      disk_monitor_pid=$!
+    fi
     (
       trap - EXIT
       while true; do
+        phase="$(cat "${phase_file}" 2>/dev/null || printf bootstrap)"
+        bytes=0
+        if [[ "${phase}" == nix_build ]]; then
+          bytes="$(stat -Lc %s /run/nix-aws-job-build-log 2>/dev/null || printf 0)"
+        fi
+        disk=null
+        if ((disk_limit > 0)) && [[ -f "${disk_sample_file}" ]]; then
+          disk="$(cat "${disk_sample_file}")" || disk=null
+        fi
+        scratch=0
+        if [[ "${phase}" == cache_publish && -f "${publication_scratch_file}" ]]; then
+          scratch="$(cat "${publication_scratch_file}")" || scratch=0
+          [[ "${scratch}" =~ ^[0-9]+$ ]] || scratch=0
+        fi
+        heartbeat="$(jq -cn --arg phase "${phase}" --argjson bytes "${bytes}" --argjson disk "${disk}" \
+          --argjson scratch "${scratch}" \
+          '{phase:$phase,log_bytes:$bytes} + (if $disk == null then {} else {disk:$disk} end)
+           + (if $scratch == 0 then {} else {publication_scratch_bytes:$scratch} end)')"
         AWS_MAX_ATTEMPTS=2 timeout 15s aws ssm put-parameter --region "${aws_region}" \
-          --name "${job_parameter}/heartbeat" --type String --value alive --overwrite >/dev/null ||
+          --name "${job_parameter}/heartbeat" --type String --value "${heartbeat}" --overwrite >/dev/null ||
           log "could not write worker heartbeat"
-        sleep 60
+        sleep "$((disk_limit > 0 ? 20 : 60))"
       done
     ) &
     heartbeat_pid=$!
@@ -220,11 +268,30 @@ fi
 
 if [[ "${run_mode}" == "build-job" ]]; then
   installable="$(jq -er .installable <<<"${run_config}")"
+  expires_at="$(jq -er '.expires_at | select(type == "number" and . > 0 and . == floor)' <<<"${run_config}")"
+  # shellcheck source=/dev/null
+  source /opt/nix-aws-build-infra/bin/publish-result.sh
   source_kind="$(jq -er .source_kind <<<"${run_config}")"
   source_ref="$(jq -er .source_ref <<<"${run_config}")"
-  job_dir=/run/nix-aws-job
+  required_free_gib="$(jq -er '.required_free_gib // 0' <<<"${run_config}")"
+  estimated_result_gib="$(jq -er '.result_gib // 0' <<<"${run_config}")"
+  available_disk_bytes() {
+    df -B1 --output=avail "$1" | tail -n 1
+  }
+  job_dir=/nix/var/nix/nix-aws-job
+  if ((required_free_gib > 0)); then
+    available="$(available_disk_bytes /nix/store)"
+    if [[ "$(stat -c %d /nix/store)" != "$(stat -c %d /tmp)" ]] ||
+      ((available < required_free_gib * 2 ** 30)); then
+      marker="$(jq -cn --argjson needed "$required_free_gib" --argjson available "$available" '
+        {state:"failed", error:{kind:"resource_mismatch",message:"EC2 build filesystems cannot provide the approved disk capacity",
+          required_free_gib:$needed, available_bytes:$available}}')"
+      exit 1
+    fi
+  fi
   install -d -m 0755 "${job_dir}"
   src="${job_dir}/src"
+  printf '%s\n' source >"${phase_file}"
   if [[ "${source_kind}" == "s3" ]]; then
     aws_retry aws s3 cp "s3://${cache_bucket}/${source_ref}" "${job_dir}/src.tar.zst" --region "${aws_region}"
     install -d -m 0755 "${src}"
@@ -243,6 +310,7 @@ if [[ "${run_mode}" == "build-job" ]]; then
   fi
   log "job ${job_id} building ${installable} (source ${source_kind})"
   build_log="${job_dir}/build.log"
+  ln -sfn "${build_log}" /run/nix-aws-job-build-log
   oom_kills() {
     local service group events
     for service in nix-aws-runner.service nix-daemon.service; do
@@ -268,6 +336,8 @@ if [[ "${run_mode}" == "build-job" ]]; then
     cd "${src}"
   fi
   set +e
+  printf '%s\n' nix_build >"${phase_file}"
+  log "job ${job_id} phase=nix_build"
   PATH="${runner_path}" nix build "${nix_flags[@]}" "${installable}" --out-link "${job_dir}/result" </dev/null 2>&1 | tee "${build_log}"
   build_status=${PIPESTATUS[0]}
   set -e
@@ -276,10 +346,16 @@ if [[ "${run_mode}" == "build-job" ]]; then
     result_path="$(readlink -f "${job_dir}/result")"
   fi
   kind=build
+  disk_failure=null
   if ((build_status != 0 && "$(oom_kills)" > oom_before)); then
     kind=oom
+  elif ((build_status != 0)) && grep -Fq 'No space left on device' "${build_log}"; then
+    kind=disk_space
+    disk_failure="$(jq -cn --arg phase nix_build --argjson free "$(available_disk_bytes /nix/store)" \
+      '{phase:$phase,available_bytes:$free}')"
   fi
   if ((build_status == 0)) && [[ "${source_kind}" == "github" ]]; then
+    printf '%s\n' verification >"${phase_file}"
     verification="$(jq -r '.verification // ""' <<<"${run_config}")"
     if [[ -n "${verification}" ]]; then
       script="$(realpath -e -- "${src}/${verification}" || true)"
@@ -297,20 +373,66 @@ if [[ "${run_mode}" == "build-job" ]]; then
       fi
       kind=verification
     fi
-    if ((build_status == 0)); then
-      kind=cache
-      # The post-build hook is best effort. Require the complete closure here,
-      # even when nix build reused an already substituted output.
-      (
-        [[ "${result_path}" == /nix/store/* ]] &&
-          "${nix_bin_dir}/nix" copy --to "${cache_store_url}" "${result_path}" &&
-          aws_retry timeout 15s "${nix_bin_dir}/nix" store verify --store "${cache_url}" \
-            --no-contents --sigs-needed 1 --option narinfo-cache-negative-ttl 0 "${result_path}"
-      ) 2>&1 | tee -a "${build_log}" || build_status=1
-    fi
   fi
   if ((build_status == 0)); then
-    marker="$(jq -cn --arg state completed --arg result "${result_path}" --argjson code 0 '{state:$state,result_path:$result,exit_code:$code}')"
+    kind=cache
+    printf '%s\n' cache_publish >"${phase_file}"
+    log "job ${job_id} phase=cache_publish"
+    if ((required_free_gib > 0)); then
+      # Report the realized closure now that Nix knows its exact paths.
+      if stats="$("${nix_bin_dir}/nix" path-info --json --recursive "${result_path}" |
+        jq -ce '[.[] | .narSize] | select(length > 0 and all(.[]; type == "number")) |
+          {nar_bytes:add,largest_nar_bytes:max}')"; then
+        log "job ${job_id} phase=cache_publish estimated_result_gib=${estimated_result_gib} closure=${stats}"
+        largest="$(jq -er .largest_nar_bytes <<<"${stats}")"
+        available="$(available_disk_bytes "${job_dir}")"
+        required=$((largest + 128 * 2 ** 20))
+        printf '%s\n' "${required}" >"${publication_scratch_file}.tmp"
+        mv "${publication_scratch_file}.tmp" "${publication_scratch_file}"
+        if ((available < required && disk_limit > 0)); then
+          # Keep the realized output rooted while the controller has a chance
+          # to react to the pressure sample and the kernel sees the resize.
+          wait_deadline=$(($(date +%s) + 180))
+          while ((available < required && $(date +%s) < wait_deadline && \
+          $(date +%s) + 120 < expires_at)); do
+            sleep 5
+            available="$(available_disk_bytes "${job_dir}")"
+          done
+        fi
+        if ((available < required)); then
+          kind=disk_space
+          disk_failure="$(jq -cn --arg phase cache_publish --argjson free "$available" \
+            --argjson required "$required" --argjson closure "$(jq -er .nar_bytes <<<"${stats}")" \
+            '{phase:$phase,available_bytes:$free,required_bytes:$required,closure_bytes:$closure}')"
+          printf 'Publication requires scratch for a %s byte NAR and the disk reserve\n' "${largest}" | tee -a "${build_log}"
+          build_status=1
+        fi
+      else
+        printf 'Unable to measure the realized closure for delivery\n' | tee -a "${build_log}"
+        build_status=1
+      fi
+    fi
+    if ((build_status == 0)); then
+      # The post-build hook is best effort. Require the complete closure here,
+      # even when nix build reused an already substituted output.
+      if ! publish_result "${expires_at}" "${nix_bin_dir}/nix" "${cache_store_url}" "${cache_url}" \
+        "${job_dir}" "${result_path}" 2>&1 | tee -a "${build_log}"; then
+        printf 'The worker could not verify the published closure within its approved window\n' |
+          tee -a "${build_log}"
+        build_status=1
+      fi
+      if ((build_status == 0)); then
+        log "job ${job_id} phase=cache_verified result=${result_path}"
+      fi
+    fi
+  fi
+  cache_verified=false
+  if ((build_status == 0)) && [[ "${kind}" == cache ]] && [[ "${result_path}" == /nix/store/* ]]; then
+    cache_verified=true
+  fi
+  if ((build_status == 0)); then
+    marker="$(jq -cn --arg state completed --arg result "${result_path}" --argjson code 0 --argjson verified "${cache_verified}" \
+      '{state:$state,result_path:$result,exit_code:$code,cache_verified:$verified,cache_verification:(if $verified then "full-closure" else null end)}')"
   else
     excerpt="$(tail -n 40 "${build_log}" | tail -c 1900)"
     message="$(tail -n 1 "${build_log}" | tail -c 200)"
@@ -318,8 +440,9 @@ if [[ "${run_mode}" == "build-job" ]]; then
       message="kernel recorded an OOM kill in the worker or Nix daemon cgroup"
     fi
     marker="$(jq -cn --arg state failed --arg result "${result_path}" --argjson code "${build_status}" \
-      --arg kind "${kind}" --arg message "${message}" --arg excerpt "${excerpt}" \
-      '{state:$state,result_path:$result,exit_code:$code,error:{kind:$kind,message:$message,log_excerpt:$excerpt}}')"
+      --arg kind "${kind}" --arg message "${message}" --arg excerpt "${excerpt}" --argjson disk "$disk_failure" \
+      '{state:$state,result_path:$result,exit_code:$code,error:({kind:$kind,message:$message,log_excerpt:$excerpt}
+        + (if $disk == null then {} else {disk:$disk} end))}')"
     if (
       export LC_ALL=C
       ((${#marker} > 3000))

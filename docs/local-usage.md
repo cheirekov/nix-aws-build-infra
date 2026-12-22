@@ -145,7 +145,12 @@ Build JSONL and terminal logs are stored under
 `$XDG_STATE_HOME/nix-aws/logs` and pruned after 30 days. Cost output is an
 estimate based on current Spot prices and the selected disk/TTL. The default
 monthly soft ceiling is USD 25; override it only after reviewing the estimate.
-The recorded monthly figure covers local sessions. AWS Budget notifications,
+The recorded monthly figure adds local sessions and the orchestrator's ledger of
+finished builds. `reserved_usd` shows the amount held for active builds. When the
+ledger cannot be read, the monthly figure is `null` and `unknown_reason` explains
+why. Remote sessions and `job submit` count both amounts against the ceiling and
+require `--allow-budget-override` while the ledger is unreadable. Reading it needs
+`dynamodb:GetItem` on the deployment's budget table. AWS Budget notifications,
 based on the activated `Project` cost-allocation tag, cover both CI and local
 builders but are delayed alerts rather than a hard real-time stop.
 

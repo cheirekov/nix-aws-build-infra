@@ -204,6 +204,8 @@ resource "aws_ssm_parameter" "provisioner_config" {
     build_lock_table            = aws_dynamodb_table.build_lock.name
     jobs_table                  = aws_dynamodb_table.jobs.name
     build_state_machine_arn     = aws_sfn_state_machine.build.arn
+    github_owner                = var.github_owner
+    github_closure_projects     = local.github_closure_policies
     instance_profile_name       = aws_iam_instance_profile.runner.name
     local_instance_profile_name = aws_iam_instance_profile.local_runner.name
     kms_key_id                  = aws_kms_key.runner_config.arn

@@ -11,12 +11,25 @@ on:
         description: Exercise the failing verification path
         type: boolean
         default: false
+      shared_worker:
+        description: Use the operator-approved hybrid fixture
+        type: boolean
+        default: false
+      shared_closure:
+        description: Use an evaluator-approved closure with a runtime dependency
+        type: boolean
+        default: false
+      public_git:
+        description: Use the public Git hybrid route with a result above 128 MiB
+        type: boolean
+        default: false
 
 permissions:
   id-token: write
 
 jobs:
   build:
+    if: ${{ !inputs.public_git && !inputs.shared_worker && !inputs.shared_closure }}
     uses: ./.github/workflows/nix-job.yml
     with:
       aws_region: ${{ vars.NIX_AWS_REGION || 'eu-central-1' }}
@@ -24,3 +37,32 @@ jobs:
       system: ${{ inputs.system }}
       flake_attribute: checks.${{ inputs.system }}.fixture
       verification_script: ${{ inputs.reject_result && 'tests/fixture/reject-result.sh' || 'tests/fixture/verify-result.sh' }}
+  hybrid:
+    if: ${{ !inputs.public_git && inputs.shared_worker && !inputs.shared_closure && !inputs.reject_result && inputs.system == 'x86_64-linux' }}
+    uses: ./.github/workflows/nix-job.yml
+    with:
+      aws_region: ${{ vars.NIX_AWS_REGION || 'eu-central-1' }}
+      github_environment: ${{ vars.NIX_AWS_GITHUB_ENVIRONMENT || 'aws-build' }}
+      system: x86_64-linux
+      profile: standard
+      flake_attribute: checks.x86_64-linux.hybrid-fixture
+      execution_policy: shared-worker
+  closure:
+    if: ${{ !inputs.public_git && inputs.shared_closure && !inputs.shared_worker && !inputs.reject_result && inputs.system == 'x86_64-linux' }}
+    uses: ./.github/workflows/nix-job.yml
+    with:
+      aws_region: ${{ vars.NIX_AWS_REGION || 'eu-central-1' }}
+      github_environment: ${{ vars.NIX_AWS_GITHUB_ENVIRONMENT || 'aws-build' }}
+      system: x86_64-linux
+      profile: standard
+      flake_attribute: checks.x86_64-linux.hybrid-closure
+      execution_policy: shared-closure
+  public-git:
+    if: ${{ inputs.public_git && !inputs.shared_worker && !inputs.shared_closure && !inputs.reject_result && inputs.system == 'x86_64-linux' }}
+    uses: ./.github/workflows/nix-job.yml
+    with:
+      aws_region: ${{ vars.NIX_AWS_REGION || 'eu-central-1' }}
+      github_environment: ${{ vars.NIX_AWS_GITHUB_ENVIRONMENT || 'aws-build' }}
+      system: x86_64-linux
+      flake_attribute: checks.x86_64-linux.hybrid-public-git
+      execution_policy: shared-public-git

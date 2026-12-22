@@ -473,6 +473,12 @@ data "aws_iam_policy_document" "local_operator" {
     ]
     resources = [aws_dynamodb_table.build_lock.arn]
   }
+
+  statement {
+    sid       = "ReadMonthlyBudget"
+    actions   = ["dynamodb:GetItem"]
+    resources = [aws_dynamodb_table.budget.arn]
+  }
 }
 
 data "aws_iam_policy_document" "github_image_assume" {
