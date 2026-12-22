@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from subprocess import CalledProcessError
@@ -146,7 +147,14 @@ def _deliver_closure(s3, config, source, root, paths, cache, signing_key, public
         if _nix("key", "convert-secret-to-public", stdin=private) != public_key:
             raise PublicationRejected("Signing key does not match the authorized public key")
     destination = f"{cache.as_uri()}?secret-key={quote(str(key_path.resolve()), safe='/')}&compression=zstd"
-    for index, path in enumerate(_dependency_order(paths)):
+    order = _dependency_order(paths)
+    # Metadata is written after its NAR, so an entry left by an interrupted
+    # attempt is complete. Skip it and let a large closure make progress in
+    # each attempt. The full delivery check below still reads every path.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        delivered = {path for path, present in zip(
+            order, pool.map(lambda item: _origin_has_root(s3, bucket, item), order), strict=True) if present}
+    for index, path in enumerate(item for item in order if item not in delivered):
         _nix("copy", "--from", source, "--to", destination, "--no-recursive", "--no-check-sigs", path)
         _verify_cache(cache, {path: paths[path]}, public_key)
         name = Path(path).name.split("-", 1)[0] + ".narinfo"

@@ -259,8 +259,25 @@ def test_segmented_result_imports_and_restores_the_signed_closure(fixture, tmp_p
               "PUBLISHER_PUBLIC_KEY": public, "PUBLISHER_SECRET_ARN": "fixture"}
     secrets = Mock()
     secrets.get_secret_value.return_value = {"SecretString": secret.read_text()}
+    # Lose the first attempt before it can write the root metadata.
+    root_info = Path(root).name.split("-", 1)[0] + ".narinfo"
+
+    def interrupted(**request):
+        if request["Key"] == root_info:
+            raise worker_publisher_lambda.CacheUnavailable("interrupted")
+        put_object(**request)
+
+    s3.exceptions.ClientError = type("ClientError", (Exception,), {})
+    s3.put_object.side_effect = interrupted
+    with pytest.raises(worker_publisher_lambda.CacheUnavailable, match="interrupted"):
+        worker_publisher_lambda.publish_candidate(candidate, s3, secrets, config)
+    first_attempt = {key for key in writes if key.endswith(".narinfo")}
+    assert first_attempt and root_info not in first_attempt
+    writes.clear()
+    s3.put_object.side_effect = put_object
     receipt = worker_publisher_lambda.publish_candidate(candidate, s3, secrets, config)
     assert receipt["store_path"] == root
+    assert first_attempt.isdisjoint(writes)
     assert writes[-1] == Path(root).name.split("-", 1)[0] + ".narinfo"
     restore(root, remote, public, tmp_path / "remote-consumer")
     s3.put_object.reset_mock()
