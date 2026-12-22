@@ -202,6 +202,14 @@ nix-aws job start "github:$OWNER/$REPOSITORY/$SHA#$ATTRIBUTE" \
   --public-git-plan "$BUNDLE/plan.json"
 ```
 
+From an authorized operator client, a pinned public target can also be evaluated
+and submitted in one command. Pass `--result-reference /nix/store/…` for a related
+output in the project cache to check exchange and publisher capacity before submission.
+
+```bash
+nix-aws job start "github:$OWNER/$REPOSITORY/$SHA#$ATTRIBUTE" --shared-public-git
+```
+
 GitHub reads the evaluator approval for its authenticated SHA. The operator CLI
 submits its pinned plan under the same repository policy to the same shared
 route. It has no EC2 fallback. Use `job status`, `job consume` and
@@ -269,9 +277,14 @@ the same architecture, feature set, debug options and lock for a lower-confidenc
 estimate. For example, before the installable argument in `nix-aws plan` set
 `--result-reference /nix/store/… --result-store https://cache.nixos.org`.
 `--result-store-path` measures the exact known output. `nix-aws worker size-result`
-can run the storage check by itself. It reports uncompressed closure size and
-the result disk estimate with headroom. Unknown closure size needs an
+can run the storage check by itself. It reports uncompressed closure size,
+exchange disk headroom and the publisher's temporary storage estimate for the
+import, the largest NAR and a filesystem reserve. Check the exchange estimate
+against the selected profile before paying for compute. Unknown closure size needs an
 operator-approved bounded policy or a worker route with a suitable transfer backend.
+Set `shared_worker_publisher_memory_mib` from observed peak memory for closure
+publication. The default is 4096 MiB. Increasing it leaves the exchange and
+temporary storage limits in place.
 
 For managed EC2 builds, configure `github_spot_disks` by repository or give
 `nix-aws job start --spot-disk sizing.json` the same three integer GiB fields.

@@ -27,6 +27,35 @@ def test_result_sizing_reports_reference_headroom_and_unknown_metadata(monkeypat
     assert all(call.args[0][3] == "path-info" for call in runner.call_args_list)
 
 
+def test_result_sizing_reports_publisher_scratch_shortfall_even_when_exchange_fits(monkeypatch):
+    root = "/nix/store/" + "a" * 32 + "-system"
+    dependency = "/nix/store/" + "b" * 32 + "-large-dependency"
+    paths = {root: {"narSize": 3 * 2**30}, dependency: {"narSize": 4 * 2**30}}
+    monkeypatch.setattr(worker_bundle.subprocess, "run",
+                        Mock(return_value=SimpleNamespace(returncode=0, stdout=json.dumps(paths))))
+
+    report = worker_bundle.size_result(root, "local")
+    assert report["suggested_result_disk_bytes"] < report["publisher_limit_bytes"]
+    assert report["publisher_workspace_bytes"] > report["publisher_workspace_limit_bytes"]
+    assert not report["fits_current_publisher"]
+
+
+def test_reference_workspace_budgets_single_object_growth_separately(monkeypatch):
+    root = "/nix/store/" + "a" * 32 + "-system"
+    sizes = {root: {"narSize": 2**30}} | {
+        f"/nix/store/{'b' * 32}-dep-{index}": {"narSize": 2**30} for index in range(5)
+    }
+    monkeypatch.setattr(worker_bundle.subprocess, "run",
+                        Mock(return_value=SimpleNamespace(returncode=0, stdout=json.dumps(sizes))))
+
+    report = worker_bundle.size_result(root, "local", reference=True)
+    largest_with_headroom = 5 * 2**28
+    assert report["publisher_workspace_bytes"] == worker_bundle.publisher_workspace_bytes(
+        report["suggested_result_disk_bytes"] - 16, largest_with_headroom,
+    )
+    assert report["fits_current_publisher"]
+
+
 def test_inspect_offline_reports_both_caps_without_writing_bundle(tmp_path, monkeypatch):
     drv = f"/nix/store/{'a' * 32}-target.drv"
     source = f"/nix/store/{'b' * 32}-source"

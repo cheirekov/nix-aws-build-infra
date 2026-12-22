@@ -19,6 +19,18 @@ from nix_aws.worker_publish import PublicationRejected, publish_fixture
 pytestmark = pytest.mark.skipif(shutil.which("nix") is None, reason="Nix CLI required for signing fixture")
 
 
+def test_dependency_order_for_a_deep_system_closure():
+    paths = [f"path-{index}" for index in range(4096)]
+    source = {
+        path: {"references": [path, paths[index - 1]] if index else [path, "external"]}
+        for index, path in reversed(list(enumerate(paths)))
+    }
+    assert worker_publisher_lambda._dependency_order(source) == tuple(paths)
+    source[paths[1]]["references"].append(paths[2])
+    with pytest.raises(PublicationRejected, match="reference cycle"):
+        worker_publisher_lambda._dependency_order(source)
+
+
 def test_fixture_lambda_imports_from_its_deployed_package(tmp_path):
     package = tmp_path / "nix_aws"
     package.mkdir()

@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import tempfile
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from subprocess import CalledProcessError
 from urllib.parse import quote
@@ -92,15 +93,16 @@ def _publish_cache(s3, bucket, cache, root, cache_url, allowed_keys):
 
 
 def _dependency_order(source):
-    pending = dict(source)
-    while pending:
-        ready = [path for path, meta in pending.items()
-                 if all(ref == path or ref not in pending for ref in meta["references"])]
-        if not ready:
-            raise PublicationRejected("Cache fixture contains a reference cycle")
-        for path in ready:
-            del pending[path]
-            yield path
+    graph = {
+        path: [ref for ref in meta["references"] if ref != path and ref in source]
+        for path, meta in source.items()
+    }
+    try:
+        # Resolve the full graph before publishing metadata, so a cycle cannot
+        # leave a partially published result.
+        return tuple(TopologicalSorter(graph).static_order())
+    except CycleError as error:
+        raise PublicationRejected("Cache closure contains a reference cycle") from error
 
 
 def _verify_delivered_cache(source, root, cache_url, allowed_keys):

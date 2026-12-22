@@ -1094,6 +1094,62 @@ def test_job_start_requires_deployed_orchestrator(
         app.job_start(".#x", "x86_64-linux", "standard", False)
 
 
+def test_shared_public_git_start_evaluates_exact_pin_without_plan_file(tmp_path, monkeypatch):
+    from nix_aws import worker_bundle
+
+    app = _job_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(app, "require_operator_identity", dict)
+    monkeypatch.setattr(app, "provisioner_config", lambda: {
+        "github_owner": "example",
+        "cache_url": "https://cache.example.test",
+        "github_closure_projects": {
+            "project": {"project": "trusted-project", "trusted_hosts": ["worker"], "ttl_seconds": 900},
+        },
+        "build_state_machine_arn": "test-state-machine",
+    })
+    commit = "a" * 40
+    attribute = "packages.x86_64-linux.fixture"
+    plan = {
+        "protocol": worker_bundle.GIT_PROTOCOL, "repository": "example/project",
+        "commit": commit, "attribute": attribute, "system": "x86_64-linux",
+        "source_nar_hash": "sha256-" + "a" * 43 + "=",
+        "drv_path": f"/nix/store/{'a' * 32}-fixture.drv",
+        "store_path": f"/nix/store/{'b' * 32}-fixture",
+    }
+    evaluated = []
+    submitted = []
+
+    def evaluate(*args):
+        evaluated.append(args)
+        return plan
+
+    def aws_json(*args):
+        submitted.append(json.loads(args[args.index("--input") + 1]))
+        return {"executionArn": "test-execution"}
+
+    monkeypatch.setattr(worker_bundle, "evaluate_public_git", evaluate)
+    monkeypatch.setattr(app, "aws_json", aws_json)
+    args = parser().parse_args(["job", "start", "--shared-public-git", f"github:example/project/{commit}#{attribute}"])
+    assert args.shared_public_git and args.public_git_plan is None
+    app.job_start_public_git(args.installable, args.public_git_plan, args.profile)
+    assert evaluated == [("example/project", commit, attribute, "x86_64-linux")]
+    assert submitted[0]["execution_policy"] == "shared-closure"
+    assert submitted[0]["worker_plan"]["trusted_hosts"] == ["worker"]
+    assert worker_bundle.git_plan_bytes(submitted[0]["worker_plan"]) == worker_bundle.git_plan_bytes(plan)
+    with pytest.raises(NixAwsError, match="no configured shared worker policy"):
+        app.job_start_public_git(f"github:other/project/{commit}#{attribute}", None, "standard")
+    assert len(evaluated) == len(submitted) == 1
+    sizing = {"source": "comparable_closure", "suggested_result_disk_bytes": 6 * 2**30,
+              "fits_current_publisher": False}
+    monkeypatch.setattr(worker_bundle, "size_result", lambda *_args, **_kwargs: sizing)
+    with pytest.raises(NixAwsError, match="exceeds the profile limit"):
+        app.job_start_public_git(args.installable, None, "standard", result_reference=plan["store_path"])
+    sizing["suggested_result_disk_bytes"] = 2**30
+    with pytest.raises(NixAwsError, match="exceeds the current publisher capacity"):
+        app.job_start_public_git(args.installable, None, "standard", result_reference=plan["store_path"])
+    assert len(submitted) == 1
+
+
 def test_job_start_parser() -> None:
     args = parser().parse_args(["job", "start", ".#x", "--system", "aarch64-linux"])
     assert args.job_command == "start"

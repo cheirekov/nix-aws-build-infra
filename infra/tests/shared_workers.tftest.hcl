@@ -198,12 +198,13 @@ run "shared_result_can_report_to_github_without_entering_spot_path" {
 run "offline_closure_checks_cache_before_queueing" {
   command = plan
   variables {
-    enable_shared_worker_fixture  = true
-    enable_shared_worker_staging  = true
-    local_cache_public_key        = "publisher:AAAA"
-    shared_worker_publisher_image = "123456789012.dkr.ecr.eu-central-1.amazonaws.com/nix-publisher@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    github_checks_app_id          = "12345"
-    github_checks_key_secret_arn  = "arn:aws:secretsmanager:eu-central-1:123456789012:secret:fixture"
+    shared_worker_publisher_memory_mib = 6144
+    enable_shared_worker_fixture       = true
+    enable_shared_worker_staging       = true
+    local_cache_public_key             = "publisher:AAAA"
+    shared_worker_publisher_image      = "123456789012.dkr.ecr.eu-central-1.amazonaws.com/nix-publisher@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    github_checks_app_id               = "12345"
+    github_checks_key_secret_arn       = "arn:aws:secretsmanager:eu-central-1:123456789012:secret:fixture"
     github_closure_projects = {
       nix-aws-build-infra = {
         project                   = "fixture"
@@ -240,7 +241,8 @@ run "offline_closure_checks_cache_before_queueing" {
       aws_apigatewayv2_route.shared_workers["closure-result"].route_key == "POST /closure-result" &&
       jsondecode(aws_lambda_function.github_submit["nix-aws-build-infra"].environment[0].variables.HYBRID_CLOSURE_POLICY).public_git_resources.result_disk_bytes == 8589934592 &&
       jsondecode(aws_lambda_function.github_submit["nix-aws-build-infra"].environment[0].variables.SPOT_DISK_POLICY).max_ebs_gib == 250 &&
-      aws_lambda_function.shared_worker_publisher[0].ephemeral_storage[0].size == 10240
+      aws_lambda_function.shared_worker_publisher[0].ephemeral_storage[0].size == 10240 &&
+      aws_lambda_function.shared_worker_publisher[0].memory_size == 6144
     )
     error_message = "An approved closure must verify the cache before queueing, report on GitHub, and have bounded transfer and publisher resources."
   }

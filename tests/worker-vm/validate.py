@@ -1,7 +1,6 @@
 """Runs inside the disposable NixOS test host as the worker account."""
 
 import hashlib
-import os
 import subprocess
 import sys
 import tempfile
@@ -113,7 +112,9 @@ def main(source: Path, pinned_hash: Path, workspace: Path, bash: str) -> None:
 
     host_health = ProcHostHealth(workspace, HealthThresholds(
         reserve_memory_bytes=512 * 2**20, critical_memory_bytes=256 * 2**20,
-        reserve_disk_bytes=2**30, max_swap_pages_per_second=0, max_sample_age_seconds=60,
+        # The test runner can fall back to software emulation. The image
+        # copy and hash can then take longer than a minute before QEMU starts.
+        reserve_disk_bytes=2**30, max_swap_pages_per_second=0, max_sample_age_seconds=240,
     ), (service_healthy,))
 
     def sample():
@@ -152,7 +153,9 @@ def main(source: Path, pinned_hash: Path, workspace: Path, bash: str) -> None:
                 max_tasks=64, timeout_seconds=420, reserve_disk_bytes=2**30,
             )
             pin = pinned_hash.read_text().strip()
-            use_kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
+            # The outer NixOS test VM may itself be emulated. Access to
+            # /dev/kvm inside it does not prove that nested KVM can boot.
+            use_kvm = False
             result = run_local_vm(source, pin, workspace, profile, sample, lambda: not built,
                                   use_kvm=use_kvm, serial_log=serial)
             assert result == 2, (

@@ -19,10 +19,12 @@ MAX_INPUT_PATHS = 4096
 SHARED_INPUT_BYTES = 512 * 1024**2
 GIT_PROTOCOL = "public-git-v1"
 PUBLIC_REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
+PUBLIC_INSTALLABLE = re.compile(r"github:([^#]+)/([a-f0-9]{40})#([^#]+)")
 PUBLIC_RESULT_LIMIT = 8 * 1024**3
 PUBLIC_RESULT_PART_BYTES = 256 * 1024**2
 PUBLIC_RESULT_SEGMENT_THRESHOLD = 1024**3
 PUBLISHER_RESERVE_BYTES = 1024**3
+PUBLISHER_LAMBDA_WORKSPACE_BYTES = 10 * 1024**3
 PUBLIC_GIT_TTL_LIMIT = 24 * 3600
 
 
@@ -62,15 +64,22 @@ def size_result(store_path: str, store: str, *, reference: bool = False) -> dict
     nar_bytes, largest = sum(nar_sizes), max(nar_sizes)
     # Include framing and headroom. A similar build is only a capacity estimate.
     margin = max(64 * 2**20, (nar_bytes + 3) // 4) if reference else 64 * 2**20
+    # Apply the same growth assumption to the largest object's own size.
+    # A filesystem holding one compressed NAR does not need the total
+    # closure's growth allowance for that single object as well.
+    largest_margin = (largest * margin + nar_bytes - 1) // nar_bytes if reference else 0
     result_disk = ((nar_bytes + margin + 16 + 511) // 512) * 512
+    workspace = publisher_workspace_bytes(result_disk - 16, largest + largest_margin)
     return {
         "source": "comparable_closure" if reference else "measured_nar_metadata",
         "store_path": store_path, "closure_paths": len(paths), "nar_bytes": nar_bytes, "largest_nar_bytes": largest,
         "suggested_result_disk_bytes": result_disk, "result_exchange_host_bytes": 2 * result_disk,
-        "publisher_workspace_bytes": publisher_workspace_bytes(
-            result_disk - 16, largest + (margin if reference else 0),
+        "publisher_workspace_bytes": workspace,
+        "publisher_workspace_limit_bytes": PUBLISHER_LAMBDA_WORKSPACE_BYTES,
+        "publisher_limit_bytes": PUBLIC_RESULT_LIMIT,
+        "fits_current_publisher": (
+            result_disk <= PUBLIC_RESULT_LIMIT and workspace <= PUBLISHER_LAMBDA_WORKSPACE_BYTES
         ),
-        "publisher_limit_bytes": PUBLIC_RESULT_LIMIT, "fits_current_publisher": result_disk <= PUBLIC_RESULT_LIMIT,
     }
 
 
@@ -122,12 +131,17 @@ def evaluate_target(source: str, commit: str, attribute: str, system: str) -> di
             "drv_path": drv, "store_path": output}
 
 
-def prepare_public_git(repository: str, commit: str, attribute: str, system: str, destination: Path) -> dict:
+def evaluate_public_git(repository: str, commit: str, attribute: str, system: str) -> dict:
     if not PUBLIC_REPOSITORY.fullmatch(repository):
         raise ValueError("A public GitHub owner/repository is required")
     plan = evaluate_target(f"github:{repository}/{commit}", commit, attribute, system)
     plan.update(protocol=GIT_PROTOCOL, repository=repository)
     validate_git_plan(plan)
+    return plan
+
+
+def prepare_public_git(repository: str, commit: str, attribute: str, system: str, destination: Path) -> dict:
+    plan = evaluate_public_git(repository, commit, attribute, system)
     with destination.open("x", encoding="utf-8") as file:
         file.write(json.dumps(plan, sort_keys=True) + "\n")
     return plan

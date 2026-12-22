@@ -1771,25 +1771,52 @@ class App:
             build_to_end=build_to_end,
         )
 
-    def job_start_public_git(self, installable: str, plan_file: pathlib.Path, profile: str) -> str:
-        from .worker_bundle import git_plan_bytes
+    def job_start_public_git(
+        self, installable: str, plan_file: pathlib.Path | None, profile: str, *,
+        result_reference: str | None = None,
+    ) -> str:
+        from .worker_bundle import (
+            PUBLIC_INSTALLABLE,
+            evaluate_public_git,
+            git_plan_bytes,
+            size_result,
+        )
 
-        with plan_file.open("rb") as file:
-            raw = file.read(8193)
-        if not 1 <= len(raw) <= 8192:
-            raise NixAwsError("Public Git plan exceeds its size limit")
-        plan = json.loads(raw)
-        raw = git_plan_bytes(plan)
-        plan = json.loads(raw)
-        repository, commit, attribute = (plan[key] for key in ("repository", "commit", "attribute"))
-        if installable != f"github:{repository}/{commit}#{attribute}":
-            raise NixAwsError("Public Git installable does not match the approved plan")
+        match = PUBLIC_INSTALLABLE.fullmatch(installable)
+        if not match:
+            raise NixAwsError("Shared public Git requires github:OWNER/REPOSITORY/COMMIT#ATTRIBUTE")
+        repository, commit, attribute = match.groups()
         self.require_operator_identity()
         config = self.provisioner_config()
-        policy = config.get("github_closure_projects", {}).get(repository.split("/", 1)[-1])
-        if repository.split("/", 1)[0] != config.get("github_owner") or not policy:
+        owner, _, repo = repository.partition("/")
+        policy = config.get("github_closure_projects", {}).get(repo)
+        if owner != config.get("github_owner") or not policy:
             raise NixAwsError("This repository has no configured shared worker policy")
+        if plan_file is None:
+            plan = evaluate_public_git(repository, commit, attribute, "x86_64-linux")
+        else:
+            with plan_file.open("rb") as file:
+                raw = file.read(8193)
+            if not 1 <= len(raw) <= 8192:
+                raise NixAwsError("Public Git plan exceeds its size limit")
+            plan = json.loads(raw)
+            if not isinstance(plan, dict) or (repository, commit, attribute) != tuple(
+                plan.get(key) for key in ("repository", "commit", "attribute")
+            ):
+                raise NixAwsError("Public Git installable does not match the approved plan")
+        raw = git_plan_bytes(plan)
+        plan = json.loads(raw)
         workload = self.job_workload(profile)
+        if result_reference:
+            sizing = size_result(result_reference, config["cache_url"], reference=True)
+            if sizing["source"] == "unknown":
+                raise NixAwsError("Unable to size the reference closure from the project cache")
+            exchange_limit = (policy.get("public_git_resources") or {}).get("result_disk_bytes", 2**31)
+            required = sizing["suggested_result_disk_bytes"]
+            if required > exchange_limit:
+                raise NixAwsError(f"Result exchange estimate {required} bytes exceeds the profile limit {exchange_limit} bytes")
+            if not sizing["fits_current_publisher"]:
+                raise NixAwsError("The estimated closure exceeds the current publisher capacity")
         worker_plan = plan | {"trusted_hosts": sorted(policy["trusted_hosts"]),
                               "expression_sha256": hashlib.sha256(raw).hexdigest()}
         job_id = "op-" + hashlib.sha256(raw + f"{profile}/{workload}".encode()).hexdigest()[:40]
@@ -2263,8 +2290,13 @@ def parser() -> argparse.ArgumentParser:
     job_start.add_argument("--profile", choices=("standard", "large"), default="standard")
     job_start.add_argument("--workload", choices=("throughput", "memory-heavy"), default="throughput")
     job_start.add_argument("--allow-budget-override", action="store_true")
-    job_start.add_argument("--public-git-plan", type=pathlib.Path,
+    shared_job = job_start.add_mutually_exclusive_group()
+    shared_job.add_argument("--shared-public-git", action="store_true",
+                           help="evaluate an exact public Git commit and submit only to shared workers")
+    shared_job.add_argument("--public-git-plan", type=pathlib.Path,
                            help="submit an evaluator-pinned public Git target to the shared worker route only")
+    job_start.add_argument("--result-reference",
+                           help="check the shared result exchange and publisher using a related cached output")
     job_start.add_argument("--spot-disk", type=pathlib.Path,
                            help="approved JSON workspace_gib, result_gib and max_ebs_gib for EC2")
     job_start.add_argument("--build-to-end", action="store_true",
@@ -2522,11 +2554,14 @@ def run(args: argparse.Namespace) -> int:
             app.job_submit(args.installable, args.system, args.profile, args.allow_budget_override)
             return 0
         if args.job_command == "start":
-            if args.public_git_plan is not None:
+            if args.shared_public_git or args.public_git_plan is not None:
                 if args.system != "x86_64-linux" or args.allow_budget_override or args.spot_disk or args.build_to_end:
                     raise NixAwsError("Public Git shared jobs require x86_64 and have no EC2 fallback")
-                app.job_start_public_git(args.installable, args.public_git_plan, args.profile)
+                app.job_start_public_git(args.installable, args.public_git_plan, args.profile,
+                                         result_reference=args.result_reference)
             else:
+                if args.result_reference:
+                    raise NixAwsError("--result-reference requires the shared public Git route")
                 options = {}
                 if args.spot_disk:
                     sizing = json.loads(args.spot_disk.read_text())

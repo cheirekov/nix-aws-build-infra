@@ -12,6 +12,16 @@ variable "shared_worker_publisher_image" {
   }
 }
 
+variable "shared_worker_publisher_memory_mib" {
+  description = "Memory limit for publishing shared-worker closures."
+  type        = number
+  default     = 4096
+  validation {
+    condition     = var.shared_worker_publisher_memory_mib >= 4096 && var.shared_worker_publisher_memory_mib <= 10240 && var.shared_worker_publisher_memory_mib == floor(var.shared_worker_publisher_memory_mib)
+    error_message = "Closure publisher RAM must be a whole number between 4096 and 10240 MiB."
+  }
+}
+
 locals {
   shared_worker_publish = local.shared_worker_staging && var.shared_worker_publisher_image != null
 }
@@ -90,7 +100,7 @@ resource "aws_lambda_function" "shared_worker_publisher" {
   image_uri     = var.shared_worker_publisher_image
   architectures = ["x86_64"]
   role          = aws_iam_role.shared_worker_publisher[0].arn
-  memory_size   = local.github_closure_enabled ? 4096 : 1024
+  memory_size   = local.github_closure_enabled ? var.shared_worker_publisher_memory_mib : 1024
   timeout       = local.github_closure_enabled ? 900 : 120
 
   dynamic "ephemeral_storage" {

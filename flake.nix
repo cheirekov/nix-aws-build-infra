@@ -45,6 +45,28 @@
         deployments = deploymentReferences;
       };
 
+      nixosConfigurations.acceptance = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          ({ pkgs, ... }: {
+            # A build-only public system target for closure and cache acceptance.
+            system.stateVersion = "26.05";
+            networking.hostName = "nix-build-acceptance";
+            boot.loader.grub.enable = false;
+            boot.initrd.availableKernelModules = [ "virtio_blk" "virtio_pci" ];
+            fileSystems."/" = { device = "/dev/vda"; fsType = "ext4"; };
+            environment.systemPackages = with pkgs; [
+              gitMinimal jq openssl python3 sqlite
+              (ripgrep.overrideAttrs (old: {
+                postPatch = (old.postPatch or "") + ''
+                  printf '\n# Source rebuild for the acceptance system\n' >> Cargo.toml
+                '';
+              }))
+            ];
+          })
+        ];
+      };
+
       packages = forAllSystems (system:
         let
           pkgs = packagesFor system;
