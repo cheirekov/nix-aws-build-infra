@@ -362,22 +362,28 @@ extend to twelve hours. Offline jobs keep their own shorter deadline. The
 orchestrator polls longer jobs at a lower rate, while the worker renews its
 lease independently.
 
-The heavy guest image can expand its root disk and mount a persistent compiler
-cache. Run `scripts/run-contained-public-git.sh` as a detached service with
-the exact job key and operator-provided host profile, image, cache and egress
-policies. Before triggering a job, run this check on the worker with the
-expression digest from the evaluator approval:
+The guest image can expand its root disk and mount a persistent compiler
+cache. Prepare a private runtime directory with the guest image, the
+`nix_aws` package, `host.json`, `profile.json`, `cache-policy.json`,
+`scripts/prepare-compiler-cache.sh` and `scripts/run-contained-public-git.sh`
+as `supervisor.sh`. Install `examples/nix-aws-worker.service` with that directory.
+The service claims each approved job by itself, so a new commit or project
+needs no change on the host.
 
-```bash
-sudo bash /path/to/supervisor.sh --check-compiler-cache \
-  /path/to/runtime /path/to/worker-state "$expression_sha256"
-```
+The worker reports itself as ready only while the protected services are
+healthy and the full profile fits beside the reserve. Each guest then receives
+the CPU, memory and disk that its job requested. After a crash the service
+removes the containers of the killed attempt, and the coordinator assigns the
+same job again when its policy allows a second attempt.
 
-The check uses the pinned runtime and the same cache policy and volume checks
-as the guest launcher. When rotating the image, approve its exact digest for
-the existing scope and rerun the check before submission. The supervisor
-rechecks after assignment before it starts the guest.
+Each repository gets one compiler cache volume, which later commits and guest
+images reuse. The optional `compiler_cache` object in `host.json` sets
+`default_volume_bytes` (16 GiB), `max_total_bytes` (128 GiB) and, under
+`projects`, a `scope` and `volume_bytes` for one `owner/repository`. Volumes of
+listed projects are kept. Other volumes are removed by last use when space is
+needed. A package uses the volume only when its own build runs ccache with
+`/compiler-cache`, as in `tests/fixture/recovery.nix`.
 
-The script keeps the guest console and broker log under the job key
-on the worker. Step Functions shows orchestration phases and GitHub Checks
+The worker keeps the guest console and broker log and links the newest
+attempt as `logs/JOB.latest`. Step Functions shows orchestration phases and GitHub Checks
 reports the terminal result.
