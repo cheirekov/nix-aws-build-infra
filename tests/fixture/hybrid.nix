@@ -36,7 +36,7 @@ in
   publicGitClosure = pkgs.runCommand "nix-aws-hybrid-large-result" {
     nativeBuildInputs = [ pkgs.openssl ];
     # Change this value when a live test needs a result that no cache holds yet.
-    acceptanceRevision = "persistent-agent-1";
+    acceptanceRevision = "persistent-agent-2";
   } ''
     mkdir "$out"
     head -c 142606336 /dev/zero | openssl enc -aes-256-ctr -nosalt \
