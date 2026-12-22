@@ -1569,3 +1569,14 @@ def test_generic_worker_exit_during_spot_reclaim_stays_retryable(orch, instance,
     assert job["error"]["kind"] == expected
     if expected == "infra":
         assert job["error"] == marker["error"]
+
+
+def test_first_resize_accepts_a_volume_without_modification_history(orch, resize_case):
+    mod, clients, _ddb, _table = orch
+    job, instance, _volume, _item = resize_case
+    # EC2 raises instead of returning an empty list for an unmodified volume.
+    clients["ec2"].describe_volumes_modifications.side_effect = FakeClientError(
+        {"Error": {"Code": "InvalidVolumeModification.NotFound"}})
+    mod._grow_spot_disk(job, instance, 10_000)
+    assert job["disk_growth"]["state"] == "requested"
+    clients["ec2"].modify_volume.assert_called_once_with(VolumeId="vol-ab1", Size=220)

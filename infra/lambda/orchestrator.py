@@ -1161,8 +1161,13 @@ def _grow_spot_disk(job, instance, now):
             job["attempt_fs_grown"] = True
             report("applied", volume_gib=current)
             return
-        modifications = ec2.describe_volumes_modifications(VolumeIds=[volume_id])["VolumesModifications"]
-        change = next((entry for entry in modifications if entry["VolumeId"] == volume_id), {})
+        # EC2 reports a volume that was never modified as an error.
+        response = _ignore_not_found(
+            lambda: ec2.describe_volumes_modifications(VolumeIds=[volume_id]),
+            "InvalidVolumeModification.NotFound",
+        ) or {}
+        change = next((entry for entry in response.get("VolumesModifications", [])
+                       if entry["VolumeId"] == volume_id), {})
         modification = change.get("ModificationState")
         if intent:
             details = {"target_gib": intent["target_gib"], "volume_gib": current,
