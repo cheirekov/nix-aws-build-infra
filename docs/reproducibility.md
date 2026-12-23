@@ -17,11 +17,14 @@ does not claim byte-identical AMIs.
 
 ## Intentionally refreshed inputs
 
-Packer selects the latest official Canonical Ubuntu 24.04 AMI for each
-architecture. Provisioning installs current OS security updates and current AWS
-SSM/CloudWatch components. Therefore two builds on different days may have
-different package and base-image contents even when application versions are
-unchanged.
+Packer selects the newest official NixOS AMI of the configured release for each
+architecture. It then installs the system that the locked Nixpkgs defines, so
+packages change only when `flake.lock` changes. Two builds on different days may
+still start from different base images. Security updates arrive by updating the
+lock and rebuilding the images.
+
+The optional Ubuntu x86_64 image starts from the newest Ubuntu 24.04 AMI and
+installs current OS security updates and AWS components.
 
 This is an operational-image policy: rebuild monthly and after relevant
 security advisories, validate the fixture, keep the latest two images, and

@@ -151,6 +151,9 @@ Choose one method. Both are **AWS mutations** and incur temporary EC2/EBS cost:
 - manually run the protected `build runner AMI` workflow; or
 - run `./scripts/deploy.sh build-amis` with the infrastructure-admin profile.
 
+Both images are NixOS. The script builds them from the current commit, so that
+commit must be pushed to the public repository named in the deployment variables.
+
 The resulting AMI IDs are published under:
 
 ```text
@@ -161,13 +164,31 @@ The resulting AMI IDs are published under:
 The watchdog retains the latest two tagged AMIs/snapshots for each
 architecture.
 
+### Optional Ubuntu image with a GitHub Actions runner
+
+Only the `nix-build.yml` workflow needs it, and only x86_64 is supported. The
+x86_64 parameter holds one image, so this replaces the NixOS default until you
+select the NixOS AMI again.
+
+```console
+cd packer
+packer build -only='x86_64-linux.*' -var aws_region=REGION -var project_name=PROJECT_NAME .
+```
+
+Write the resulting AMI ID to `/PROJECT_NAME/ami/x86_64-linux`. The
+`cache fixture smoke test` workflow checks this path.
+
 ## 9. Prove cache and cleanup behavior
 
-Run `cache fixture smoke test` manually with `standard-x86_64`, then repeat it.
-The second fresh runner should substitute from CloudFront. Repeat with
-`standard-aarch64` and verify the fixture ELF architecture. In AWS, confirm the
-runner instance, Fleet, launch template, EBS volume, temporary SSM parameter
-and DynamoDB lease are gone after each job.
+Submit the small image check, then submit it again:
+
+```console
+nix-aws job start --system x86_64-linux github:OWNER/REPOSITORY/COMMIT#worker-image-probe
+```
+
+The second submission should report a cached result without starting a machine.
+In AWS, confirm that the instance, its volume, the temporary SSM parameter and
+the DynamoDB lease are gone after the first one.
 
 Only after the fixture passes should a trusted project add the pinned caller
 shown in the main README. Keep full builds manual until their cache-hit repeat

@@ -67,7 +67,14 @@ manifests, or Terraform state. They are ignored by this repository.
 
 ## GitHub Actions
 
-Create and install the least-privilege GitHub App as described in
+The default NixOS images run jobs of the build service. Call `nix-job.yml` as
+described in [GitHub CI](docs/github-ci.md).
+
+The older `nix-build.yml` workflow starts a GitHub Actions runner on the builder.
+It works only with the optional Ubuntu x86_64 image, described in
+[the quickstart](docs/quickstart.md#optional-ubuntu-image-with-a-github-actions-runner).
+To use it,
+create and install the least-privilege GitHub App as described in
 [GitHub App setup](docs/github-app.md). A trusted caller pins this repository to
 an audited commit, not a movable branch:
 
@@ -160,9 +167,9 @@ administrator must assign the operator permission set.
 
 The Nix input, provider locks, tool versions, Nix installer version, GitHub
 runner version and runner archive hashes are pinned or lockable. AMIs are
-operationally reproducible, not byte-for-byte reproducible: they deliberately
-start from the current official Ubuntu 24.04 image and receive current security
-packages and AWS agents. See [Reproducibility](docs/reproducibility.md).
+operationally reproducible, not byte-for-byte reproducible: they start from the
+newest official NixOS image of the selected release and build the system from the
+locked Nixpkgs. See [Reproducibility](docs/reproducibility.md).
 
 Run all non-mutating checks with:
 

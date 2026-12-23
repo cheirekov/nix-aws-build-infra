@@ -18,7 +18,7 @@ Usage: deploy.sh plan | apply | build-amis
 
   plan        Create an inspectable OpenTofu plan; makes no infrastructure changes.
   apply       Apply exactly the saved plan and upload signing keys.
-  build-amis  Build and publish both x86_64 and aarch64 AMIs; incurs EC2 cost.
+  build-amis  Build and publish the NixOS x86_64 and aarch64 AMIs; incurs EC2 cost.
 
 Set NIX_AWS_INFRA_PROFILE to an approved Identity Center infrastructure-admin
 profile. Run init-deployment.sh and bootstrap-state.sh first.
@@ -138,9 +138,9 @@ command -v packer >/dev/null || {
 
 pushd "${repo_root}/packer" >/dev/null
 packer init .
-# The ARM image is built on the official NixOS image from this exact commit.
+# Both images are built on the official NixOS images from this exact commit.
 packer build \
-  -only='x86_64-linux.*,nixos.amazon-ebs.aarch64-linux' \
+  -only='nixos.*' \
   -var "flake=github:$(jq -er '.github_owner + "/" + .infra_repository_name' "${tfvars_file}")/$(git -C "${repo_root}" rev-parse HEAD)" \
   -var "aws_region=${aws_region}" \
   -var "project_name=${project_name}" \
@@ -148,8 +148,8 @@ packer build \
 popd >/dev/null
 
 for nix_system in x86_64-linux aarch64-linux; do
-  artifact_id="$(jq -er --arg arch "${nix_system%%-*}" \
-    '[.builds[] | select(.name | contains($arch)) | .artifact_id] | last' \
+  artifact_id="$(jq -er --arg system "${nix_system}" \
+    '[.builds[] | select(.custom_data.system == $system) | .artifact_id] | last // empty' \
     "${repo_root}/packer/manifest.json")"
   ami_id="${artifact_id##*:}"
   if [[ ! "${ami_id}" =~ ^ami-[[:xdigit:]]+$ ]]; then

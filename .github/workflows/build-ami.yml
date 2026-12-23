@@ -20,7 +20,7 @@ jobs:
       matrix:
         include:
           - system: x86_64-linux
-            packer_source: x86_64-linux.amazon-ebs.runner_x86_64
+            packer_source: nixos.amazon-ebs.x86_64-linux
           - system: aarch64-linux
             packer_source: nixos.amazon-ebs.aarch64-linux
     runs-on: ubuntu-latest
