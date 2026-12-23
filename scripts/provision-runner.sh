@@ -159,6 +159,7 @@ unset run_config registration_token
 user_data="$(printf '%s\n' \
   '#!/usr/bin/env bash' \
   'set -euo pipefail' \
+  "systemd-run --unit=nix-aws-build-deadline --timer-property=AccuracySec=1s --on-calendar=@${lock_expires_at} /usr/sbin/shutdown -h now" \
   "printf '%s\\n' '${aws_region}' > /etc/nix-aws-runner/aws-region" \
   "printf '%s\\n' '${parameter_name}' > /etc/nix-aws-runner/run-parameter" \
   'systemctl start nix-aws-runner.service' | base64 -w0)"

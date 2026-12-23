@@ -164,6 +164,14 @@ def ignore_termination_signals() -> Iterable[None]:
             signal.signal(signum, handler)
 
 
+def deadline_timer(expires_at: int) -> str:
+    """Power the instance off at the deadline, even when the runner never starts or hangs."""
+    return (
+        "systemd-run --unit=nix-aws-build-deadline --timer-property=AccuracySec=1s "
+        f"--on-calendar=@{int(expires_at)} /usr/sbin/shutdown -h now"
+    )
+
+
 class App:
     def __init__(self, args: argparse.Namespace):
         self.args = args
@@ -1167,6 +1175,7 @@ class App:
                 [
                     "#!/usr/bin/env bash",
                     "set -euo pipefail",
+                    deadline_timer(expires_at),
                     f"printf '%s\\n' {shlex.quote(self.region)} > /etc/nix-aws-runner/aws-region",
                     f"printf '%s\\n' {shlex.quote(parameter_name)} > /etc/nix-aws-runner/run-parameter",
                     "systemctl start nix-aws-runner.service",
@@ -1961,6 +1970,7 @@ class App:
             [
                 "#!/usr/bin/env bash",
                 "set -euo pipefail",
+                deadline_timer(expires_at),
                 f"printf '%s\\n' {shlex.quote(self.region)} > /etc/nix-aws-runner/aws-region",
                 f"printf '%s\\n' {shlex.quote(parameter_name)} > /etc/nix-aws-runner/run-parameter",
                 "systemctl start nix-aws-runner.service",
