@@ -114,6 +114,7 @@
           inherit nix-aws;
           default = nix-aws;
           worker-kernel-acceptance = pkgs.callPackage ./tests/fixture/kernel.nix { };
+          worker-image-probe = pkgs.callPackage ./tests/fixture/image-probe.nix { };
         } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
           worker-vm-image = workerImage pkgs [ ];
           worker-public-git-image = workerImageWithSpace pkgs [ ./tests/worker-vm/public-git.nix ] "3000M";
