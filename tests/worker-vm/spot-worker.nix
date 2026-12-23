@@ -1,5 +1,15 @@
 # Boot the EC2 worker module and exercise the parts that differ from Ubuntu.
 { pkgs }:
+let
+  hookFixture = pkgs.writeText "hook-fixture.nix" ''
+    derivation {
+      name = "hook-fixture";
+      system = builtins.currentSystem;
+      builder = "/bin/sh";
+      args = [ "-c" "echo ok > $out" ];
+    }
+  '';
+in
 pkgs.testers.runNixOSTest {
   name = "nix-aws-spot-worker";
   nodes.worker = { lib, ... }: {
@@ -27,6 +37,20 @@ pkgs.testers.runNixOSTest {
     worker.succeed("systemctl restart nix-daemon.service")
     assert worker.succeed("nix config show max-jobs").strip() == "3"
     assert worker.succeed("nix config show cores").strip() == "5"
+
+    # A remote-builder session builds through the daemon, which runs the hook with its own path.
+    worker.succeed(
+        "printf 'substituters =\npost-build-hook = /opt/nix-aws-build-infra/bin/post-build-hook.sh\n'"
+        " >> /etc/nix-aws-runner/nix.conf",
+        "printf 'NIX_CACHE_STORE_URL=file:///var/tmp/cache\nNIX_AWS_BUILT_PATHS_FILE=/run/built-paths\n'"
+        " > /etc/nix-aws-runner/cache.env",
+        "systemctl restart nix-daemon.service",
+    )
+    built = worker.succeed(
+        "su nixremote -s /bin/sh -c 'nix build --no-link --print-out-paths -f ${hookFixture}'"
+    ).strip()
+    worker.succeed(f"grep -Fx {built} /run/built-paths")
+    worker.succeed(f"nix path-info --store file:///var/tmp/cache {built}")
 
     # The runtime override of the launch template reaches a unit from the store.
     worker.succeed("mkdir -p /run/systemd/system/nix-aws-runner.service.d")

@@ -93,6 +93,26 @@ provisioner_config="$(aws ssm get-parameter \
   --name "/${project_name}/config/provisioner" \
   --query Parameter.Value \
   --output text)"
+ami_id="$(aws ssm get-parameter \
+  --region "${aws_region}" \
+  --name "/${project_name}/ami/${nix_system}" \
+  --query Parameter.Value \
+  --output text)"
+if [[ ! "${ami_id}" =~ ^ami-[[:xdigit:]]+$ ]]; then
+  printf 'Builder AMI is not ready: %s\n' "${ami_id}" >&2
+  exit 1
+fi
+image="$(aws ec2 describe-images \
+  --region "${aws_region}" \
+  --image-ids "${ami_id}" \
+  --output json)"
+root_device="$(jq -er '.Images[0].RootDeviceName' <<<"${image}")"
+# NixOS images run approved build jobs and remote-builder sessions only.
+if jq -e '.Images[0].Tags // [] | any(.Key == "OperatingSystem" and (.Value | startswith("NixOS")))' <<<"${image}" >/dev/null; then
+  printf 'The %s image has no GitHub Actions runner. Submit this build through the build service.\n' "${nix_system}" >&2
+  exit 1
+fi
+
 lock_table="$(jq -er .build_lock_table <<<"${provisioner_config}")"
 lock_owner="gha-${run_key}"
 lock_expires_at="$(($(date +%s) + 43200))"
@@ -106,21 +126,6 @@ lease_id="$(python3 -m nix_aws.lease \
   --expires-at "${lock_expires_at}")"
 printf 'lock_table=%s\nlock_owner=%s\nlease_id=%s\n' \
   "${lock_table}" "${lock_owner}" "${lease_id}" >>"${github_output}"
-
-ami_id="$(aws ssm get-parameter \
-  --region "${aws_region}" \
-  --name "/${project_name}/ami/${nix_system}" \
-  --query Parameter.Value \
-  --output text)"
-if [[ ! "${ami_id}" =~ ^ami-[[:xdigit:]]+$ ]]; then
-  printf 'Builder AMI is not ready: %s\n' "${ami_id}" >&2
-  exit 1
-fi
-root_device="$(aws ec2 describe-images \
-  --region "${aws_region}" \
-  --image-ids "${ami_id}" \
-  --query 'Images[0].RootDeviceName' \
-  --output text)"
 
 instance_profile="$(jq -er .instance_profile_name <<<"${provisioner_config}")"
 kms_key_id="$(jq -er .kms_key_id <<<"${provisioner_config}")"

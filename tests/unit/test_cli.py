@@ -1564,6 +1564,29 @@ def test_job_submit_stops_when_the_cache_cannot_be_verified(tmp_path, monkeypatc
     assert not launched
 
 
+def test_job_submit_checks_the_image_before_taking_the_lease(tmp_path, monkeypatch):
+    app = _job_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        app, "resolve_target", lambda _i: ("jhash", "/nix/store/jhash-x.drv", "/nix/store/out-x")
+    )
+    monkeypatch.setattr(app, "require_operator_identity", dict)
+    monkeypatch.setattr(app, "provisioner_config", lambda: {
+        "cache_url": "https://cache.example.test", "build_lock_table": "t",
+    })
+    monkeypatch.setattr(app, "verified_cache_closure", lambda *_args: False)
+    monkeypatch.setattr(app, "job_existing", lambda _job: None)
+    monkeypatch.setattr(app, "budget_preflight", lambda *_args: 0.5)
+    monkeypatch.setattr(app, "ssm_value", lambda _name: "ami-123")
+    monkeypatch.setattr(app, "lock_acquire", lambda *_args: pytest.fail("the lease was taken"))
+
+    def denied(*_args):
+        raise NixAwsError("DescribeImages denied")
+
+    monkeypatch.setattr(app, "aws_json", denied)
+    with pytest.raises(NixAwsError, match="DescribeImages denied"):
+        app._job_submit(".#x", "x86_64-linux", "standard", False, orchestrated=False)
+
+
 @pytest.mark.skipif(shutil.which("nix") is None, reason="Nix CLI required for a local cache")
 def test_cache_check_separates_a_miss_from_an_unverified_result(tmp_path, monkeypatch):
     app = _job_app(tmp_path, monkeypatch)

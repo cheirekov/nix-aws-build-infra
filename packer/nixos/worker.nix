@@ -62,6 +62,9 @@ in
     };
   };
 
+  # The daemon runs the post-build hook, which locks its list of built paths.
+  systemd.services.nix-daemon.path = [ pkgs.util-linux ];
+
   # Only a remote-builder session starts SSH. Host keys appear on that first start.
   services.openssh = {
     enable = true;

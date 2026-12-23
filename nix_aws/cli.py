@@ -1935,6 +1935,11 @@ class App:
         profile = PROFILES[(system, profile_name)]
         self.budget_preflight(lock_table, system, profile_name, allow_budget_override)
         expires_at = int(time.time()) + profile.ttl_hours * 3600
+        # A missing image must fail before this job holds the lease.
+        ami_id = self.ssm_value(f"/{self.project}/ami/{system}")
+        if not re.fullmatch(r"ami-[0-9a-f]+", ami_id):
+            raise NixAwsError(f"AMI for {system} is not ready: {ami_id!r}")
+        root_device = self.root_device(ami_id)
         lease_id = self.lock_acquire(lock_table, job_id, expires_at + 900)
         source_kind, source_ref, job_installable = self.stage_job_source(installable, config, job_id)
         parameter_name = f"/{self.project}/jobs/{job_id}/config"
@@ -1952,9 +1957,6 @@ class App:
             "--key-id", str(config["kms_key_id"]),
             "--value", json.dumps(run_config, separators=(",", ":")),
         )
-        ami_id = self.ssm_value(f"/{self.project}/ami/{system}")
-        if not re.fullmatch(r"ami-[0-9a-f]+", ami_id):
-            raise NixAwsError(f"AMI for {system} is not ready: {ami_id!r}")
         user_data = "\n".join(
             [
                 "#!/usr/bin/env bash",
@@ -1972,7 +1974,7 @@ class App:
             "MetadataOptions": {"HttpTokens": "required", "HttpEndpoint": "enabled", "HttpPutResponseHopLimit": 1},
             "InstanceInitiatedShutdownBehavior": "terminate",
             "BlockDeviceMappings": [
-                {"DeviceName": self.root_device(ami_id), "Ebs": {"DeleteOnTermination": True, "Encrypted": True, "VolumeType": "gp3", "VolumeSize": profile.volume_gb, "Iops": profile.iops, "Throughput": profile.throughput}}
+                {"DeviceName": root_device, "Ebs": {"DeleteOnTermination": True, "Encrypted": True, "VolumeType": "gp3", "VolumeSize": profile.volume_gb, "Iops": profile.iops, "Throughput": profile.throughput}}
             ],
             "TagSpecifications": [
                 {"ResourceType": rt, "Tags": [
