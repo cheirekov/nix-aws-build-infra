@@ -444,7 +444,9 @@ def probe(spec: dict, options: list[str], planned: Callable[[str], list[str]]) -
                              stdin=subprocess.DEVNULL)
         others = planned(dry.stdout + dry.stderr)
         if dry.returncode or len(others) > 1:
-            names = ", ".join(sorted({package_name(drv) for drv in others})) or dry.stderr.strip()[-500:]
+            # The probe copy keeps the name of the package, so leave that name out.
+            missing = {package_name(drv) for drv in others} - {package_name(spec["name"])}
+            names = ", ".join(sorted(missing)) or dry.stderr.strip()[-500:]
             print(f"[nix-aws] not checked, it would first build: {names}", file=sys.stderr)
             return 1
         # nix-build prints the output path. Keep stdout for the report.

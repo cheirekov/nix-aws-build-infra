@@ -1774,6 +1774,12 @@ def test_check_uses_the_analysis_caches_and_stops_after_a_failed_step(check_host
     assert builds[1][-3:] == ["--option", "timeout", "900"]
 
 
+def test_check_with_nothing_to_do_succeeds_on_any_system(check_host) -> None:
+    commands, _host = check_host
+    assert cli.check_before_paying([], [], "aarch64-linux", CACHES) == 0
+    assert commands == []
+
+
 @pytest.mark.parametrize(("change", "system", "message"), [
     ({"plan": f"these 2 derivations will be built:\n  {STEP}\n  {LARGE}\n"}, "x86_64-linux", "also build"),
     ({"sandbox": "relaxed"}, "x86_64-linux", "sandbox = true"),

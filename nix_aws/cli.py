@@ -2525,6 +2525,8 @@ def check_before_paying(steps: list[str], probes: list[str], system: str, caches
     """Build the earlier steps here, then run the first phases of each large derivation."""
     from .advisor import describe, package_name, probe, probe_spec
 
+    if not steps and not probes:
+        return 0
     settings = json.loads(subprocess.run(
         ["nix", "--extra-experimental-features", "nix-command", "config", "show", "--json"],
         check=True, capture_output=True, text=True, timeout=30,
