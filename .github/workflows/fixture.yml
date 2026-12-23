@@ -1,4 +1,4 @@
-name: cache fixture smoke test
+name: cache fixture smoke test (Ubuntu x86_64 image)
 
 on:
   workflow_dispatch:
@@ -11,8 +11,6 @@ on:
         options:
           - standard-x86_64
           - large-x86_64
-          - standard-aarch64
-          - large-aarch64
 
 permissions:
   contents: read
@@ -23,7 +21,7 @@ jobs:
     uses: ./.github/workflows/nix-build.yml
     with:
       aws_region: ${{ vars.NIX_AWS_REGION || 'eu-central-1' }}
-      flake_attribute: ${{ contains(inputs.runner_profile, 'aarch64') && 'checks.aarch64-linux.fixture' || 'checks.x86_64-linux.fixture' }}
+      flake_attribute: checks.x86_64-linux.fixture
       github_environment: ${{ vars.NIX_AWS_GITHUB_ENVIRONMENT || 'aws-build' }}
       project_name: ${{ vars.NIX_AWS_PROJECT || 'nix-aws-build-infra' }}
       runner_profile: ${{ inputs.runner_profile }}

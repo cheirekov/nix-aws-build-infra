@@ -52,6 +52,8 @@ locals {
   build_timestamp = formatdate("YYYYMMDD-hhmmss", timestamp())
 }
 
+# Optional image with a GitHub Actions runner, needed only by nix-build.yml.
+# The default images are the NixOS ones below.
 source "amazon-ebs" "runner_x86_64" {
   region        = var.aws_region
   instance_type = "t3.large"
@@ -203,5 +205,7 @@ build {
   post-processor "manifest" {
     output     = "manifest.json"
     strip_path = true
+    # The manifest names every dynamic source "nixos".
+    custom_data = { system = source.name }
   }
 }
