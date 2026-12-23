@@ -58,6 +58,11 @@ resource "aws_iam_role_policy" "watchdog" {
       },
       {
         Effect   = "Allow"
+        Action   = ["ssm:GetParametersByPath"]
+        Resource = ["arn:${data.aws_partition.current.partition}:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/${var.project_name}/ami", "arn:${data.aws_partition.current.partition}:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/${var.project_name}/ami/*"]
+      },
+      {
+        Effect   = "Allow"
         Action   = ["dynamodb:DeleteItem", "dynamodb:GetItem"]
         Resource = aws_dynamodb_table.build_lock.arn
       },

@@ -1382,6 +1382,25 @@ def test_watchdog_uses_deadline_only_for_orchestrated_resources(orch, monkeypatc
     assert watchdog.resource_expired(resource, "LaunchTime", now)
 
 
+def test_watchdog_keeps_the_image_that_builds_use(orch, monkeypatch):
+    monkeypatch.setenv("LOCK_TABLE", "locks")
+    spec = importlib.util.spec_from_file_location("watchdog", ORCHESTRATOR_PATH.with_name("watchdog.py"))
+    watchdog = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(watchdog)
+    ec2, ssm, dynamodb = mock.Mock(), mock.Mock(), mock.Mock()
+    monkeypatch.setattr(watchdog.boto3, "client", lambda name: {"ec2": ec2, "ssm": ssm, "dynamodb": dynamodb}[name])
+    dynamodb.get_item.return_value = {}
+    ec2.describe_fleets.return_value = {}
+    ec2.get_paginator.return_value.paginate.return_value = []
+    ec2.describe_images.return_value = {"Images": [
+        {"ImageId": f"ami-{day}", "Architecture": "x86_64", "CreationDate": f"2026-12-0{day}"} for day in range(1, 5)
+    ]}
+    ssm.get_paginator.side_effect = lambda name: mock.Mock(paginate=mock.Mock(return_value=[
+        {"Parameters": [{"Value": "ami-1"}] if name == "get_parameters_by_path" else []}
+    ]))
+    assert watchdog.handler({}, None)["amis"] == ["ami-2"]
+
+
 @pytest.mark.parametrize(("system", "expected_types"), [
     ("x86_64-linux", {"r8a.4xlarge", "m7i.8xlarge", "r7i.4xlarge", "m8i.8xlarge"}),
     ("aarch64-linux", {"r8g.4xlarge", "m8g.8xlarge", "m7g.8xlarge"}),

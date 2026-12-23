@@ -59,6 +59,15 @@ def lease_has_active_resources(ec2, item):
     return False
 
 
+def selected_images(ssm):
+    """Return the images new builds launch from, however old they are."""
+    return {
+        parameter["Value"]
+        for page in ssm.get_paginator("get_parameters_by_path").paginate(Path=f"/{PROJECT}/ami")
+        for parameter in page["Parameters"]
+    }
+
+
 def delete_expired_inactive_lease(dynamodb, ec2, now):
     response = dynamodb.get_item(
         TableName=LOCK_TABLE,
@@ -182,12 +191,15 @@ def handler(_event, _context):
             {"Name": "tag:Purpose", "Values": ["github-actions-runner"]},
         ],
     ).get("Images", [])
+    selected = selected_images(ssm)
     by_architecture = {}
     for image in images:
         by_architecture.setdefault(image["Architecture"], []).append(image)
     for architecture_images in by_architecture.values():
         architecture_images.sort(key=lambda image: image["CreationDate"], reverse=True)
         for image in architecture_images[KEEP_AMIS:]:
+            if image["ImageId"] in selected:
+                continue
             snapshots = [
                 mapping.get("Ebs", {}).get("SnapshotId")
                 for mapping in image.get("BlockDeviceMappings", [])
