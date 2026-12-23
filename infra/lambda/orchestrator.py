@@ -67,31 +67,31 @@ class SpotCapacityUnavailable(RuntimeError):
 # Instance pools and TTL per (system, profile), mirroring the CLI profiles.
 PROFILES = {
     ("x86_64-linux", "standard"): {
-        "types": ["c7i.4xlarge", "m7i.4xlarge", "c6i.4xlarge", "m6i.4xlarge"],
+        "types": ["c7i.4xlarge", "c6a.4xlarge", "c8a.4xlarge", "m7i.4xlarge"],
         "volume_gb": 150, "iops": 3000, "throughput": 125, "ttl_hours": 4,
-        "max_jobs": 2, "cores": 4, "spot_hourly_cap": 0.35,
+        "max_jobs": 2, "cores": 16, "spot_hourly_cap": 0.45,
     },
     ("x86_64-linux", "large"): {
-        "types": ["c7i.8xlarge", "m7i.8xlarge", "c6i.8xlarge", "m6i.8xlarge"],
+        "types": ["c8i.8xlarge", "c6a.8xlarge", "c7i.8xlarge", "m7i.8xlarge"],
         "volume_gb": 350, "iops": 6000, "throughput": 250, "ttl_hours": 10,
-        "max_jobs": 4, "cores": 4, "spot_hourly_cap": 0.70,
+        "max_jobs": 2, "cores": 32, "spot_hourly_cap": 0.70,
     },
     ("aarch64-linux", "standard"): {
-        "types": ["c7g.4xlarge", "m7g.4xlarge", "c6g.4xlarge", "m6g.4xlarge"],
+        "types": ["c8g.4xlarge", "c7g.4xlarge", "m8g.4xlarge", "m7g.4xlarge"],
         "volume_gb": 150, "iops": 3000, "throughput": 125, "ttl_hours": 4,
-        "max_jobs": 2, "cores": 4, "spot_hourly_cap": 0.35,
+        "max_jobs": 2, "cores": 16, "spot_hourly_cap": 0.45,
     },
     ("aarch64-linux", "large"): {
-        "types": ["c7g.8xlarge", "m7g.8xlarge", "c6g.8xlarge", "m6g.8xlarge"],
+        "types": ["c8g.8xlarge", "c7g.8xlarge", "m8g.8xlarge", "m7g.8xlarge"],
         "volume_gb": 350, "iops": 6000, "throughput": 250, "ttl_hours": 10,
-        "max_jobs": 4, "cores": 4, "spot_hourly_cap": 0.70,
+        "max_jobs": 2, "cores": 32, "spot_hourly_cap": 0.70,
     },
 }
 
 # Keep these workload-specific pools in sync with the CLI's Spot estimates.
 MEMORY_HEAVY_INSTANCE_TYPES = {
-    "x86_64-linux": ("m7i.8xlarge", "m6i.8xlarge", "r6i.4xlarge", "r7i.4xlarge"),
-    "aarch64-linux": ("m7g.8xlarge", "m6g.8xlarge"),
+    "x86_64-linux": ("r8a.4xlarge", "m7i.8xlarge", "r7i.4xlarge", "m8i.8xlarge"),
+    "aarch64-linux": ("r8g.4xlarge", "m8g.8xlarge", "m7g.8xlarge"),
 }
 
 ec2 = boto3.client("ec2", region_name=REGION)
@@ -570,7 +570,7 @@ def reserve(job):
     return job
 
 
-def _launch_data(job, profile, ami_id, parameter_name, deadline):
+def _launch_data(job, profile, image, parameter_name, deadline):
     job_id = job["job_id"]
     user_data = "\n".join([
         "#!/usr/bin/env bash",
@@ -578,17 +578,17 @@ def _launch_data(job, profile, ami_id, parameter_name, deadline):
         f"if (( $(date +%s) >= {deadline} )); then shutdown -h now; exit 0; fi",
         f"echo {shlex.quote(REGION)} > /etc/nix-aws-runner/aws-region",
         f"echo {shlex.quote(parameter_name)} > /etc/nix-aws-runner/run-parameter",
-        "mkdir -p /etc/systemd/system/nix-aws-runner.service.d",
+        "mkdir -p /run/systemd/system/nix-aws-runner.service.d",
         (
             r"printf '[Service]\nRestart=no\nOOMPolicy=continue\n' > "
-            "/etc/systemd/system/nix-aws-runner.service.d/build-job.conf"
+            "/run/systemd/system/nix-aws-runner.service.d/build-job.conf"
         ),
         "systemctl daemon-reload",
         (
             "systemd-run --unit=nix-aws-build-deadline --timer-property=AccuracySec=1s "
             f"--on-calendar=@{deadline} /usr/sbin/shutdown -h now"
         ),
-        "systemctl enable --now nix-aws-runner.service",
+        "systemctl start nix-aws-runner.service",
     ])
     tags = [
         {"Key": "Name", "Value": f"nix-aws-job-{job_id[:12]}"},
@@ -599,7 +599,7 @@ def _launch_data(job, profile, ami_id, parameter_name, deadline):
         {"Key": "ExpiresAt", "Value": str(deadline)},
     ]
     return {
-        "ImageId": ami_id,
+        "ImageId": image["ImageId"],
         "IamInstanceProfile": {"Name": INSTANCE_PROFILE},
         "SecurityGroupIds": [SECURITY_GROUP_ID],
         "UserData": base64.b64encode(user_data.encode()).decode(),
@@ -608,7 +608,8 @@ def _launch_data(job, profile, ami_id, parameter_name, deadline):
         },
         "InstanceInitiatedShutdownBehavior": "terminate",
         "BlockDeviceMappings": [{
-            "DeviceName": "/dev/sda1",
+            # Ubuntu and NixOS images name the root device differently.
+            "DeviceName": image["RootDeviceName"],
             "Ebs": {
                 "DeleteOnTermination": True, "Encrypted": True, "VolumeType": "gp3",
                 "VolumeSize": profile["volume_gb"], "Iops": profile["iops"],
@@ -804,13 +805,14 @@ def prepare_attempt(job):
 
 
 def _parallelism(job, profile):
+    # One heavy derivation may use every vCPU. An OOM retry halves this.
     reduced = job["attempts"] > 1 and job.get("attempt_failure", {}).get("kind") not in {
         "spot_interruption", "disk_space",
     }
     if job.get("workload") == "memory-heavy":
         if job["profile"] != "large":
             raise ValueError("memory-heavy requires the large profile")
-        return (1, 4) if reduced else (1, 8)
+        return (1, 8) if reduced else (1, 16)
     if not reduced:
         return profile["max_jobs"], profile["cores"]
     return max(1, profile["max_jobs"] // 2), max(1, profile["cores"] // 2)
@@ -890,7 +892,8 @@ def provision(job):
         Name=parameter_name, Type="SecureString", KeyId=KMS_KEY_ID,
         Value=json.dumps(run_config), Overwrite=True,
     )
-    launch_data = _launch_data(job, profile | {"volume_gb": volume}, ami_id, parameter_name, deadline)
+    launch_data = _launch_data(
+        job, profile | {"volume_gb": volume}, compatible["Images"][0], parameter_name, deadline)
     template = ec2.create_launch_template(
         ClientToken=token,
         LaunchTemplateName=f"{PROJECT}-job-{token}",

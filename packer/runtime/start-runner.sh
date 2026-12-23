@@ -126,6 +126,11 @@ if [[ "${run_mode}" == "build-job" ]]; then
   fi
 fi
 nix_bin_dir=/nix/var/nix/profiles/default/bin
+# NixOS keeps /etc/nix/nix.conf in the store and includes a file for each job.
+nix_conf=/etc/nix/nix.conf
+if [[ -L "${nix_conf}" ]]; then
+  nix_conf=/etc/nix-aws-runner/nix.conf
+fi
 
 if [[ ! -x "${nix_bin_dir}/nix" ]]; then
   log "Nix executable is missing from ${nix_bin_dir}"
@@ -195,11 +200,11 @@ if [[ "${run_mode}" == "build-job" ]]; then
     managed_cache_policy=true
     substituters="$(jq -er '.cache_policy.substituters | select(length > 0 and all(.[]; test("^https://[^[:space:]#]+$"))) | join(" ")' <<<"${run_config}")"
     public_keys="$(jq -er '.cache_policy.trusted_public_keys | select(length > 0 and all(.[]; test("^[A-Za-z0-9._-]+:[A-Za-z0-9+/=]+$"))) | join(" ")' <<<"${run_config}")"
-    printf 'accept-flake-config = false\nrequire-sigs = true\n' >>/etc/nix/nix.conf
+    printf 'accept-flake-config = false\nrequire-sigs = true\n' >>"${nix_conf}"
   fi
-  printf 'max-jobs = %s\ncores = %s\n' "${max_jobs}" "${cores}" >>/etc/nix/nix.conf
+  printf 'max-jobs = %s\ncores = %s\n' "${max_jobs}" "${cores}" >>"${nix_conf}"
   # Advertise the feature explicitly for local scheduling of browser builds.
-  printf 'extra-system-features = big-parallel\n' >>/etc/nix/nix.conf
+  printf 'extra-system-features = big-parallel\n' >>"${nix_conf}"
   # Keep the daemon alive when a build child is OOM-killed, so its cgroup
   # counters remain readable and Nix can return the build error.
   install -d /run/systemd/system/nix-daemon.service.d
@@ -208,7 +213,7 @@ if [[ "${run_mode}" == "build-job" ]]; then
   log "job ${job_id} parallelism: max-jobs=${max_jobs}, cores=${cores}"
 fi
 
-cat >>/etc/nix/nix.conf <<EOF
+cat >>"${nix_conf}" <<EOF
 substituters = ${substituters}
 trusted-public-keys = ${public_keys}
 post-build-hook = /opt/nix-aws-build-infra/bin/post-build-hook.sh
@@ -216,11 +221,14 @@ narinfo-cache-negative-ttl = 300
 EOF
 systemctl restart nix-daemon.service
 
-/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
-  -a fetch-config \
-  -m ec2 \
-  -s \
-  -c file:/etc/nix-aws-runner/amazon-cloudwatch-agent.json
+cloudwatch_control=/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl
+if [[ -x "${cloudwatch_control}" ]]; then # NixOS starts the agent at boot.
+  "${cloudwatch_control}" \
+    -a fetch-config \
+    -m ec2 \
+    -s \
+    -c file:/etc/nix-aws-runner/amazon-cloudwatch-agent.json
+fi
 
 if [[ "${run_mode}" == "remote-builder" ]]; then
   session_id="$(jq -er .session_id <<<"${run_config}")"
@@ -241,7 +249,7 @@ PermitRootLogin no
 PubkeyAuthentication yes
 AllowUsers nixremote
 EOF
-  systemctl enable --now ssh.service
+  systemctl start ssh.service
 
   host_key="$(base64 -w0 /etc/ssh/ssh_host_ed25519_key.pub)"
   ready_value="$(jq -cn \
@@ -323,7 +331,8 @@ if [[ "${run_mode}" == "build-job" ]]; then
   }
   oom_before="$(oom_kills)"
   started_at="$(date +%s)"
-  nix_flags=()
+  # Compiler output shows progress in CloudWatch and to the orchestrator.
+  nix_flags=(--print-build-logs)
   if [[ "${managed_cache_policy}" == true ]]; then
     # Keep stored interactive flake approvals out of the managed build.
     export XDG_DATA_HOME="${job_dir}/nix-data"
@@ -479,6 +488,10 @@ runner_labels="$(jq -er .runner_labels <<<"${run_config}")"
 aws_retry aws ssm delete-parameter --region "${aws_region}" --name "${run_parameter}"
 unset run_config
 
+if [[ ! -d /opt/actions-runner-dist ]]; then
+  log "this image has no GitHub Actions runner"
+  exit 2
+fi
 rm -rf /opt/actions-runner
 cp -a /opt/actions-runner-dist /opt/actions-runner
 chown -R gha-runner:gha-runner /opt/actions-runner

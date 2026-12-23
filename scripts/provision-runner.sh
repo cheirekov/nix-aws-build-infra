@@ -93,6 +93,26 @@ provisioner_config="$(aws ssm get-parameter \
   --name "/${project_name}/config/provisioner" \
   --query Parameter.Value \
   --output text)"
+ami_id="$(aws ssm get-parameter \
+  --region "${aws_region}" \
+  --name "/${project_name}/ami/${nix_system}" \
+  --query Parameter.Value \
+  --output text)"
+if [[ ! "${ami_id}" =~ ^ami-[[:xdigit:]]+$ ]]; then
+  printf 'Builder AMI is not ready: %s\n' "${ami_id}" >&2
+  exit 1
+fi
+image="$(aws ec2 describe-images \
+  --region "${aws_region}" \
+  --image-ids "${ami_id}" \
+  --output json)"
+root_device="$(jq -er '.Images[0].RootDeviceName' <<<"${image}")"
+# NixOS images run approved build jobs and remote-builder sessions only.
+if jq -e '.Images[0].Tags // [] | any(.Key == "OperatingSystem" and (.Value | startswith("NixOS")))' <<<"${image}" >/dev/null; then
+  printf 'The %s image has no GitHub Actions runner. Submit this build through the build service.\n' "${nix_system}" >&2
+  exit 1
+fi
+
 lock_table="$(jq -er .build_lock_table <<<"${provisioner_config}")"
 lock_owner="gha-${run_key}"
 lock_expires_at="$(($(date +%s) + 43200))"
@@ -106,16 +126,6 @@ lease_id="$(python3 -m nix_aws.lease \
   --expires-at "${lock_expires_at}")"
 printf 'lock_table=%s\nlock_owner=%s\nlease_id=%s\n' \
   "${lock_table}" "${lock_owner}" "${lease_id}" >>"${github_output}"
-
-ami_id="$(aws ssm get-parameter \
-  --region "${aws_region}" \
-  --name "/${project_name}/ami/${nix_system}" \
-  --query Parameter.Value \
-  --output text)"
-if [[ ! "${ami_id}" =~ ^ami-[[:xdigit:]]+$ ]]; then
-  printf 'Builder AMI is not ready: %s\n' "${ami_id}" >&2
-  exit 1
-fi
 
 instance_profile="$(jq -er .instance_profile_name <<<"${provisioner_config}")"
 kms_key_id="$(jq -er .kms_key_id <<<"${provisioner_config}")"
@@ -149,12 +159,14 @@ unset run_config registration_token
 user_data="$(printf '%s\n' \
   '#!/usr/bin/env bash' \
   'set -euo pipefail' \
+  "systemd-run --unit=nix-aws-build-deadline --timer-property=AccuracySec=1s --on-calendar=@${lock_expires_at} /usr/sbin/shutdown -h now" \
   "printf '%s\\n' '${aws_region}' > /etc/nix-aws-runner/aws-region" \
   "printf '%s\\n' '${parameter_name}' > /etc/nix-aws-runner/run-parameter" \
-  'systemctl enable --now nix-aws-runner.service' | base64 -w0)"
+  'systemctl start nix-aws-runner.service' | base64 -w0)"
 
 launch_data="$(jq -cn \
   --arg ami_id "${ami_id}" \
+  --arg root_device "${root_device}" \
   --arg instance_profile "${instance_profile}" \
   --arg project_name "${project_name}" \
   --arg run_key "${run_key}" \
@@ -171,7 +183,7 @@ launch_data="$(jq -cn \
     UserData:$user_data,
     MetadataOptions:{HttpTokens:"required",HttpEndpoint:"enabled",HttpPutResponseHopLimit:1},
     InstanceInitiatedShutdownBehavior:"terminate",
-    BlockDeviceMappings:[{DeviceName:"/dev/sda1",Ebs:{DeleteOnTermination:true,Encrypted:true,VolumeType:"gp3",VolumeSize:$root_volume_gb,Iops:$root_volume_iops,Throughput:$root_volume_throughput}}],
+    BlockDeviceMappings:[{DeviceName:$root_device,Ebs:{DeleteOnTermination:true,Encrypted:true,VolumeType:"gp3",VolumeSize:$root_volume_gb,Iops:$root_volume_iops,Throughput:$root_volume_throughput}}],
     TagSpecifications:[
       {ResourceType:"instance",Tags:[{Key:"Name",Value:$runner_name},{Key:"ManagedBy",Value:$project_name},{Key:"Project",Value:$project_name},{Key:"GitHubRunId",Value:$run_key},{Key:"RunnerName",Value:$runner_name}]},
       {ResourceType:"volume",Tags:[{Key:"Name",Value:$runner_name},{Key:"ManagedBy",Value:$project_name},{Key:"Project",Value:$project_name},{Key:"GitHubRunId",Value:$run_key}]}

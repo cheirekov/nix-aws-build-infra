@@ -100,15 +100,15 @@ def test_only_steps_before_the_heavy_build_are_checked_first():
 def test_spot_types_above_the_price_limit_are_not_offered():
     class Prices:
         def on_demand(self, _region):
-            return {"c6i.4xlarge": 0.776, "c7i.4xlarge": 0.8148}
+            return {"c7i.4xlarge": 0.8148, "m7i.4xlarge": 0.966}
 
         def spot(self, _region):
-            return {"c6i.4xlarge": {"interruption": ">20%", "saving": 0.63},
-                    "c7i.4xlarge": {"interruption": "<5%", "saving": 0.49}}
+            return {"c7i.4xlarge": {"interruption": ">20%", "saving": 0.5},
+                    "m7i.4xlarge": {"interruption": "<5%", "saving": 0.4}}
 
     options = {option.route: option for option in advisor.ec2_options(PROFILES, SYSTEM, "eu-central-1", Prices())}
     assert options["spot-standard"].interruption == ">20%"
-    assert options["spot-standard"].hourly_usd[1] < 0.35 + 0.05
+    assert options["spot-standard"].hourly_usd[1] < 0.45 + 0.05
     assert not options["on-demand-standard"].available
 
 

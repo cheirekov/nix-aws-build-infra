@@ -221,14 +221,14 @@ resource "aws_ssm_parameter" "provisioner_config" {
     profiles = {
       x86_64-linux = {
         standard = {
-          instance_types         = ["c7i.4xlarge", "m7i.4xlarge", "c6i.4xlarge", "m6i.4xlarge"]
+          instance_types         = ["c7i.4xlarge", "c6a.4xlarge", "c8a.4xlarge", "m7i.4xlarge"]
           root_volume_gb         = var.standard_runner_root_volume_gb
           root_volume_iops       = var.standard_runner_root_volume_iops
           root_volume_throughput = var.standard_runner_root_volume_throughput
           ttl_hours              = 4
         }
         large = {
-          instance_types         = ["c7i.8xlarge", "m7i.8xlarge", "c6i.8xlarge", "m6i.8xlarge"]
+          instance_types         = ["c8i.8xlarge", "c6a.8xlarge", "c7i.8xlarge", "m7i.8xlarge"]
           root_volume_gb         = var.runner_root_volume_gb
           root_volume_iops       = var.runner_root_volume_iops
           root_volume_throughput = var.runner_root_volume_throughput
@@ -237,14 +237,14 @@ resource "aws_ssm_parameter" "provisioner_config" {
       }
       aarch64-linux = {
         standard = {
-          instance_types         = ["c7g.4xlarge", "m7g.4xlarge", "c6g.4xlarge", "m6g.4xlarge"]
+          instance_types         = ["c8g.4xlarge", "c7g.4xlarge", "m8g.4xlarge", "m7g.4xlarge"]
           root_volume_gb         = var.standard_runner_root_volume_gb
           root_volume_iops       = var.standard_runner_root_volume_iops
           root_volume_throughput = var.standard_runner_root_volume_throughput
           ttl_hours              = 4
         }
         large = {
-          instance_types         = ["c7g.8xlarge", "m7g.8xlarge", "c6g.8xlarge", "m6g.8xlarge"]
+          instance_types         = ["c8g.8xlarge", "c7g.8xlarge", "m8g.8xlarge", "m7g.8xlarge"]
           root_volume_gb         = var.runner_root_volume_gb
           root_volume_iops       = var.runner_root_volume_iops
           root_volume_throughput = var.runner_root_volume_throughput

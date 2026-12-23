@@ -60,14 +60,14 @@ class BuildProfile:
     ttl_hours: int
     instance_types: tuple[str, ...]
     max_jobs: int = 2
-    cores: int = 4
-    job_spot_hourly_cap: float = 0.35
+    cores: int = 16
+    job_spot_hourly_cap: float = 0.45
 
 
 # Keep these in sync with the orchestrator's memory-heavy Spot pools.
 MEMORY_HEAVY_INSTANCE_TYPES = {
-    "x86_64-linux": ("m7i.8xlarge", "m6i.8xlarge", "r6i.4xlarge", "r7i.4xlarge"),
-    "aarch64-linux": ("m7g.8xlarge", "m6g.8xlarge"),
+    "x86_64-linux": ("r8a.4xlarge", "m7i.8xlarge", "r7i.4xlarge", "m8i.8xlarge"),
+    "aarch64-linux": ("r8g.4xlarge", "m8g.8xlarge", "m7g.8xlarge"),
 }
 
 
@@ -80,7 +80,7 @@ PROFILES: dict[tuple[str, str], BuildProfile] = {
         3000,
         125,
         4,
-        ("c7i.4xlarge", "m7i.4xlarge", "c6i.4xlarge", "m6i.4xlarge"),
+        ("c7i.4xlarge", "c6a.4xlarge", "c8a.4xlarge", "m7i.4xlarge"),
     ),
     ("x86_64-linux", "large"): BuildProfile(
         "large",
@@ -90,8 +90,8 @@ PROFILES: dict[tuple[str, str], BuildProfile] = {
         6000,
         250,
         10,
-        ("c7i.8xlarge", "m7i.8xlarge", "c6i.8xlarge", "m6i.8xlarge"),
-        max_jobs=4,
+        ("c8i.8xlarge", "c6a.8xlarge", "c7i.8xlarge", "m7i.8xlarge"),
+        cores=32,
         job_spot_hourly_cap=0.70,
     ),
     ("aarch64-linux", "standard"): BuildProfile(
@@ -102,7 +102,7 @@ PROFILES: dict[tuple[str, str], BuildProfile] = {
         3000,
         125,
         4,
-        ("c7g.4xlarge", "m7g.4xlarge", "c6g.4xlarge", "m6g.4xlarge"),
+        ("c8g.4xlarge", "c7g.4xlarge", "m8g.4xlarge", "m7g.4xlarge"),
     ),
     ("aarch64-linux", "large"): BuildProfile(
         "large",
@@ -112,8 +112,8 @@ PROFILES: dict[tuple[str, str], BuildProfile] = {
         6000,
         250,
         10,
-        ("c7g.8xlarge", "m7g.8xlarge", "c6g.8xlarge", "m6g.8xlarge"),
-        max_jobs=4,
+        ("c8g.8xlarge", "c7g.8xlarge", "m8g.8xlarge", "m7g.8xlarge"),
+        cores=32,
         job_spot_hourly_cap=0.70,
     ),
 }
@@ -162,6 +162,14 @@ def ignore_termination_signals() -> Iterable[None]:
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
+
+
+def deadline_timer(expires_at: int) -> str:
+    """Power the instance off at the deadline, even when the runner never starts or hangs."""
+    return (
+        "systemd-run --unit=nix-aws-build-deadline --timer-property=AccuracySec=1s "
+        f"--on-calendar=@{int(expires_at)} /usr/sbin/shutdown -h now"
+    )
 
 
 class App:
@@ -242,6 +250,11 @@ class App:
                 "Identity Center profile assigned to NixAwsBuildOperator"
             )
         return identity
+
+    def root_device(self, ami_id: str) -> str:
+        """Ubuntu and NixOS images name the root device differently."""
+        images = self.aws_json("ec2", "describe-images", "--image-ids", ami_id)["Images"]
+        return str(images[0]["RootDeviceName"])
 
     def ssm_value(self, name: str, *, decrypt: bool = False) -> str:
         args = ["ssm", "get-parameter", "--name", name]
@@ -796,7 +809,7 @@ class App:
             "orchestrated_job": {
                 "workload": workload,
                 "max_jobs": 1 if workload == "memory-heavy" else profile.max_jobs,
-                "cores": 8 if workload == "memory-heavy" else profile.cores,
+                "cores": 16 if workload == "memory-heavy" else profile.cores,
                 "total_time_limit_hours": profile.ttl_hours,
                 "ec2_profile_ebs_gib": profile.volume_gb,
                 "spot_hourly_cap_usd": profile.job_spot_hourly_cap,
@@ -1162,9 +1175,10 @@ class App:
                 [
                     "#!/usr/bin/env bash",
                     "set -euo pipefail",
+                    deadline_timer(expires_at),
                     f"printf '%s\\n' {shlex.quote(self.region)} > /etc/nix-aws-runner/aws-region",
                     f"printf '%s\\n' {shlex.quote(parameter_name)} > /etc/nix-aws-runner/run-parameter",
-                    "systemctl enable --now nix-aws-runner.service",
+                    "systemctl start nix-aws-runner.service",
                 ]
             )
             launch_data = {
@@ -1180,7 +1194,7 @@ class App:
                 "InstanceInitiatedShutdownBehavior": "terminate",
                 "BlockDeviceMappings": [
                     {
-                        "DeviceName": "/dev/sda1",
+                        "DeviceName": self.root_device(ami_id),
                         "Ebs": {
                             "DeleteOnTermination": True,
                             "Encrypted": True,
@@ -1930,6 +1944,11 @@ class App:
         profile = PROFILES[(system, profile_name)]
         self.budget_preflight(lock_table, system, profile_name, allow_budget_override)
         expires_at = int(time.time()) + profile.ttl_hours * 3600
+        # A missing image must fail before this job holds the lease.
+        ami_id = self.ssm_value(f"/{self.project}/ami/{system}")
+        if not re.fullmatch(r"ami-[0-9a-f]+", ami_id):
+            raise NixAwsError(f"AMI for {system} is not ready: {ami_id!r}")
+        root_device = self.root_device(ami_id)
         lease_id = self.lock_acquire(lock_table, job_id, expires_at + 900)
         source_kind, source_ref, job_installable = self.stage_job_source(installable, config, job_id)
         parameter_name = f"/{self.project}/jobs/{job_id}/config"
@@ -1947,16 +1966,14 @@ class App:
             "--key-id", str(config["kms_key_id"]),
             "--value", json.dumps(run_config, separators=(",", ":")),
         )
-        ami_id = self.ssm_value(f"/{self.project}/ami/{system}")
-        if not re.fullmatch(r"ami-[0-9a-f]+", ami_id):
-            raise NixAwsError(f"AMI for {system} is not ready: {ami_id!r}")
         user_data = "\n".join(
             [
                 "#!/usr/bin/env bash",
                 "set -euo pipefail",
+                deadline_timer(expires_at),
                 f"printf '%s\\n' {shlex.quote(self.region)} > /etc/nix-aws-runner/aws-region",
                 f"printf '%s\\n' {shlex.quote(parameter_name)} > /etc/nix-aws-runner/run-parameter",
-                "systemctl enable --now nix-aws-runner.service",
+                "systemctl start nix-aws-runner.service",
             ]
         )
         launch_data = {
@@ -1967,7 +1984,7 @@ class App:
             "MetadataOptions": {"HttpTokens": "required", "HttpEndpoint": "enabled", "HttpPutResponseHopLimit": 1},
             "InstanceInitiatedShutdownBehavior": "terminate",
             "BlockDeviceMappings": [
-                {"DeviceName": "/dev/sda1", "Ebs": {"DeleteOnTermination": True, "Encrypted": True, "VolumeType": "gp3", "VolumeSize": profile.volume_gb, "Iops": profile.iops, "Throughput": profile.throughput}}
+                {"DeviceName": root_device, "Ebs": {"DeleteOnTermination": True, "Encrypted": True, "VolumeType": "gp3", "VolumeSize": profile.volume_gb, "Iops": profile.iops, "Throughput": profile.throughput}}
             ],
             "TagSpecifications": [
                 {"ResourceType": rt, "Tags": [

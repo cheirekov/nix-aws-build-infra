@@ -63,9 +63,9 @@ verification work with the result and files from the same commit.
 Pick `standard` for routine builds, `large` with `throughput` for many
 independent derivations, and `large` with `memory-heavy` for a dominant heavy
 derivation such as Chromium. The memory-heavy profile uses 128 GiB Spot workers
-with `1 × 8` initially and `1 × 4` on the single eligible build retry. The x86
-pool includes `m7i.8xlarge`, `m6i.8xlarge`, `r6i.4xlarge`, and `r7i.4xlarge`.
-The ARM pool uses `m7g.8xlarge` and `m6g.8xlarge`. All attempts share the original
+with `1 × 16` initially and `1 × 8` on the single eligible build retry. The x86
+pool includes `r8a.4xlarge`, `m7i.8xlarge`, `r7i.4xlarge`, and `m8i.8xlarge`.
+The ARM pool uses `r8g.4xlarge`, `m8g.8xlarge`, and `m7g.8xlarge`. All attempts share the original
 deadline and Spot price cap.
 The job marker records elapsed seconds and the daemon cgroup memory peak when
 available. Build logs show whether the compiler actually used the requested
