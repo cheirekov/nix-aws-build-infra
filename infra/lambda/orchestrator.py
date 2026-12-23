@@ -1405,6 +1405,9 @@ def _delete_volume(volume_id):
             if code != "InvalidVolume.NotFound":
                 print(f"[orchestrator] could not delete {volume_id}: {code}")
                 return False
+        except BotoCoreError as exc:
+            print(f"[orchestrator] could not delete {volume_id}: {type(exc).__name__}")
+            return False
         return True
     return False
 
@@ -1421,7 +1424,9 @@ def _delete_state_volume(job):
             {"Name": "tag:ResumeToken", "Values": [_state_token(job)]},
         ])["Volumes"]
         volumes.update(volume["VolumeId"] for volume in found)
-    except ClientError as exc:
+        if found and not job.get("state_volume_created_at"):
+            job["state_volume_created_at"] = int(min(volume["CreateTime"] for volume in found).timestamp())
+    except (BotoCoreError, ClientError) as exc:
         print(f"[orchestrator] could not look up the state volume: {exc}"[:600])
     left = [volume_id for volume_id in sorted(volumes) if not _delete_volume(volume_id)]
     job.pop("state_volume_id", None)

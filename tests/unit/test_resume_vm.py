@@ -156,7 +156,15 @@ def test_without_a_running_copy_the_notice_writes_all_memory(tmp_path):
     assert not guest.commands and memory.pending == CONFIG["memory_mib"]
     for name in ("state.ram", "disk.qcow2", "output.img", "log", "status"):
         (tmp_path / name).touch()
-    resume_vm.save(guest, tmp_path, CONFIG)
+    resume_vm.save(guest, tmp_path, CONFIG, memory.started)
+    assert guest.commands.index("stop") < guest.commands.index("migrate") < guest.commands.index("quit")
+
+
+def test_a_notice_right_after_a_restore_never_reuses_the_old_memory(tmp_path):
+    # QEMU keeps reporting the finished incoming migration until a new one starts.
+    guest = FakeGuest(tmp_path, statuses=[{"status": "completed"}])
+    result = run_watch(tmp_path, guest, lambda: True)
+    assert result["outcome"] == "saved"
     assert guest.commands.index("stop") < guest.commands.index("migrate") < guest.commands.index("quit")
 
 

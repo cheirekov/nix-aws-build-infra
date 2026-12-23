@@ -1332,11 +1332,23 @@ def test_a_leftover_state_volume_never_fails_the_finished_build(orch, monkeypatc
     assert result["state_volume_until"] == (job["build_deadline"] if left else 10_000)
 
 
+def test_a_network_error_leaves_the_state_volume_for_the_watchdog(orch):
+    mod, clients = _resume_orch(orch)
+    failure = mod.BotoCoreError()
+    clients["ec2"].describe_volumes.side_effect = failure
+    clients["ec2"].delete_volume.side_effect = failure
+    job = _job(resume=True, state_volume_id="vol-state")
+    mod._delete_state_volume(job)
+    assert job["state_volume_pending"] == ["vol-state"]
+
+
 def test_state_volume_is_found_by_tag_when_the_step_lost_its_id(orch):
     mod, clients = _resume_orch(orch)
-    clients["ec2"].describe_volumes.return_value = {"Volumes": [{"VolumeId": "vol-lost"}]}
+    created = dt.datetime.fromtimestamp(9_000, dt.UTC)
+    clients["ec2"].describe_volumes.return_value = {"Volumes": [{"VolumeId": "vol-lost", "CreateTime": created}]}
     job = _job(resume=True)
     mod._delete_state_volume(job)
+    assert (job["state_volume_created_at"], job["state_volume_until"]) == (9_000, 10_000)
     clients["ec2"].delete_volume.assert_called_once_with(VolumeId="vol-lost")
     filters = clients["ec2"].describe_volumes.call_args.kwargs["Filters"]
     assert {"Name": "tag:ResumeToken", "Values": [mod._state_token(job)]} in filters

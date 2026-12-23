@@ -256,13 +256,17 @@ def follow(path, position):
     return position + len(data)
 
 
-def save(guest, state, config):
-    """Stop the guest, write the remaining memory and publish the marker."""
+def save(guest, state, config, copying):
+    """Stop the guest, write the remaining memory and publish the marker.
+
+    A status from an earlier restore also reads "completed", so only copying,
+    a copy this process started, may already hold the memory.
+    """
     began = time.monotonic()
     guest.command("stop")
     guest.command("migrate-set-parameters", **{"downtime-limit": 2000000, "max-bandwidth": 10240 * MIB})
     info = guest.command("query-migrate")
-    if info.get("status") not in ("setup", "active", "device", "completed"):
+    if not copying or info.get("status") not in ("setup", "active", "device", "completed"):
         guest.command("migrate", uri=f"file:{state}/state.ram")
     while (info := guest.command("query-migrate"))["status"] not in ("completed", "failed", "cancelled"):
         time.sleep(0.1)
@@ -334,7 +338,7 @@ def watch(guest, state, config, notice, log_position, bandwidth, clock=time.mono
                 if notice():
                     say(f"interruption notice, about {memory.pending} MiB to write, budget {budget} MiB")
                     try:
-                        seconds = save(guest, state, config)
+                        seconds = save(guest, state, config, memory.started and not memory.broken)
                     except (OSError, RuntimeError) as error:
                         say(f"memory was not saved, the disk keeps finished derivations: {error}")
                         return outcome("unsaved", pending_mib=memory.pending)
