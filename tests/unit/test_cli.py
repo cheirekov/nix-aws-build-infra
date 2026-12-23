@@ -839,7 +839,8 @@ def test_job_fetch_copies_from_cache(tmp_path: pathlib.Path, monkeypatch: pytest
     cmds: list[list[str]] = []
     monkeypatch.setattr(app, "run_logged", lambda command, _label: cmds.append(list(command)) or 0)
     assert app.job_fetch("j1") == 0
-    assert cmds[0][:3] == ["nix", "copy", "--from"]
+    # The check at submission leaves a "missing" entry in the Nix cache of this user.
+    assert cmds[0][:6] == ["nix", "copy", "--option", "narinfo-cache-negative-ttl", "0", "--from"]
     assert cmds[0][-1] == "/nix/store/xxx"
     assert pathlib.Path("result").is_symlink()
 

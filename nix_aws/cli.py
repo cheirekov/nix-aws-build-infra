@@ -2190,7 +2190,11 @@ class App:
             raise NixAwsError(f"job {job_id} is not completed yet: {marker.get('state')}")
         result_path = str(marker["result_path"])
         cache_url = str(self.provisioner_config()["cache_url"])
-        status = self.run_logged(["nix", "copy", "--from", cache_url, result_path], f"job-fetch-{job_id[:8]}")
+        # The check at submission remembers that the path was missing. Ask the cache again.
+        status = self.run_logged(
+            ["nix", "copy", "--option", "narinfo-cache-negative-ttl", "0", "--from", cache_url, result_path],
+            f"job-fetch-{job_id[:8]}",
+        )
         if status == 0:
             link = pathlib.Path("result")
             with contextlib.suppress(FileNotFoundError):
