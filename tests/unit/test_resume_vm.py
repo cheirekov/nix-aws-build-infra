@@ -149,6 +149,17 @@ def test_a_full_state_volume_ends_the_attempt_instead_of_pausing_forever(tmp_pat
     assert run_watch(tmp_path, guest, lambda: False)["outcome"] == "disk_full"
 
 
+def test_without_a_running_copy_the_notice_writes_all_memory(tmp_path):
+    guest = FakeGuest(tmp_path, statuses=[{"status": None}, {"status": "completed"}])
+    memory = resume_vm.MemoryCopy(guest, tmp_path, CONFIG, 0)
+    memory.step(0)
+    assert not guest.commands and memory.pending == CONFIG["memory_mib"]
+    for name in ("state.ram", "disk.qcow2", "output.img", "log", "status"):
+        (tmp_path / name).touch()
+    resume_vm.save(guest, tmp_path, CONFIG)
+    assert guest.commands.index("stop") < guest.commands.index("migrate") < guest.commands.index("quit")
+
+
 def test_a_refused_copy_command_leaves_the_build_running(tmp_path):
     class Refusing(FakeGuest):
         def command(self, verb, **arguments):

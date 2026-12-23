@@ -75,7 +75,7 @@ resume_build() {
   "${RESUME_PYTHON}" -B /opt/nix-aws-build-infra/bin/resume_vm.py \
     --state "${state}" --image "${image}/nixos.img" --task "${job_dir}/task" --qemu "${RESUME_QEMU}" \
     --memory-mib "${memory}" --cpus "${cpus}" --disk-gib "${disk}" --output-gib "${disk}" \
-    --bandwidth 400 --result "${job_dir}/resume.json" -- \
+    --bandwidth "${RESUME_BANDWIDTH:-400}" --result "${job_dir}/resume.json" -- \
     systemd-run --scope --quiet --property=IPAddressDeny=link-local \
     --property=IPAddressDeny=fd00:ec2::/32 --property=IPAddressAllow=169.254.169.253
   status=$?

@@ -287,7 +287,7 @@ class MemoryCopy:
         self.passes, self.synced, self.started, self.broken = 0, 0.0, False, False
 
     def step(self, now):
-        if self.broken:
+        if self.broken or not self.bandwidth:
             return
         info = self.guest.command("query-migrate")
         status, ram = info.get("status"), info.get("ram", {})
@@ -423,7 +423,7 @@ def main(argv=None):
     parser.add_argument("--cpus", type=int, required=True)
     parser.add_argument("--disk-gib", type=int, required=True)
     parser.add_argument("--output-gib", type=int, required=True)
-    parser.add_argument("--bandwidth", type=int, default=125, help="MiB/s for the running memory copy")
+    parser.add_argument("--bandwidth", type=int, default=125, help="MiB/s for the running memory copy, 0 writes memory only at the notice")
     parser.add_argument("--notice-url", default="http://169.254.169.254")
     parser.add_argument("--notice-file", help="for tests: the notice is the existence of this file")
     parser.add_argument("--result", required=True, help="where to write the outcome as JSON")

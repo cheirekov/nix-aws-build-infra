@@ -41,7 +41,7 @@ let
     max_jobs = 1;
     cores = 2;
     cache_policy = {
-      substituters = [ "https://cache.example.test" ];
+      substituters = [ "https://127.0.0.1:9" ]; # Refuses at once without a network.
       trusted_public_keys = [ "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=" ];
     };
     resume = { memory_mib = 1536; cpus = 2; disk_gib = 12; };
@@ -111,6 +111,9 @@ pkgs.testers.runNixOSTest {
     def runner(unit):
         worker.succeed(
             f"systemd-run --unit={unit} --property=Environment=PATH=${standIns}/bin:{path} "
+            # Copying memory while a nested guest runs takes hours on some CPUs.
+            # tests/resume covers that copy without nesting.
+            "--property=Environment=RESUME_BANDWIDTH=0 "
             "/opt/nix-aws-build-infra/bin/start-runner.sh"
         )
 
