@@ -158,7 +158,47 @@ data "aws_iam_policy_document" "orchestrator" {
     condition {
       test     = "ForAnyValue:StringEquals"
       variable = "ec2:CreateAction"
-      values   = ["CreateFleet", "CreateLaunchTemplate", "RunInstances"]
+      values   = ["CreateFleet", "CreateLaunchTemplate", "CreateVolume", "RunInstances"]
+    }
+  }
+
+  # Resumable jobs keep their disk and memory on one extra volume.
+  statement {
+    sid       = "CreateTaggedStateVolumes"
+    actions   = ["ec2:CreateVolume"]
+    resources = ["arn:${data.aws_partition.current.partition}:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:volume/*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/ManagedBy"
+      values   = [var.project_name]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/Project"
+      values   = [var.project_name]
+    }
+  }
+
+  statement {
+    sid     = "AttachAndDeleteStateVolumes"
+    actions = ["ec2:AttachVolume", "ec2:DeleteVolume"]
+    resources = [
+      "arn:${data.aws_partition.current.partition}:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:volume/*",
+      "arn:${data.aws_partition.current.partition}:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/*",
+    ]
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:ResourceTag/ManagedBy"
+      values   = [var.project_name]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:ResourceTag/Project"
+      values   = [var.project_name]
     }
   }
 

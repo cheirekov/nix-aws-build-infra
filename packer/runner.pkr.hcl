@@ -182,7 +182,7 @@ build {
         Purpose          = "github-actions-runner"
         Architecture     = target.key
         OperatingSystem  = "NixOS ${var.nixos_release}"
-        BuildJobProtocol = "6"
+        BuildJobProtocol = "7"
       }
     }
   }

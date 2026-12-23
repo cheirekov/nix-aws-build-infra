@@ -347,8 +347,42 @@ if [[ "${run_mode}" == "build-job" ]]; then
   set +e
   printf '%s\n' nix_build >"${phase_file}"
   log "job ${job_id} phase=nix_build"
-  PATH="${runner_path}" nix build "${nix_flags[@]}" "${installable}" --out-link "${job_dir}/result" </dev/null 2>&1 | tee "${build_log}"
-  build_status=${PIPESTATUS[0]}
+  if jq -e '.resume != null' <<<"${run_config}" >/dev/null; then
+    # shellcheck source=/dev/null
+    source /opt/nix-aws-build-infra/bin/resume-build.sh
+    guest_conf="max-jobs = ${max_jobs}
+cores = ${cores}
+substituters = ${substituters}
+trusted-public-keys = ${public_keys}
+extra-system-features = big-parallel
+narinfo-cache-negative-ttl = 300"
+    if [[ "${managed_cache_policy}" == true ]]; then
+      guest_conf+=$'\naccept-flake-config = false\nrequire-sigs = true'
+    else
+      guest_conf+=$'\naccept-flake-config = true'
+    fi
+    PATH="${runner_path}" resume_build "${job_dir}" "${installable}" "${src}" "${guest_conf}" \
+      "$(jq -er .resume.memory_mib <<<"${run_config}")" "$(jq -er .resume.cpus <<<"${run_config}")" \
+      "$(jq -er .resume.disk_gib <<<"${run_config}")" "${nix_flags[@]}" </dev/null 2>&1 | tee "${build_log}"
+    build_status=${PIPESTATUS[0]}
+    if ((build_status == 75)); then
+      set -e
+      # The volume must be quiet before the orchestrator releases this machine.
+      resume_release_state
+      marker="$(jq -cn '{state:"failed",exit_code:75,result_path:"",
+        error:{kind:"spot_interruption",message:"the worker stopped its build after the interruption notice"}}')"
+      aws_retry timeout 15s aws ssm put-parameter --region "${aws_region}" --name "${status_parameter}" \
+        --type String --value "${marker}" --overwrite >/dev/null
+      status_published=true
+      # EC2 reclaims the machine within the notice. The trap would end it sooner.
+      sleep 150
+      exit 0
+    fi
+    resume_release_state || log "the state volume stays mounted until shutdown"
+  else
+    PATH="${runner_path}" nix build "${nix_flags[@]}" "${installable}" --out-link "${job_dir}/result" </dev/null 2>&1 | tee "${build_log}"
+    build_status=${PIPESTATUS[0]}
+  fi
   set -e
   result_path=""
   if [[ -e "${job_dir}/result" ]]; then
@@ -358,6 +392,10 @@ if [[ "${run_mode}" == "build-job" ]]; then
   disk_failure=null
   if ((build_status != 0 && "$(oom_kills)" > oom_before)); then
     kind=oom
+  elif ((build_status != 0)) && grep -Fxq 'The build guest ran out of memory' "${build_log}"; then
+    kind=oom
+  elif ((build_status == 70)) && jq -e '.resume != null' <<<"${run_config}" >/dev/null; then
+    kind=resume_infra
   elif ((build_status != 0)) && grep -Fq 'No space left on device' "${build_log}"; then
     kind=disk_space
     disk_failure="$(jq -cn --arg phase nix_build --argjson free "$(available_disk_bytes /nix/store)" \
@@ -462,13 +500,15 @@ if [[ "${run_mode}" == "build-job" ]]; then
   daemon_cgroup="$(systemctl show --property=ControlGroup --value nix-daemon.service)"
   peak_file="/sys/fs/cgroup${daemon_cgroup}/memory.peak"
   memory_peak=0
-  if [[ -n "${daemon_cgroup}" && -r "${peak_file}" ]]; then
+  # The host daemon did not run a resumable build, so it has no numbers to give.
+  resumable="$(jq -r '.resume != null' <<<"${run_config}")"
+  if [[ "${resumable}" != true && -n "${daemon_cgroup}" && -r "${peak_file}" ]]; then
     memory_peak="$(<"${peak_file}")"
   fi
   marker="$(jq -c --argjson seconds "$(($(date +%s) - started_at))" \
     --argjson peak "${memory_peak}" --argjson jobs "${max_jobs}" --argjson cores "${cores}" \
     '.metrics = {seconds:$seconds,daemon_peak_bytes:$peak,max_jobs:$jobs,cores:$cores}' <<<"${marker}")"
-  if ((build_status == 0)); then
+  if ((build_status == 0)) && [[ "${resumable}" != true ]]; then
     # nix-aws advise learns from these. Losing them must not fail a finished build.
     # shellcheck source=/dev/null
     if source /opt/nix-aws-build-infra/bin/derivation-timings.sh &&

@@ -2,10 +2,20 @@
 # start-runner.sh is shared with the Ubuntu image, so provide the paths it expects.
 { config, lib, modulesPath, pkgs, ... }:
 let
+  # A build that can move to another Spot machine runs in a guest of its own.
+  # Only Intel instance families offer the nested virtualization that it needs.
+  resumable = pkgs.stdenv.hostPlatform.isx86_64;
+  buildGuest = import ./build-guest.nix { nixpkgs = pkgs.path; };
   runtime = pkgs.runCommand "nix-aws-worker-runtime" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
     install -D -m 0755 -t "$out/bin" ${../runtime}/start-runner.sh ${../runtime}/post-build-hook.sh
     install -m 0644 -t "$out/bin" ${../runtime}/publish-result.sh ${../runtime}/grow-build-disk.sh
     install -m 0644 -t "$out/bin" ${../runtime}/derivation-timings.sh
+    ${lib.optionalString resumable ''
+      install -m 0644 -t "$out/bin" ${../runtime}/resume-build.sh
+      install -m 0644 ${../../nix_aws/resume_vm.py} "$out/bin/resume_vm.py"
+      printf '%s=%q\n' RESUME_PYTHON ${pkgs.python3}/bin/python3 RESUME_QEMU ${pkgs.qemu_kvm} \
+        RESUME_NIXPKGS ${pkgs.path} RESUME_GUEST_NIX ${./build-guest.nix} >"$out/bin/resume.env"
+    ''}
     patchShebangs "$out/bin"
   '';
   tools = with pkgs; [
@@ -19,6 +29,8 @@ in
   system.stateVersion = "26.11";
   documentation.enable = false;
   environment.systemPackages = tools;
+  # The guest system is in the image, so a job only assembles its disk.
+  system.extraDependencies = lib.optional resumable buildGuest.toplevel;
 
   nix.settings = {
     experimental-features = [ "nix-command" "flakes" ];
