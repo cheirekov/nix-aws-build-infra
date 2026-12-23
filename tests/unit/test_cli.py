@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import io
+import itertools
 import json
 import os
 import pathlib
@@ -837,7 +839,8 @@ def test_job_fetch_copies_from_cache(tmp_path: pathlib.Path, monkeypatch: pytest
     cmds: list[list[str]] = []
     monkeypatch.setattr(app, "run_logged", lambda command, _label: cmds.append(list(command)) or 0)
     assert app.job_fetch("j1") == 0
-    assert cmds[0][:3] == ["nix", "copy", "--from"]
+    # The check at submission leaves a "missing" entry in the Nix cache of this user.
+    assert cmds[0][:6] == ["nix", "copy", "--option", "narinfo-cache-negative-ttl", "0", "--from"]
     assert cmds[0][-1] == "/nix/store/xxx"
     assert pathlib.Path("result").is_symlink()
 
@@ -1667,3 +1670,125 @@ def test_portability_check_rejects_private_names_without_printing_them(tmp_path)
     assert result.returncode == 1
     assert "docs/identity-center.md" in result.stderr
     assert "identity center" not in (result.stdout + result.stderr).lower()
+
+
+def test_successful_local_build_adds_its_times_to_the_advise_history(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    events = [
+        {"action": "start", "id": 1, "type": 105, "fields": ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-here-1.0.drv", ""]},
+        {"action": "start", "id": 2, "type": 105, "fields": ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-remote-1.0.drv", "ssh-ng://builder"]},
+        # The builder reports its own activity inside the outer one.
+        {"action": "start", "id": 3, "type": 105, "fields": ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-remote-1.0.drv", ""]},
+        {"action": "stop", "id": 3},
+        {"action": "stop", "id": 1},
+        {"action": "stop", "id": 2},
+    ]
+    log = "".join(f"@nix {json.dumps(event)}\n" for event in events).encode()
+    status = [0]
+
+    class Process:
+        def __init__(self, command, **_kwargs):
+            self.stdout = io.BytesIO(log)
+            self.stdin = io.BytesIO()
+            self.command = command
+
+        def wait(self):
+            return status[0] if self.command[0] == "nix" else 0
+
+    clock = itertools.count(0, 100)
+    monkeypatch.setattr("nix_aws.cli.subprocess.Popen", Process)
+    monkeypatch.setattr("nix_aws.cli.time.monotonic", lambda: next(clock))
+    monkeypatch.setattr("nix_aws.cli.os.cpu_count", lambda: 12)
+    monkeypatch.setattr("nix_aws.advisor.describe", lambda drvs: {
+        drv: {"system": "x86_64-linux", "env": {"src": "/s"}, "outputs": {"out": {}}} for drv in drvs})
+    app = App(argparse.Namespace())
+    history = app.state_dir / "build-history.jsonl"
+
+    status[0] = 1
+    app.run_monitored_build(".#x", [])
+    assert not history.exists()
+    status[0] = 0
+    app.run_monitored_build(".#x", [], remote_vcpus=32)
+    entries = [json.loads(line) for line in history.read_text().splitlines()]
+    # The clock advances 100 s at each recorded start and stop. The inner activity is not counted.
+    assert {(entry["name"], entry["vcpus"], entry["seconds"]) for entry in entries} == {
+        ("here", 12, 200), ("remote", 32, 200)}
+    # A history that cannot be written does not fail a finished build.
+    telemetry = app.state_dir / "build-telemetry.jsonl"
+    telemetry.unlink()
+    telemetry.mkdir()
+    assert app.run_monitored_build(".#x", [], remote_vcpus=32) == 0
+
+
+def test_completed_job_status_records_worker_times_once(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    app = App(argparse.Namespace())
+    metrics = {"system": "aarch64-linux", "vcpus": 32, "seconds": 950, "derivations": {"linux-7.2": 944}}
+    marker = {"state": "completed", "attempts": 2, "attempt_metrics": {"2": metrics}, "result_path": "/nix/store/r"}
+    monkeypatch.setattr(app, "job_state_for_client", lambda _job: {"job_id": "op-1"})
+    monkeypatch.setattr(app, "job_marker", lambda _state: marker)
+    app.job_status("op-1")
+    app.job_status("op-1")
+    history = app.state_dir / "build-history.jsonl"
+    assert [json.loads(line) for line in history.read_text().splitlines()] == [
+        {"name": "linux", "system": "aarch64-linux", "seconds": 944, "vcpus": 32, "source": "op-1"}]
+
+
+@pytest.fixture
+def check_host(monkeypatch):
+    """Fake the Nix commands of --check. Returns the commands and the answers to give."""
+    commands: list[list[str]] = []
+    host = {"sandbox": True, "plan": "", "status": 0}
+
+    def run_command(command, **_kwargs):
+        commands.append(command)
+        if "config" in command:
+            settings = {"system": {"value": "x86_64-linux"}, "extra-platforms": {"value": []},
+                        "sandbox": {"value": host["sandbox"]}}
+            return subprocess.CompletedProcess(command, 0, json.dumps(settings), "")
+        if "--dry-run" in command:
+            return subprocess.CompletedProcess(command, 0, "", host["plan"])
+        return subprocess.CompletedProcess(command, host["status"], "", "")
+
+    monkeypatch.setattr("nix_aws.cli.subprocess.run", run_command)
+    monkeypatch.setattr("nix_aws.advisor.describe", lambda _drvs: pytest.fail("the probe must not start"))
+    return commands, host
+
+
+STEP, LARGE = "/nix/store/a-step.drv", "/nix/store/b-large.drv"
+CACHES = {"substituters": ["https://extra.example"], "trusted_public_keys": ["extra:key"]}
+
+
+def check(system="x86_64-linux"):
+    return cli.check_before_paying([STEP], [LARGE], system, CACHES)
+
+
+def test_check_uses_the_analysis_caches_and_stops_after_a_failed_step(check_host) -> None:
+    commands, host = check_host
+    host["status"] = 1
+    assert check() == 1
+    builds = [command for command in commands if "build" in command]
+    assert len(builds) == 2
+    assert all("https://extra.example" in command and "extra:key" in command for command in builds)
+    assert builds[1][-3:] == ["--option", "timeout", "900"]
+
+
+def test_check_with_nothing_to_do_succeeds_on_any_system(check_host) -> None:
+    commands, _host = check_host
+    assert cli.check_before_paying([], [], "aarch64-linux", CACHES) == 0
+    assert commands == []
+
+
+@pytest.mark.parametrize(("change", "system", "message"), [
+    ({"plan": f"these 2 derivations will be built:\n  {STEP}\n  {LARGE}\n"}, "x86_64-linux", "also build"),
+    ({"sandbox": "relaxed"}, "x86_64-linux", "sandbox = true"),
+    ({}, "aarch64-linux", "cannot run aarch64-linux"),
+])
+def test_check_refuses_before_anything_is_built(check_host, capsys, change, system, message) -> None:
+    commands, host = check_host
+    host.update(change)
+    assert check(system) == 1
+    assert message in capsys.readouterr().err
+    assert not [command for command in commands if "build" in command and "--dry-run" not in command]

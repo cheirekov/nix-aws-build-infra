@@ -5,6 +5,7 @@ let
   runtime = pkgs.runCommand "nix-aws-worker-runtime" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
     install -D -m 0755 -t "$out/bin" ${../runtime}/start-runner.sh ${../runtime}/post-build-hook.sh
     install -m 0644 -t "$out/bin" ${../runtime}/publish-result.sh ${../runtime}/grow-build-disk.sh
+    install -m 0644 -t "$out/bin" ${../runtime}/derivation-timings.sh
     patchShebangs "$out/bin"
   '';
   tools = with pkgs; [

@@ -468,6 +468,18 @@ if [[ "${run_mode}" == "build-job" ]]; then
   marker="$(jq -c --argjson seconds "$(($(date +%s) - started_at))" \
     --argjson peak "${memory_peak}" --argjson jobs "${max_jobs}" --argjson cores "${cores}" \
     '.metrics = {seconds:$seconds,daemon_peak_bytes:$peak,max_jobs:$jobs,cores:$cores}' <<<"${marker}")"
+  if ((build_status == 0)); then
+    # nix-aws advise learns from these. Losing them must not fail a finished build.
+    # shellcheck source=/dev/null
+    if source /opt/nix-aws-build-infra/bin/derivation-timings.sh &&
+      timings="$(derivation_timings "${started_at}")" &&
+      timed="$(jq -c --argjson timings "${timings}" --arg system "$(uname -m)-linux" \
+        --argjson threads "$(nproc)" \
+        '.metrics += {system:$system, derivations:$timings,
+           vcpus:(if .metrics.cores > 0 then [.metrics.cores, $threads] | min else $threads end)}' <<<"${marker}")"; then
+      marker="${timed}"
+    fi
+  fi
   aws_retry timeout 15s aws ssm put-parameter --region "${aws_region}" --name "${status_parameter}" --type String --value "${marker}" --overwrite >/dev/null
   status_published=true
   exit 0

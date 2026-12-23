@@ -10,9 +10,12 @@ import math
 import os
 import re
 import subprocess
+import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -171,7 +174,8 @@ def memory_need(name: str) -> int:
 
 def measure(name: str, system: str, history: list[dict], public: PublicData, similar: dict[str, str]) -> dict | None:
     """Find a duration: own measurements first, then Hydra."""
-    own = [entry for entry in history if entry["name"] == name and entry["system"] == system]
+    # Only recent builds. Older ones often describe an older version of the package.
+    own = [entry for entry in history if entry["name"] == name and entry["system"] == system][-5:]
     if own:
         times = [entry["seconds"] / 60 for entry in own]
         threads = [entry["vcpus"] for entry in own]
@@ -186,7 +190,7 @@ def measure(name: str, system: str, history: list[dict], public: PublicData, sim
 
 
 def analyse(derivations: dict[str, dict], system: str, history: list[dict], public: PublicData,
-            similar: dict[str, str]) -> dict:
+            similar: dict[str, str], threads: int | None = None) -> dict:
     kinds = {drv: classify(value) for drv, value in derivations.items()}
     builds = [drv for drv, kind in kinds.items() if kind == "build"]
     names = sorted({package_name(drv) for drv in builds})
@@ -201,8 +205,14 @@ def analyse(derivations: dict[str, dict], system: str, history: list[dict], publ
         else:
             unknown.append(name)
     heavy = {item["drv"] for item in known if item["minutes"][1] >= HEAVY_MINUTES}
-    # Everything that can build before the first heavy derivation starts.
-    after = set(heavy)
+    # Large builds must not run as early steps. A time measured on a bigger machine counts
+    # as it would take here, and nixpkgs marks long builds with big-parallel.
+    large = heavy | {drv for drv in builds if "big-parallel" in features(derivations[drv])}
+    if threads:
+        large |= {item["drv"] for item in known
+                  if scale(item["minutes"], item["threads"], threads)[1] >= HEAVY_MINUTES}
+    # Everything that can build before the first large derivation starts.
+    after = set(large)
     changed = True
     while changed:
         changed = False
@@ -214,6 +224,8 @@ def analyse(derivations: dict[str, dict], system: str, history: list[dict], publ
     return {
         "known": known, "unknown": sorted(set(unknown)), "heavy": heavy,
         "early": sorted(set(derivations) - after),
+        # Large derivations whose inputs are all early, so their first phases can run now.
+        "large": large, "probe": sorted(drv for drv in large if not _inputs(derivations[drv]) & after),
         "downloads": sorted(package_name(drv) for drv, kind in kinds.items() if kind == "download"),
         "features": needed,
         "memory_gib": max((memory_need(item["name"]) for item in known if item["drv"] in heavy),
@@ -350,6 +362,97 @@ def load_history(file: Path) -> list[dict]:
     return entries
 
 
+def record_history(file: Path, derivations: dict[str, tuple[str, float]], vcpus: int, source: str) -> None:
+    """Add measured builds as {derivation path or name: (system, seconds)}. A source counts once."""
+    longest: dict[tuple[str, str], float] = {}
+    for drv, (system, seconds) in derivations.items():
+        key = (package_name(drv), system)
+        if seconds >= 1:
+            longest[key] = max(seconds, longest.get(key, 0))
+    seen = {(entry.get("source"), entry["name"], entry["system"]) for entry in load_history(file)}
+    lines = [json.dumps({"name": name, "system": system, "seconds": round(seconds), "vcpus": vcpus,
+                         "source": source})
+             for (name, system), seconds in longest.items() if (source, name, system) not in seen]
+    if lines:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        with file.open("a", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+
+
+# Runs as the phase after configure in a probe.
+PROBE_STOP = """echo "nix-aws: unpack, patch and configure passed"
+for o in ${outputs[*]}; do case $o in /*) mkdir -p "$o" ;; *) mkdir -p "${!o}" ;; esac; done
+exit 0
+"""
+PROBE_EXPRESSION = """{ file }:
+let spec = builtins.fromJSON (builtins.readFile file);
+in derivation (spec.attrs // {
+  inherit (spec) name system builder args outputs;
+  nixAwsProbeInputs = builtins.appendContext "" spec.context;
+} // (if spec.structured then { __structuredAttrs = true; } else { }))
+"""
+
+
+def _store_path(path: str) -> str:
+    return f"/nix/store/{path.rsplit('/', 1)[-1]}"
+
+
+def probe_spec(derivation: dict) -> dict | None:
+    """Describe a copy that stops before compiling. None when stdenv does not drive the phases."""
+    env = derivation.get("env") or {}
+    structured = derivation.get("structuredAttrs")
+    if structured is None and "__json" in env:
+        structured = json.loads(env["__json"])
+    attrs = dict(env if structured is None else structured)
+    args = derivation.get("args") or []
+    if ("stdenv" not in attrs or not args or not args[-1].endswith("default-builder.sh")
+            or any(attrs.get(key) for key in ("buildCommand", "buildCommandPath", "phases"))):
+        return None
+    outputs = list(derivation["outputs"])
+    # __noChroot could leave the sandbox. succeedOnFailure would hide a failed phase.
+    for key in ("requiredSystemFeatures", "__noChroot", "succeedOnFailure", "exitHook", "__json", "__structuredAttrs",
+                "name", "system", "builder", "args", "outputs", *(outputs if structured is None else ())):
+        attrs.pop(key, None)
+    # stdenv lists the phases before it runs any, and runs preBuildPhases right after configure.
+    # The package cannot move this stop by rewriting buildPhase. The other two are a fallback.
+    attrs.update(preBuildPhases="nixAwsStopPhase" if structured is None else ["nixAwsStopPhase"],
+                 nixAwsStopPhase=PROBE_STOP, buildPhase=PROBE_STOP, preBuild=PROBE_STOP,
+                 dontBuild="" if structured is None else False)
+    nested = derivation.get("inputs") or {}
+    context = {_store_path(path): {"outputs": value["outputs"] if isinstance(value, dict) else value}
+               for path, value in (derivation.get("inputDrvs") or nested.get("drvs") or {}).items()}
+    context.update({_store_path(path): {"path": True}
+                    for path in derivation.get("inputSrcs") or nested.get("srcs") or []})
+    return {
+        "name": derivation["name"], "system": derivation["system"], "builder": derivation["builder"],
+        "args": args, "outputs": outputs, "structured": structured is not None, "attrs": attrs,
+        "context": context,
+    }
+
+
+def probe(spec: dict, options: list[str], planned: Callable[[str], list[str]]) -> int:
+    """Run the first phases of a derivation in the Nix sandbox of this computer.
+
+    planned reads the derivations that a dry run would build. Only the probe itself may build.
+    """
+    with tempfile.TemporaryDirectory(prefix="nix-aws-probe-") as directory:
+        expression, data = Path(directory, "probe.nix"), Path(directory, "spec.json")
+        expression.write_text(PROBE_EXPRESSION)
+        data.write_text(json.dumps(spec))
+        command = ["nix-build", str(expression), "--argstr", "file", str(data), "--no-out-link", *options]
+        dry = subprocess.run([*command, "--dry-run"], check=False, text=True, capture_output=True,
+                             stdin=subprocess.DEVNULL)
+        others = planned(dry.stdout + dry.stderr)
+        if dry.returncode or len(others) > 1:
+            # The probe copy keeps the name of the package, so leave that name out.
+            missing = {package_name(drv) for drv in others} - {package_name(spec["name"])}
+            names = ", ".join(sorted(missing)) or dry.stderr.strip()[-500:]
+            print(f"[nix-aws] not checked, it would first build: {names}", file=sys.stderr)
+            return 1
+        # nix-build prints the output path. Keep stdout for the report.
+        return subprocess.run(command, check=False, stdin=subprocess.DEVNULL, stdout=sys.stderr).returncode
+
+
 def render(report: dict) -> str:
     lines = [f"Target: {report['installable']}"]
     work = report["work"]
@@ -393,15 +496,18 @@ def advise(installable: str, system: str, *, state: Path, workers: Path, profile
     drvs, cached = parse_dry_run(dry.stdout + dry.stderr)
     derivations = describe(drvs)
     public = PublicData(state / "public-data")
-    work = analyse(derivations, system, load_history(state / "build-history.jsonl"), public, similar)
+    work = analyse(derivations, system, load_history(state / "build-history.jsonl"), public, similar,
+                   os.cpu_count())
     options = [option for option in (local_option(system),) if option]
     options += worker_options(workers, system) + ec2_options(profiles, system, region, public)
     results = [evaluate(work, option) for option in options]
 
     remarks = []
-    if work["early"] and work["heavy"]:
-        remarks.append(f"{len(work['early'])} small steps can build before the heavy ones. "
-                       "Run again with --check to find errors in them first.")
+    if work["large"] and (work["early"] or work["probe"]):
+        checks = [f"builds the {len(work['early'])} steps that come before the large builds"] if work["early"] else []
+        if phases := ", ".join(sorted({package_name(drv) for drv in work["probe"]})):
+            checks.append(f"runs unpack, patch and configure of {phases}")
+        remarks.append(f"Run again with --check to find errors first. It {' and '.join(checks)}.")
     plain = [item["name"] for item in work["known"] if item["drv"] in work["heavy"]
              and "ccache" not in json.dumps(derivations[item["drv"]])]
     if plain:
@@ -414,10 +520,10 @@ def advise(installable: str, system: str, *, state: Path, workers: Path, profile
     return {
         "installable": installable, "system": system,
         "work": {
-            "derivations": len(drvs), "cached_paths": len(cached), "heavy_count": len(work["heavy"]),
+            "derivations": len(drvs), "cached_paths": len(cached), "heavy_count": len(work["large"]),
             "measured": [{key: item[key] for key in ("name", "minutes", "threads", "source")}
                          for item in sorted(work["known"], key=lambda item: -item["minutes"][1])],
-            "unknown": work["unknown"], "downloads": work["downloads"], "check_first": work["early"],
+            "unknown": work["unknown"], "downloads": work["downloads"], "check_first": work["early"], "probe": work["probe"],
             "required_memory_gib": work["memory_gib"], "required_features": sorted(work["features"]),
         },
         "options": results, "recommendation": recommend(work, results, prefer, local_hours), "remarks": remarks,

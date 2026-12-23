@@ -52,6 +52,12 @@ pkgs.testers.runNixOSTest {
     worker.succeed(f"grep -Fx {built} /run/built-paths")
     worker.succeed(f"nix path-info --store file:///var/tmp/cache {built}")
 
+    # The runner reads build times from the logs that the daemon writes.
+    timings = worker.succeed(
+        "bash -c 'source /opt/nix-aws-build-infra/bin/derivation-timings.sh; derivation_timings 1 0'"
+    )
+    assert '"hook-fixture":' in timings, timings
+
     # The runtime override of the launch template reaches a unit from the store.
     worker.succeed("mkdir -p /run/systemd/system/nix-aws-runner.service.d")
     worker.succeed("printf '[Service]\nRestart=no\n' > /run/systemd/system/nix-aws-runner.service.d/build-job.conf")
