@@ -71,6 +71,7 @@ sudo dpkg -i "${cloudwatch_deb}"
 sudo install -d -m 0755 /opt/nix-aws-build-infra/bin /etc/nix-aws-runner
 sudo install -m 0755 /tmp/nix-aws-runtime/start-runner.sh /opt/nix-aws-build-infra/bin/start-runner.sh
 sudo install -m 0644 /tmp/nix-aws-runtime/publish-result.sh /opt/nix-aws-build-infra/bin/publish-result.sh
+sudo install -m 0644 /tmp/nix-aws-runtime/derivation-timings.sh /opt/nix-aws-build-infra/bin/derivation-timings.sh
 sudo install -m 0644 /tmp/nix-aws-runtime/grow-build-disk.sh /opt/nix-aws-build-infra/bin/grow-build-disk.sh
 sudo install -m 0755 /tmp/nix-aws-runtime/post-build-hook.sh /opt/nix-aws-build-infra/bin/post-build-hook.sh
 sudo install -m 0644 /tmp/nix-aws-runtime/amazon-cloudwatch-agent.json /etc/nix-aws-runner/amazon-cloudwatch-agent.json

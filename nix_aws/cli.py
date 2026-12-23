@@ -311,6 +311,7 @@ class App:
         installable: str,
         extra_args: Sequence[str],
         env: dict[str, str] | None = None,
+        remote_vcpus: int | None = None,
     ) -> int:
         raw_path = self.new_log("build", "jsonl")
         self.last_build_log = raw_path
@@ -337,6 +338,7 @@ class App:
         assert nom_process.stdin is not None
         build_starts: dict[int, tuple[float, str]] = {}
         build_durations: dict[str, float] = {}
+        remote_builds: set[str] = set()
         line_buffer = ""
 
         def observe(chunk_text: str) -> None:
@@ -350,14 +352,16 @@ class App:
                     event = json.loads(line.removeprefix("@nix "))
                 except json.JSONDecodeError:
                     continue
-                if event.get("type") != BUILD_ACTIVITY_TYPE:
-                    continue
                 event_id = event.get("id")
-                if event.get("action") == "start":
+                # Nix gives a stop event only the ID, so the type is checked at the start.
+                if event.get("action") == "start" and event.get("type") == BUILD_ACTIVITY_TYPE:
                     fields = event.get("fields", [])
                     drv = fields[0] if fields and isinstance(fields[0], str) else ""
-                    if event_id is not None:
+                    # A remote builder reports the same build again inside the outer activity.
+                    if event_id is not None and drv not in {active for _, active in build_starts.values()}:
                         build_starts[event_id] = (time.monotonic(), drv)
+                        if len(fields) > 1 and fields[1]:  # The builder machine. Empty means this computer.
+                            remote_builds.add(drv)
                 elif event.get("action") == "stop" and event_id in build_starts:
                     started, drv = build_starts.pop(event_id)
                     if drv:
@@ -380,7 +384,41 @@ class App:
         nix_status = nix_process.wait()
         nom_status = nom_process.wait()
         self.record_build_telemetry(installable, build_durations)
+        if nix_status == 0:
+            self.record_local_timings(build_durations, remote_builds, remote_vcpus, raw_path.name)
         return nix_status if nix_status != 0 else nom_status
+
+    def record_local_timings(
+        self, durations: dict[str, float], remote: set[str], remote_vcpus: int | None, source: str,
+    ) -> None:
+        """Add the builds of one successful run to the history that nix-aws advise reads."""
+        from .advisor import classify, describe, record_history
+
+        try:
+            derivations = describe(sorted(durations))
+            for on_builder, vcpus in ((False, os.cpu_count()), (True, remote_vcpus)):
+                measured = {
+                    drv: (derivations[drv]["system"], seconds) for drv, seconds in durations.items()
+                    if (drv in remote) == on_builder and classify(derivations[drv]) != "download"
+                }
+                if measured and vcpus:
+                    record_history(self.state_dir / "build-history.jsonl", measured, vcpus, source)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            print(f"[nix-aws] build times were not recorded: {exc}", file=sys.stderr)
+
+    def record_job_timings(self, status: dict[str, Any], job_id: str) -> None:
+        """Add the build times that a worker measured. Reading a status twice adds nothing."""
+        from .advisor import record_history
+
+        attempts = status.get("attempt_metrics") or {}
+        metrics = attempts.get(str(status.get("attempts"))) or status.get("metrics") or {}
+        if not metrics.get("derivations"):
+            return  # A cached result, or a worker image that does not report build times.
+        try:
+            measured = {name: (metrics["system"], float(seconds)) for name, seconds in metrics["derivations"].items()}
+            record_history(self.state_dir / "build-history.jsonl", measured, int(metrics["vcpus"]), job_id)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            print(f"[nix-aws] build times were not recorded: {exc}", file=sys.stderr)
 
     @staticmethod
     def built_derivations_from_log(raw_path: pathlib.Path) -> list[str]:
@@ -650,8 +688,11 @@ class App:
             "derivations": {drv: round(seconds, 3) for drv, seconds in durations.items()},
         }
         telemetry = self.state_dir / "build-telemetry.jsonl"
-        with telemetry.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record) + "\n")
+        try:
+            with telemetry.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record) + "\n")
+        except OSError as exc:
+            print(f"[nix-aws] build times were not recorded: {exc}", file=sys.stderr)
 
     def load_telemetry(self) -> dict[str, float]:
         telemetry = self.state_dir / "build-telemetry.jsonl"
@@ -1422,7 +1463,8 @@ class App:
         )
         env["NIX_SSHOPTS"] = " ".join(filter(None, (env.get("NIX_SSHOPTS", ""), keepalive)))
         if monitored_build is not None:
-            return self.run_monitored_build(monitored_build, extra_args, env)
+            vcpus = PROFILES[(state.system, state.profile)].vcpus
+            return self.run_monitored_build(monitored_build, extra_args, env, remote_vcpus=vcpus)
         return self.run_logged(command, f"session-{state.session_id[:8]}", env)
 
     def cleanup_aws_resources(
@@ -2095,7 +2137,9 @@ class App:
         marker = self.job_marker(state)
         if state.get("orchestrated") and state.get("execution_arn"):
             execution = state.get("execution") or self.describe_execution(state["execution_arn"])
-            return {"job_id": job_id, **self.orchestrated_status(execution, marker)}
+            marker = self.orchestrated_status(execution, marker)
+        if marker.get("state") == "completed":
+            self.record_job_timings(marker, job_id)
         return {"job_id": job_id, **marker}
 
     @staticmethod
@@ -2364,7 +2408,7 @@ def parser() -> argparse.ArgumentParser:
                         help="longest build to suggest for this computer")
     advise.add_argument("--workers", type=pathlib.Path, help="private JSON list of own workers")
     advise.add_argument("--check", action="store_true",
-                        help="then build the small steps that come before the heavy ones on this computer")
+                        help="then build the earlier steps here and run unpack, patch and configure of large builds")
     advise.add_argument("--json", action="store_true")
 
     job = commands.add_parser("job", help="autonomous remote build job decoupled from the SSH tunnel")
@@ -2462,12 +2506,62 @@ def run_advise(args: argparse.Namespace) -> int:
         parse_dry_run=App.parse_dry_run, similar=similar, prefer=args.prefer, local_hours=args.local_hours,
     )
     print(json.dumps(report, indent=2) if args.json else render(report))
-    steps = report["work"]["check_first"]
-    if not args.check or not steps:
+    if not args.check:
         return 0
-    print(f"[nix-aws] checking {len(steps)} small steps on this computer", file=sys.stderr)
-    return subprocess.run(["nix", "build", "--no-link", "--keep-going", *(f"{drv}^*" for drv in steps)],
-                          check=False).returncode
+    work = report["work"]
+    return check_before_paying(work["check_first"], work["probe"], args.system, UPSTREAM_CACHES)
+
+
+# Longest run of one derivation during --check. An early step is expected to be short.
+CHECK_STEP_SECONDS = 15 * 60
+CHECK_PROBE_SECONDS = 30 * 60
+
+
+def planned_builds(dry_run: str) -> list[str]:
+    return App.parse_dry_run(dry_run)[0]
+
+
+def check_before_paying(steps: list[str], probes: list[str], system: str, caches: dict) -> int:
+    """Build the earlier steps here, then run the first phases of each large derivation."""
+    from .advisor import describe, package_name, probe, probe_spec
+
+    settings = json.loads(subprocess.run(
+        ["nix", "--extra-experimental-features", "nix-command", "config", "show", "--json"],
+        check=True, capture_output=True, text=True, timeout=30,
+    ).stdout)
+    if system not in (settings["system"]["value"], *settings["extra-platforms"]["value"]):
+        print(f"[nix-aws] --check cannot run {system} builds on this computer", file=sys.stderr)
+        return 1
+    if settings["sandbox"]["value"] not in (True, "true"):
+        print("[nix-aws] --check runs code from the target, so it needs sandbox = true", file=sys.stderr)
+        return 1
+    # The same caches as the analysis. Without them a download could turn into a build here.
+    options = ["--option", "extra-substituters", " ".join(caches["substituters"]),
+               "--option", "extra-trusted-public-keys", " ".join(caches["trusted_public_keys"]),
+               "--option", "sandbox-fallback", "false", "--option", "builders", ""]
+    if steps:
+        command = ["nix", "--extra-experimental-features", "nix-command", "build", "--no-link", "--keep-going",
+                   *(f"{drv}^*" for drv in steps), *options]
+        dry = subprocess.run([*command, "--dry-run"], check=False, capture_output=True, text=True)
+        unplanned = sorted({package_name(drv) for drv in set(planned_builds(dry.stdout + dry.stderr)) - set(steps)})
+        if dry.returncode or unplanned:
+            reason = f"it would also build {', '.join(unplanned)}" if unplanned else dry.stderr.strip()[-500:]
+            print(f"[nix-aws] not checked: {reason}", file=sys.stderr)
+            return 1
+        print(f"[nix-aws] checking {len(steps)} earlier steps on this computer", file=sys.stderr)
+        status = subprocess.run([*command, "--option", "timeout", str(CHECK_STEP_SECONDS)], check=False).returncode
+        if status:
+            return status
+    failed = 0
+    derivations = describe(probes)
+    for drv in probes:
+        name, spec = package_name(drv), probe_spec(derivations[drv])
+        if spec is None:
+            print(f"[nix-aws] {name} was not checked: stdenv does not drive its phases", file=sys.stderr)
+            continue
+        print(f"[nix-aws] running unpack, patch and configure of {name}", file=sys.stderr)
+        failed = probe(spec, [*options, "--option", "timeout", str(CHECK_PROBE_SECONDS)], planned_builds) or failed
+    return failed
 
 
 def run(args: argparse.Namespace) -> int:
