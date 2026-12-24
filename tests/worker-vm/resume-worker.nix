@@ -108,6 +108,10 @@ pkgs.testers.runNixOSTest {
     path = worker.succeed("systemctl show -p Environment --value nix-aws-runner.service")
     path = next(item for item in path.split() if item.startswith("PATH="))[5:]
 
+    # The first EC2 trial found a new volume whose first MiB was not zeros.
+    disk = worker.succeed("lsblk -dnpo NAME,SERIAL | awk '$2 == \"volstate\" {print $1}'").strip()
+    worker.succeed(f"dd if=/dev/urandom of={disk} bs=1M count=8 conv=fsync")
+
     def runner(unit):
         worker.succeed(
             f"systemd-run --unit={unit} --property=Environment=PATH=${standIns}/bin:{path} "

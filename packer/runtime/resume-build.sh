@@ -11,25 +11,51 @@ resume_state_device() {
   lsblk -dnpo NAME,SERIAL | awk -v root="$root" '$1 != root && $2 ~ /^vol/ {print $1}'
 }
 
+# Succeed only for a readable device without any known signature. The contents of
+# a new volume are unspecified, so they may differ from zeros. An ext4 magic
+# number without a valid superblock may be a damaged saved state.
+resume_state_is_new() {
+  local device=$1 magic probe=0
+  magic="$(
+    set -o pipefail
+    dd if="${device}" bs=1024 skip=1 count=1 status=none | od -An -tx1 -j56 -N2 | tr -d ' \n'
+  )" || magic=
+  blkid -p "${device}" >/dev/null 2>&1 || probe=$?
+  printf 'State volume %s: blkid=%s ext4_magic=%s\n' "${device}" "${probe}" "${magic:-unreadable}"
+  [[ "${magic}" =~ ^[0-9a-f]{4}$ && "${magic}" != 53ef ]] && ((probe == 2))
+}
+
 resume_mount_state() {
-  local device=
+  local device='' type
   # The orchestrator attaches the volume on its next status check.
   for _ in $(seq 120); do
     device="$(resume_state_device)"
     [[ -b "${device}" ]] && break
     sleep 5
   done
-  [[ -b "${device}" ]] || return 1
-  # A new EBS volume reads as zeros, while a filesystem keeps its superblock in
-  # the first MiB. A failed read (status 2) never formats.
-  local differs=0
-  cmp -s -n 1048576 "${device}" /dev/zero || differs=$?
-  ((differs < 2)) || return 1
-  if ((differs == 0)); then
-    mkfs.ext4 -q "${device}" || return 1
+  lsblk -dpo NAME,SERIAL,SIZE,TYPE || true
+  if [[ ! -b "${device}" ]]; then
+    printf 'The state volume did not appear\n'
+    return 1
+  fi
+  if resume_state_is_new "${device}"; then
+    printf 'Formatting the new state volume\n'
+    mkfs.ext4 -q "${device}" || {
+      printf 'The state volume could not be formatted\n'
+      return 1
+    }
+  else
+    type="$(blkid -p -o value -s TYPE "${device}" 2>/dev/null)" || type=
+    if [[ "${type}" != ext4 ]]; then
+      printf 'The state volume has unexpected contents and was not formatted\n'
+      return 1
+    fi
   fi
   install -d -m 0700 "${resume_state_mount}"
-  mount "${device}" "${resume_state_mount}"
+  mount -t ext4 "${device}" "${resume_state_mount}" || {
+    printf 'The state volume could not be mounted\n'
+    return 1
+  }
 }
 
 # The files the guest reads on its first boot.
@@ -59,10 +85,7 @@ resume_build() {
   source /opt/nix-aws-build-infra/bin/resume.env
   # EC2 instances with nested virtualization are Intel.
   [[ -c /dev/kvm ]] || modprobe kvm_intel
-  resume_mount_state || {
-    printf 'The state volume did not appear\n'
-    return 70
-  }
+  resume_mount_state || return 70
   if [[ ! -f "${state}/config.json" ]]; then
     # The image belongs to this worker. The cache hook must not upload it.
     "${nix}/nix-build" "${RESUME_GUEST_NIX}" --arg nixpkgs "${RESUME_NIXPKGS}" --out-link "${image}" \

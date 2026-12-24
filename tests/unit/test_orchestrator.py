@@ -1281,6 +1281,18 @@ def test_resume_replacement_stays_in_the_zone_of_the_saved_state(orch):
     clients["ec2"].delete_volume.assert_not_called()
 
 
+@pytest.mark.parametrize("kind", ["resume_infra", "heartbeat_lost", "spot_interruption"])
+def test_resume_retry_keeps_parallelism(orch, kind):
+    mod, clients = _resume_orch(orch)
+    job = _attempt(resume=True, state_volume_id="vol-state", state_zone="zone-a", build_state="failed",
+                   error={"kind": kind, "message": "x"})
+    assert mod.retry_decision(job)["retry_build"]
+    clients["ec2"].describe_instances.return_value = {"Reservations": []}
+    mod.provision(mod.prepare_attempt(mod.cleanup(job)))
+    config = _worker_config(clients["ssm"])
+    assert (config["max_jobs"], config["cores"]) == (2, 16)
+
+
 @pytest.mark.parametrize("kind,attempts,retry", [
     ("spot_interruption", 2, True),
     ("spot_interruption", 3, False),

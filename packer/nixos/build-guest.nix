@@ -3,7 +3,8 @@
 # closure from the output disk and publishes it the usual way.
 { nixpkgs ? <nixpkgs>, system ? "x86_64-linux" }:
 let
-  guest = import "${nixpkgs}/nixos/lib/eval-config.nix" {
+  # A string would copy nixpkgs again and make an evaluation without builds fail.
+  guest = import (nixpkgs + "/nixos/lib/eval-config.nix") {
     inherit system;
     modules = [
       ({ config, modulesPath, pkgs, ... }: {
@@ -69,7 +70,7 @@ let
     ];
   };
 in
-(import "${nixpkgs}/nixos/lib/make-disk-image.nix" {
+(import (nixpkgs + "/nixos/lib/make-disk-image.nix") {
   inherit (guest) config pkgs;
   lib = guest.pkgs.lib;
   name = "nix-aws-build-guest";

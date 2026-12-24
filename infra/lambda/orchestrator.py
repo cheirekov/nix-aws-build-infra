@@ -867,8 +867,9 @@ def prepare_attempt(job):
 
 
 def _parallelism(job, profile):
-    # One heavy derivation may use every vCPU. An OOM retry halves this.
-    reduced = job["attempts"] > 1 and job.get("attempt_failure", {}).get("kind") not in {
+    # One heavy derivation may use every vCPU. An OOM retry halves this. The
+    # guest of a resumable job keeps its CPUs, and its OOM is never retried.
+    reduced = not job.get("resume") and job["attempts"] > 1 and job.get("attempt_failure", {}).get("kind") not in {
         "spot_interruption", "disk_space",
     }
     if job.get("workload") == "memory-heavy":
