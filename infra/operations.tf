@@ -39,9 +39,19 @@ resource "aws_iam_role_policy" "watchdog" {
           "ec2:DescribeImages",
           "ec2:DescribeInstances",
           "ec2:DescribeLaunchTemplates",
+          "ec2:DescribeVolumes",
           "ec2:TerminateInstances",
         ]
         Resource = "*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["ec2:DeleteVolume"]
+        Resource = "arn:${data.aws_partition.current.partition}:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:volume/*"
+        Condition = {
+          StringEquals = { "ec2:ResourceTag/ManagedBy" = var.project_name }
+          Null         = { "ec2:ResourceTag/ResumeJob" = "false" }
+        }
       },
       {
         Effect   = "Allow"

@@ -17,7 +17,7 @@ def expired(timestamp, now):
 def resource_expired(resource, age_field, now):
     tags = {tag["Key"]: tag["Value"] for tag in resource.get("Tags", [])}
     deadline = tags.get("ExpiresAt", "")
-    if tags.get("BuildAttempt") and deadline.isascii() and deadline.isdecimal():
+    if (tags.get("BuildAttempt") or tags.get("ResumeJob")) and deadline.isascii() and deadline.isdecimal():
         return int(deadline) <= int(now.timestamp())
     return expired(resource.get(age_field), now)
 
@@ -130,6 +130,7 @@ def handler(_event, _context):
         "instances": [],
         "fleets": [],
         "launch_templates": [],
+        "volumes": [],
         "parameters": [],
         "amis": [],
         "snapshots": [],
@@ -165,6 +166,23 @@ def handler(_event, _context):
                 try:
                     ec2.delete_launch_template(LaunchTemplateId=template["LaunchTemplateId"])
                     removed["launch_templates"].append(template["LaunchTemplateId"])
+                except ClientError:
+                    pass
+
+    # The state volume of a resumable job outlives its machines. The job deletes
+    # it, and this removes the volumes of jobs that never finished.
+    for page in ec2.get_paginator("describe_volumes").paginate(
+        Filters=[
+            {"Name": "tag:ManagedBy", "Values": [PROJECT]},
+            {"Name": "tag-key", "Values": ["ResumeJob"]},
+            {"Name": "status", "Values": ["available"]},
+        ]
+    ):
+        for volume in page["Volumes"]:
+            if resource_expired(volume, "CreateTime", now):
+                try:
+                    ec2.delete_volume(VolumeId=volume["VolumeId"])
+                    removed["volumes"].append(volume["VolumeId"])
                 except ClientError:
                     pass
 

@@ -1211,6 +1211,172 @@ def test_spot_reconciliation_does_not_accept_a_different_realized_output(orch, m
     assert job["build_state"] == "failed" and not job["retry_build"]
 
 
+
+
+def _resume_orch(orch):
+    mod, clients, _ddb, _table = orch
+    _mock_provision(orch)
+    clients["ec2"].describe_images.return_value = {"Images": [{
+        "ImageId": "ami-123", "RootDeviceName": "/dev/xvda",
+        "Tags": [{"Key": "BuildJobProtocol", "Value": "7"}],
+    }]}
+    clients["ec2"].create_volume.return_value = {"VolumeId": "vol-state"}
+    mod.SUBNET_IDS = ["a", "b"]
+    mod.SUBNET_ZONES = {"a": "zone-a", "b": "zone-b"}
+    return mod, clients
+
+
+def _running(zone="zone-b"):
+    return {"Reservations": [{"Instances": [{
+        "State": {"Name": "running"}, "Placement": {"AvailabilityZone": zone},
+    }]}]}
+
+
+def test_resume_launches_nested_virtualization_and_a_guest_that_fits_every_pool(orch):
+    mod, clients = _resume_orch(orch)
+    job = mod.provision(mod.prepare_attempt(_job(resume=True)))
+
+    template = clients["ec2"].create_launch_template.call_args.kwargs["LaunchTemplateData"]
+    assert template["CpuOptions"] == {"NestedVirtualization": "enabled"}
+    overrides = clients["ec2"].create_fleet.call_args.kwargs["LaunchTemplateConfigs"][0]["Overrides"]
+    assert {o["InstanceType"] for o in overrides} == {"c8i.4xlarge", "m8i.4xlarge"}
+    config = _worker_config(clients["ssm"])
+    assert config["resume"] == {"memory_mib": 27648, "cpus": 16, "disk_gib": 150}
+    assert job["state_gib"] == 150 + 27 + 32 + 8
+    images = clients["ec2"].describe_images.call_args.kwargs["Filters"]
+    assert images == [{"Name": "tag:BuildJobProtocol", "Values": ["7"]}]
+
+
+def test_resume_state_volume_follows_the_first_machine_and_is_attached_once(orch):
+    mod, clients = _resume_orch(orch)
+    job = mod.provision(mod.prepare_attempt(_job(resume=True)))
+    clients["ec2"].describe_instances.return_value = _running()
+    clients["ssm"].get_parameter.side_effect = _missing_parameter()
+    clients["ec2"].attach_volume.side_effect = [
+        FakeClientError({"Error": {"Code": "IncorrectState"}}), {},
+    ]
+
+    for _ in range(4):
+        job = mod.check_status(job)
+
+    created = clients["ec2"].create_volume.call_args
+    assert clients["ec2"].create_volume.call_count == 1
+    assert created.kwargs["AvailabilityZone"] == "zone-b" and created.kwargs["Size"] == 217
+    tags = {t["Key"]: t["Value"] for t in created.kwargs["TagSpecifications"][0]["Tags"]}
+    assert tags["ResumeJob"] == "abc123" and "BuildAttempt" not in tags
+    assert clients["ec2"].attach_volume.call_count == 2
+    assert job["state_attached"] == job["attempt_token"]
+
+
+def test_resume_replacement_stays_in_the_zone_of_the_saved_state(orch):
+    mod, clients = _resume_orch(orch)
+    job = _attempt(resume=True, state_volume_id="vol-state", state_zone="zone-a", build_state="failed",
+                   error={"kind": "spot_interruption", "message": "saved"})
+    assert mod.retry_decision(job)["retry_build"]
+    clients["ec2"].describe_instances.return_value = {"Reservations": []}
+    mod.provision(mod.prepare_attempt(mod.cleanup(job)))
+    overrides = clients["ec2"].create_fleet.call_args.kwargs["LaunchTemplateConfigs"][0]["Overrides"]
+    assert {o["SubnetId"] for o in overrides} == {"a"}
+    assert {o["InstanceType"] for o in overrides} == {"c8i.4xlarge", "m8i.4xlarge"}
+    clients["ec2"].delete_volume.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["resume_infra", "heartbeat_lost", "spot_interruption"])
+def test_resume_retry_keeps_parallelism(orch, kind):
+    mod, clients = _resume_orch(orch)
+    job = _attempt(resume=True, state_volume_id="vol-state", state_zone="zone-a", build_state="failed",
+                   error={"kind": kind, "message": "x"})
+    assert mod.retry_decision(job)["retry_build"]
+    clients["ec2"].describe_instances.return_value = {"Reservations": []}
+    mod.provision(mod.prepare_attempt(mod.cleanup(job)))
+    config = _worker_config(clients["ssm"])
+    assert (config["max_jobs"], config["cores"]) == (2, 16)
+
+
+@pytest.mark.parametrize("kind,attempts,retry", [
+    ("spot_interruption", 2, True),
+    ("spot_interruption", 3, False),
+    ("resume_infra", 1, True),
+    ("oom", 1, False),
+])
+def test_resume_retries_only_what_continuing_can_fix(orch, kind, attempts, retry):
+    mod, _clients = _resume_orch(orch)
+    job = _attempt(resume=True, attempts=attempts, build_state="failed", error={"kind": kind, "message": "x"})
+    assert mod.retry_decision(job)["retry_build"] is retry
+
+
+@pytest.mark.parametrize("overrides,message", [
+    ({"system": "aarch64-linux"}, "only for x86_64-linux"),
+    ({"workload": "memory-heavy", "profile": "large"}, "memory-heavy"),
+    ({"build_to_end": True}, "build_to_end"),
+    ({"spot_disk": {"workspace_gib": 20, "result_gib": 5, "max_ebs_gib": 160}}, "two volumes"),
+    ({"spot_disk": {"workspace_gib": 20, "result_gib": 40, "max_ebs_gib": 370}}, "two volumes"),
+])
+def test_resume_rejects_what_it_cannot_carry_before_reserving(orch, overrides, message):
+    mod, _clients = _resume_orch(orch)
+    job = mod.reserve(_job(resume=True, **overrides))
+    assert job["reserved"] is False and message in job["error"]["message"]
+
+
+def test_resume_cost_includes_the_state_volume(orch):
+    mod = _resume_orch(orch)[0]
+    profile = mod.PROFILES[("x86_64-linux", "standard")]
+    plain, resumable = _job(), _job(resume=True)
+    extra = mod._job_cost(resumable, 3600, 150, profile) - mod._job_cost(plain, 3600, 150, profile)
+    assert 0.15 < extra < 0.17
+
+
+@pytest.mark.parametrize("failure,left", [
+    (None, False), ("InvalidVolume.NotFound", False), ("VolumeInUse", True), ("UnauthorizedOperation", True),
+])
+def test_a_leftover_state_volume_never_fails_the_finished_build(orch, monkeypatch, failure, left):
+    mod, clients = _resume_orch(orch)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(mod, "verify_result_closure", lambda _path: True)
+    if failure:
+        clients["ec2"].delete_volume.side_effect = FakeClientError({"Error": {"Code": failure}})
+    job = _job(resume=True, state_volume_id="vol-state", build_state="completed",
+               result_path="/nix/store/out123-x", budget_month="2026-12", budget_reserved_micros=1,
+               attempt_cleanup_confirmed=True, state="building")
+    result = mod.finalize(job)
+    assert result["state"] == "completed" and "cleanup_error" not in result
+    assert ("state_volume_pending" in result) is left
+    assert result["state_volume_until"] == (job["build_deadline"] if left else 10_000)
+
+
+def test_a_network_error_leaves_the_state_volume_for_the_watchdog(orch):
+    mod, clients = _resume_orch(orch)
+    failure = mod.BotoCoreError()
+    clients["ec2"].describe_volumes.side_effect = failure
+    clients["ec2"].delete_volume.side_effect = failure
+    job = _job(resume=True, state_volume_id="vol-state")
+    mod._delete_state_volume(job)
+    assert job["state_volume_pending"] == ["vol-state"]
+
+
+def test_state_volume_is_found_by_tag_when_the_step_lost_its_id(orch):
+    mod, clients = _resume_orch(orch)
+    created = dt.datetime.fromtimestamp(9_000, dt.UTC)
+    clients["ec2"].describe_volumes.return_value = {"Volumes": [{"VolumeId": "vol-lost", "CreateTime": created}]}
+    job = _job(resume=True)
+    mod._delete_state_volume(job)
+    assert (job["state_volume_created_at"], job["state_volume_until"]) == (9_000, 10_000)
+    clients["ec2"].delete_volume.assert_called_once_with(VolumeId="vol-lost")
+    filters = clients["ec2"].describe_volumes.call_args.kwargs["Filters"]
+    assert {"Name": "tag:ResumeToken", "Values": [mod._state_token(job)]} in filters
+
+
+def test_state_volume_is_charged_from_creation_until_deletion_once(orch):
+    mod = _resume_orch(orch)[0]
+    profile = mod.PROFILES[("x86_64-linux", "standard")]
+    billing = {"a": {"seconds": 100, "volume_gib": 150}, "b": {"seconds": 100, "volume_gib": 150}}
+    job = _job(resume=True, state_gib=217, attempt_billing=billing, attempt_cleanup_confirmed=True,
+               state_volume_created_at=1_000, state_volume_until=4_600)
+    plain = _job(attempt_billing=billing, attempt_cleanup_confirmed=True)
+    extra = mod._attempt_cost(job, profile, 10_000) - mod._attempt_cost(plain, profile, 10_000)
+    assert extra == pytest.approx(mod._state_cost(job, 3_600, 150))
+
+
 def test_spot_retry_keeps_parallelism_and_avoids_only_interrupted_pool(orch):
     mod, clients, _, _ = orch
     _mock_provision(orch)
@@ -1442,15 +1608,17 @@ def test_large_throughput_keeps_original_x86_pool(orch):
     (True, "4", True),
     (True, "5", True),
     (True, "6", True),
+    (True, "7", True),
     (False, "4", False),
     (False, "5", True),
     (False, "6", True),
+    (False, "7", True),
 ])
 def test_github_build_requires_verification_capable_ami(orch, monkeypatch, verifier, protocol, accepted):
     mod, clients, _ddb, _table = orch
     _mock_provision(orch)
     monkeypatch.setattr(mod, "CACHE_VERIFIER_ARN", "verifier" if verifier else "")
-    expected = ["4", "5", "6"] if verifier else ["5", "6"]
+    expected = ["4", "5", "6", "7"] if verifier else ["5", "6", "7"]
 
     def describe_images(*, ImageIds, Owners, Filters):
         assert ImageIds == ["ami-123"] and Owners == ["self"]
@@ -1473,7 +1641,7 @@ def test_github_build_requires_verification_capable_ami(orch, monkeypatch, verif
     config = _worker_config(clients["ssm"])
     assert config["commit"] == "a" * 40
     assert config["verification"] == "scripts/verify.sh"
-    assert config.get("adaptive_disk_max_gib") == (220 if protocol == "6" else None)
+    assert config.get("adaptive_disk_max_gib") == (220 if protocol in ("6", "7") else None)
 
 
 @pytest.mark.parametrize("opted_in,budget,ceiling", [

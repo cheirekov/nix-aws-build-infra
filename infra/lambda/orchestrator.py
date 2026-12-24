@@ -42,7 +42,7 @@ STARTUP_GRACE_SECONDS = 8 * 60
 HEARTBEAT_TIMEOUT_SECONDS = 3 * 60
 QUIET_BUILD_SECONDS = 15 * 60
 MIN_RETRY_SECONDS = STARTUP_GRACE_SECONDS + 60
-RETRYABLE_FAILURES = {"oom", "heartbeat_lost", "spot_interruption"}
+RETRYABLE_FAILURES = {"oom", "heartbeat_lost", "spot_interruption", "resume_infra"}
 SPOT_STATE_REASONS = {"Server.SpotInstanceTermination", "Server.SpotInstanceShutdown"}
 STOPPED_STATES = {"terminated", "absent"}
 CONTENTION_REASONS = {"TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded"}
@@ -95,6 +95,18 @@ MEMORY_HEAVY_INSTANCE_TYPES = {
 }
 
 ec2 = boto3.client("ec2", region_name=REGION)
+# A resumable build runs in a guest and keeps its disk and memory on a second
+# volume. Its pools are Intel families with nested virtualization, and the guest
+# fits the smallest of them so that any replacement can hold its saved memory.
+RESUME_PROFILES = {
+    ("x86_64-linux", "standard"): {"types": ("c8i.4xlarge", "m8i.4xlarge"), "memory_mib": 27 * 1024, "cpus": 16},
+    ("x86_64-linux", "large"): {"types": ("c8i.8xlarge", "m8i.8xlarge"), "memory_mib": 58 * 1024, "cpus": 32},
+}
+# The memory copy and the guest disk share this volume.
+RESUME_IOPS, RESUME_THROUGHPUT = 16_000, 500
+RESUME_EXTRA_GIB = 8  # guest base image and filesystem overhead
+RESUME_RESULT_GIB = 32  # exported closure, when the job gives no estimate
+RESUME_MAX_ATTEMPTS = 3  # An interrupted attempt keeps its work.
 # ModifyVolume has no client token. Let the durable intent control submission.
 ec2_resize = boto3.client("ec2", region_name=REGION, config=Config(retries={"total_max_attempts": 1}))
 ssm = boto3.client("ssm", region_name=REGION)
@@ -343,6 +355,37 @@ def _spot_cost(seconds, volume, profile):
     return seconds / 3600 * (profile["spot_hourly_cap"] + _spot_overhead(volume, profile))
 
 
+def _state_gib(job, volume):
+    if not job.get("resume"):
+        return 0
+    memory = RESUME_PROFILES[(job["system"], job["profile"])]["memory_mib"]
+    result = (job.get("spot_disk") or {}).get("result_gib", RESUME_RESULT_GIB)
+    # Guest disk, saved memory, exported closure and the base image.
+    return volume + memory // 1024 + result + RESUME_EXTRA_GIB
+
+
+def _state_cost(job, seconds, volume):
+    """gp3 size, IOPS and throughput of the state volume, at list prices rounded up."""
+    if not job.get("resume"):
+        return 0
+    hourly = ((job.get("state_gib") or _state_gib(job, volume)) * 0.10 + (RESUME_IOPS - 3000) * 0.006
+              + (RESUME_THROUGHPUT - 125) * 0.048) / 730
+    return seconds / 3600 * hourly
+
+
+def _job_cost(job, seconds, volume, profile):
+    return _spot_cost(seconds, volume, profile) + _state_cost(job, seconds, volume)
+
+
+def _state_total(job, now, profile):
+    """The state volume is billed from its creation until it is deleted."""
+    created = job.get("state_volume_created_at")
+    if not created:
+        return 0
+    end = job.get("state_volume_until") or now
+    return _state_cost(job, max(0, end - created), job.get("volume_gib", profile["volume_gb"]))
+
+
 def _attempt_billing_volume(job, profile):
     return max(
         job.get("volume_gib", profile["volume_gb"]),
@@ -353,7 +396,7 @@ def _attempt_billing_volume(job, profile):
 
 def _attempt_cost(job, profile, now):
     billing = job.get("attempt_billing", {})
-    cost = sum(
+    cost = _state_total(job, now, profile) + sum(
         _spot_cost(attempt["seconds"], attempt["volume_gib"], profile) for attempt in billing.values()
     )
     if job.get("attempt_token") in billing or job.get("attempt_cleanup_confirmed"):
@@ -364,12 +407,29 @@ def _attempt_cost(job, profile, now):
     return cost + _spot_cost(seconds, _attempt_billing_volume(job, profile), profile)
 
 
+def _resume_rejection(job, volume):
+    """Explain why this job cannot keep its state across machines."""
+    if (job["system"], job["profile"]) not in RESUME_PROFILES:
+        return "resume is available only for x86_64-linux"
+    if job.get("workload") == "memory-heavy":
+        return "resume does not support the memory-heavy workload"
+    if job.get("build_to_end"):
+        return "resume does not support build_to_end disk growth"
+    sizing = job.get("spot_disk")
+    total = volume + _state_gib(job, volume)
+    if sizing and total > sizing["max_ebs_gib"]:
+        return f"resume needs {total} GiB EBS in two volumes, approved maximum is {sizing['max_ebs_gib']} GiB"
+    return None
+
+
 def _disk_recovery_proposal(job, failure):
     """Quote a fresh, bounded attempt only when the failure measured a deficit."""
     sizing = job.get("spot_disk")
     disk = failure.get("disk")
     profile = PROFILES.get((job.get("system"), job.get("profile")))
-    if sizing is None or profile is None or not isinstance(disk, dict) or disk.get("phase") != "cache_publish":
+    # The state volume of a resumable job keeps its size.
+    if (job.get("resume") or sizing is None or profile is None
+            or not isinstance(disk, dict) or disk.get("phase") != "cache_publish"):
         return None
     needed, available = disk.get("required_bytes"), disk.get("available_bytes")
     if type(needed) is not int or type(available) is not int or not 0 <= available < needed < 2**63:
@@ -443,6 +503,8 @@ def reserve(job):
     profile = PROFILES[(job["system"], job["profile"])]
     try:
         volume, _ = _spot_disk(job, profile)
+        if job.get("resume") and (reason := _resume_rejection(job, volume)):
+            raise ValueError(reason)
     except ValueError as exc:
         job.update(reserved=False, deduplicated=False, state="failed",
                    error={"kind": "resource_mismatch", "message": str(exc)})
@@ -463,7 +525,7 @@ def reserve(job):
                 return job
     budget_volume = (job["spot_disk"]["max_ebs_gib"] if job.get("build_to_end") is True
                      and job.get("spot_disk") else volume)
-    projected = _spot_cost(profile["ttl_hours"] * 3600, budget_volume, profile)
+    projected = _job_cost(job, profile["ttl_hours"] * 3600, budget_volume, profile)
     now = _now()
     deadline = now + profile["ttl_hours"] * 3600
     month = _budget_month(now)
@@ -778,8 +840,8 @@ def prepare_attempt(job):
     if "retry_volume_gib" in job:
         profile = PROFILES[(job["system"], job["profile"])]
         now = _now()
-        cost = _attempt_cost(job, profile, now) + _spot_cost(
-            job["build_deadline"] - now, job["retry_volume_gib"], profile,
+        cost = _attempt_cost(job, profile, now) + _job_cost(
+            job, job["build_deadline"] - now, job["retry_volume_gib"], profile,
         )
         if _micros(cost) > job.get("budget_reserved_micros", 0):
             job["skip_provision"] = True
@@ -805,8 +867,9 @@ def prepare_attempt(job):
 
 
 def _parallelism(job, profile):
-    # One heavy derivation may use every vCPU. An OOM retry halves this.
-    reduced = job["attempts"] > 1 and job.get("attempt_failure", {}).get("kind") not in {
+    # One heavy derivation may use every vCPU. An OOM retry halves this. The
+    # guest of a resumable job keeps its CPUs, and its OOM is never retried.
+    reduced = not job.get("resume") and job["attempts"] > 1 and job.get("attempt_failure", {}).get("kind") not in {
         "spot_interruption", "disk_space",
     }
     if job.get("workload") == "memory-heavy":
@@ -829,11 +892,20 @@ def provision(job):
     if _now() >= deadline:
         raise RuntimeError("approved build window expired before provisioning")
     system = job["system"]
+    resume = RESUME_PROFILES[(system, job["profile"])] if job.get("resume") else None
     types = (MEMORY_HEAVY_INSTANCE_TYPES[system]
              if job.get("workload") == "memory-heavy" else profile["types"])
+    if resume:
+        types = resume["types"]
     overrides = [{"SubnetId": subnet, "InstanceType": instance}
                  for subnet in SUBNET_IDS for instance in types]
-    if job.get("attempt_failure", {}).get("kind") == "spot_interruption":
+    if resume:
+        # The saved state can only be attached in its own zone.
+        if job.get("state_volume_id"):
+            overrides = [o for o in overrides if SUBNET_ZONES.get(o["SubnetId"]) == job["state_zone"]]
+            if not overrides:
+                return _failed(job, "spot_retry_unavailable", "No subnet in the zone of the saved state")
+    elif job.get("attempt_failure", {}).get("kind") == "spot_interruption":
         prior = job.get("attempt_diagnostics", {}).get(str(job["attempts"] - 1), {})
         kind, zone = prior.get("instance_type"), prior.get("availability_zone")
         if not kind or not zone or not all(subnet in SUBNET_ZONES for subnet in SUBNET_IDS):
@@ -852,6 +924,8 @@ def provision(job):
     max_jobs, cores = _parallelism(job, profile)
     # Protocol 4 checked cache metadata. It needs an independent verifier.
     protocol = ["4", "5", "6"] if CACHE_VERIFIER_ARN else ["5", "6"]
+    # Protocol 7 adds the resumable guest.
+    protocol = ["7"] if resume else [*protocol, "7"]
     ami_id = ssm.get_parameter(Name=f"/{PROJECT}/ami/{system}")["Parameter"]["Value"]
     compatible = ec2.describe_images(
         ImageIds=[ami_id], Owners=["self"],
@@ -872,9 +946,14 @@ def provision(job):
         run_config.update(commit=job["commit"], verification=job["verification"])
     if required_free_gib:
         run_config.update(required_free_gib=required_free_gib, result_gib=job["spot_disk"]["result_gib"])
+    if resume:
+        run_config.update(cores=min(cores, resume["cpus"]), resume={
+            "memory_mib": resume["memory_mib"], "cpus": resume["cpus"], "disk_gib": volume,
+        })
+        job["state_gib"] = _state_gib(job, volume)
     job.pop("adaptive_disk_max_gib", None)
     image_tags = {tag["Key"]: tag["Value"] for tag in compatible["Images"][0].get("Tags", [])}
-    if job.get("build_to_end") is True and required_free_gib and image_tags.get("BuildJobProtocol") == "6":
+    if job.get("build_to_end") is True and required_free_gib and image_tags.get("BuildJobProtocol") in ("6", "7"):
         limit = job["spot_disk"]["max_ebs_gib"]
         required = _spot_cost(profile["ttl_hours"] * 3600, limit, profile)
         if volume < limit and _micros(required) <= job.get("budget_reserved_micros", 0):
@@ -894,6 +973,8 @@ def provision(job):
     )
     launch_data = _launch_data(
         job, profile | {"volume_gb": volume}, compatible["Images"][0], parameter_name, deadline)
+    if resume:
+        launch_data["CpuOptions"] = {"NestedVirtualization": "enabled"}
     template = ec2.create_launch_template(
         ClientToken=token,
         LaunchTemplateName=f"{PROJECT}-job-{token}",
@@ -1273,6 +1354,90 @@ def _grow_spot_disk(job, instance, now):
     report("requested", target_gib=limit, requested_at=now)
 
 
+def _state_token(job):
+    """Identify the state volume of one execution, also after a lost Lambda response."""
+    return hashlib.sha256(f"{job['execution_id']}:state".encode()).hexdigest()
+
+
+def _state_volume(job, instance_state, instance):
+    """Create the state volume beside the first machine and attach it to each one."""
+    if not job.get("resume") or instance_state != "running":
+        return
+    volume_id = job.get("state_volume_id")
+    if not volume_id:
+        zone = instance["Placement"]["AvailabilityZone"]
+        # The client token makes a repeated Lambda step return the same volume.
+        volume_id = ec2.create_volume(
+            AvailabilityZone=zone, Size=job["state_gib"], VolumeType="gp3", Iops=RESUME_IOPS,
+            Throughput=RESUME_THROUGHPUT, Encrypted=True, ClientToken=_state_token(job),
+            TagSpecifications=[{"ResourceType": "volume", "Tags": [
+                {"Key": "Name", "Value": f"nix-aws-state-{job['job_id'][:12]}"},
+                {"Key": "ManagedBy", "Value": PROJECT},
+                {"Key": "Project", "Value": PROJECT},
+                # No BuildAttempt tag. The volume outlives each attempt.
+                {"Key": "ResumeJob", "Value": job["job_id"]},
+                {"Key": "ResumeToken", "Value": _state_token(job)},
+                {"Key": "ExpiresAt", "Value": str(job["build_deadline"])},
+            ]}],
+        )["VolumeId"]
+        job.update(state_volume_id=volume_id, state_zone=zone, state_volume_created_at=_now())
+        _update_job(job, state_volume_id=volume_id)
+    if job.get("state_attached") == job["attempt_token"]:
+        return
+    try:
+        ec2.attach_volume(VolumeId=volume_id, InstanceId=job["instance_id"], Device="/dev/sdf")
+    except ClientError as exc:
+        # A new volume, or one the previous machine still holds. Try again on the next check.
+        if exc.response["Error"]["Code"] not in {"IncorrectState", "VolumeInUse"}:
+            raise
+        return
+    job["state_attached"] = job["attempt_token"]
+
+
+def _delete_volume(volume_id):
+    for _ in range(12):
+        try:
+            ec2.delete_volume(VolumeId=volume_id)
+        except ClientError as exc:
+            code = exc.response["Error"]["Code"]
+            if code == "VolumeInUse":
+                time.sleep(5)
+                continue
+            if code != "InvalidVolume.NotFound":
+                print(f"[orchestrator] could not delete {volume_id}: {code}")
+                return False
+        except BotoCoreError as exc:
+            print(f"[orchestrator] could not delete {volume_id}: {type(exc).__name__}")
+            return False
+        return True
+    return False
+
+
+def _delete_state_volume(job):
+    """Delete the state volume when the job ends. A leftover never fails the build."""
+    if not job.get("resume"):
+        return
+    # A failed status check can lose the ID, so the tag is the authority.
+    volumes = {job["state_volume_id"]} if job.get("state_volume_id") else set()
+    try:
+        found = ec2.describe_volumes(Filters=[
+            {"Name": "tag:ManagedBy", "Values": [PROJECT]},
+            {"Name": "tag:ResumeToken", "Values": [_state_token(job)]},
+        ])["Volumes"]
+        volumes.update(volume["VolumeId"] for volume in found)
+        if found and not job.get("state_volume_created_at"):
+            job["state_volume_created_at"] = int(min(volume["CreateTime"] for volume in found).timestamp())
+    except (BotoCoreError, ClientError) as exc:
+        print(f"[orchestrator] could not look up the state volume: {exc}"[:600])
+    left = [volume_id for volume_id in sorted(volumes) if not _delete_volume(volume_id)]
+    job.pop("state_volume_id", None)
+    if left:
+        # The watchdog removes it after the build window, so charge it until then.
+        job.update(state_volume_pending=left, state_volume_until=job["build_deadline"])
+    elif volumes:
+        job.setdefault("state_volume_until", _now())
+
+
 def check_status(job):
     if _read_attempt_result(job):
         return job
@@ -1293,6 +1458,7 @@ def check_status(job):
             return _record_worker_exit(job, instance_state, instance)
     if now >= job["build_deadline"]:
         return _failed(job, "timeout", "approved build window expired")
+    _state_volume(job, instance_state, instance)
 
     heartbeat = _get_parameter(job, f"{job['attempt_token']}/heartbeat")
     if heartbeat:
@@ -1317,10 +1483,13 @@ def retry_decision(job):
     if job.get("attempt_cleanup_confirmed") and job.pop("recheck_worker_exit", False):
         _reclassify_interrupted_exit(job, final=True)
     failure = job.get("error") or {}
+    resume = bool(job.get("resume"))
     eligible = (
         job.get("build_state") == "failed"
         and failure.get("kind") in RETRYABLE_FAILURES
-        and job["attempts"] < MAX_ATTEMPTS
+        # The guest keeps its parallelism, so repeating an OOM would fail again.
+        and not (resume and failure.get("kind") == "oom")
+        and job["attempts"] < (RESUME_MAX_ATTEMPTS if resume else MAX_ATTEMPTS)
     )
     now = _now()
     job["retry_build"] = False
@@ -1373,7 +1542,8 @@ def retry_decision(job):
             observed = max(0, now - int(job.get("started_at", now)))
         # A timed-out or interrupted attempt provides a lower bound for a
         # comparable cold retry. Without evidence of reuse, budget for it.
-        required = max(MIN_RETRY_SECONDS, observed + STARTUP_GRACE_SECONDS)
+        # A resumable job continues, so only the time to start a machine is certain.
+        required = MIN_RETRY_SECONDS if resume else max(MIN_RETRY_SECONDS, observed + STARTUP_GRACE_SECONDS)
         job["retry_required_seconds"] = required
         job["retry_build"] = job["build_deadline"] - now >= required
         job["attempt_failure"] = {"kind": failure["kind"], "message": failure["message"][:200]}
@@ -1484,7 +1654,7 @@ def _record_result(job, now, *, status_required=True):
         "budget_settlement_pending": job["budget_settlement_pending"],
     }
     for field in ("attempt_failure", "retry_skipped", "retry_required_seconds", "cleanup_error", "worker_activity",
-                  "operator_action", "disk_growth"):
+                  "operator_action", "disk_growth", "state_volume_pending"):
         if field in job:
             marker[field] = job[field]
     for field in ("attempt_metrics", "attempt_diagnostics", "attempt_billing"):
@@ -1507,6 +1677,7 @@ def finalize(job):
         job["state"] = "failed"
         return job
     now = _now()
+    _delete_state_volume(job)
     # Cleanup fixed the cost. Settle it before the slow closure check.
     _settle_budget(job, now)
     cache_verified = bool(job.get("build_state") == "completed" and job.get("result_path")
@@ -1551,6 +1722,7 @@ def record_failure(job):
                or {"kind": "infra", "message": "the orchestrator could not finish this job"})
     if not owned:
         return job  # This execution holds no reservation.
+    _delete_state_volume(job)
     job.update(budget_month=row.get("budget_month"),
                budget_reserved_micros=_stored_number(row, "budget_reserved_micros"))
     now = _now()
